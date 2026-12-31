@@ -142,7 +142,10 @@ async fn an_adoption_is_recorded_and_starts_nothing() {
                 request: Box::new(adoption(send_id)),
                 principal: Some(owner.clone()),
                 scope: Box::new(scope.clone()),
-                opening: Some(opening.clone()),
+                opening: Some(crate::adopt::Opening {
+                    value: opening.clone(),
+                    import_generation: None,
+                }),
                 output_refs: true,
                 reply,
             })

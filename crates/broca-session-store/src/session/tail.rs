@@ -102,6 +102,7 @@ struct OpenLedger {
     run: Option<Box<Run>>,
     source_lineage: Option<String>,
     harness_frozen: bool,
+    session_hold_on: bool,
     confirmed_through: u64,
 }
 
@@ -343,6 +344,8 @@ impl<B: SessionBackend> StoredLedger<B> {
         } = self.scan_open(replay, None).await?;
         let covers_through = state.covers_through;
         let harness_frozen = replay && state.operational.harness_freeze.is_some();
+        let session_hold_on =
+            replay && state.operational.session_hold().is_some_and(|hold| hold.on);
         let (run, source_lineage) = if replay {
             (
                 state.operational.run.map(Box::new),
@@ -357,6 +360,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             run,
             source_lineage,
             harness_frozen,
+            session_hold_on,
             confirmed_through,
         })
     }
@@ -677,6 +681,11 @@ impl<B: SessionBackend> ReplayedLedger<B> {
         self.open.harness_frozen
     }
 
+    /// Whether the replayed session hold is on.
+    pub fn session_hold_on(&self) -> bool {
+        self.open.session_hold_on
+    }
+
     /// Where the session stood when it was read.
     pub fn position(&self) -> Position {
         self.ledger.position
@@ -684,6 +693,12 @@ impl<B: SessionBackend> ReplayedLedger<B> {
 
     pub fn session_id(&self) -> Id128 {
         self.ledger.head.session_id
+    }
+
+    /// The current lineage and writer generation, when an older copy could have reused its call
+    /// sequences.
+    pub fn replaced_call_namespace(&self) -> Option<(Id128, Id128)> {
+        self.ledger.head.replaced_call_namespace()
     }
 
     pub fn source_lineage(&self) -> Option<&str> {

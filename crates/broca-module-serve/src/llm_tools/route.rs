@@ -1225,13 +1225,16 @@ impl LlmTools {
                     },
                 );
                 let service = self.clone();
+                let spending = broca_session_loop::spend_limit::CallSpendContext::current();
                 tokio::spawn(async move {
                     let worker = service.clone();
-                    let answer = tokio::spawn(async move {
-                        worker
-                            .dispatch(admission, pricing, held, images, project_id)
-                            .await
-                    })
+                    let answer = tokio::spawn(spending.scope(
+                        crate::system_one::with_spending_causes(async move {
+                            worker
+                                .dispatch(admission, pricing, held, images, project_id)
+                                .await
+                        }),
+                    ))
                     .await
                     .unwrap_or_else(|_| {
                         Err(error(

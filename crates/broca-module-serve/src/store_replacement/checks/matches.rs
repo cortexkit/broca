@@ -2,23 +2,30 @@ use std::collections::BTreeSet;
 use std::fs::Metadata;
 use std::path::Path;
 
-use broca_records::session_storage::StorageClass;
+use broca_protocol::BindIdentity;
+use broca_records::{move_fence, session_storage::StorageClass};
 use broca_session_store::backend::{BackendError, LocalBackend, SessionAddr};
-use broca_session_store::head::{self, StoppedHeadPreview};
+use broca_session_store::codec::hex;
+use broca_session_store::head::{self, Residence, StoppedHeadPreview};
 use broca_store::replacement_index::{BindClassification, ClassifyError};
 use cortexkit_restore::answer::codes;
 
+use super::super::ADDRESS_IN_USE;
 use super::{
-    checked_state, checked_type, head_refusal, index_error, metadata, occupied, open_index,
-    read_current_head, record_keys, scan_heads, storage_parents, stored_head, triple_bind,
-    walk_stopped_heads, CheckError, CheckResult, IndexScope, KeyRequirements, StateRootLock,
-    ADDRESS_IN_USE, NO_DESTINATION,
+    checked_state, checked_type, head_refusal, index_error, metadata, move_pending,
+    move_read_error, open_index, read_current_head, record_keys, scan_heads, storage_parents,
+    stored_head, triple_bind, walk_stopped_heads, CheckError, CheckResult, IndexScope,
+    KeyRequirements, StateRootLock, NO_DESTINATION,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChatMatch {
     New,
+    #[cfg(test)]
     ProvisionalMatch,
+    Kept,
+    Replaced,
+    Reserved,
 }
 
 /// A stopped inspection, not authorization to replace a chat. A provisional match means the
@@ -38,11 +45,62 @@ const HERE_UNREADABLE: CheckError = CheckError::Refused(codes::HERE_UNREADABLE);
 
 /// Inspect a verified entry under the held state-root lock, without keys, repairs or writes.
 /// With [`IndexScope::MatchedRun`] the caller must already have matched the journal and receipt.
+#[cfg(test)]
 pub fn inspect_chat_matches(
     lock: &StateRootLock,
     entry: &Path,
     format: Option<u64>,
     scope: IndexScope<'_>,
+) -> CheckResult<ChatMatchInspection> {
+    classify(lock, entry, format, scope, Mode::Inspect)
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Strict,
+    #[cfg(test)]
+    Inspect,
+    Restore {
+        this_computer: bool,
+    },
+}
+
+pub(in super::super) fn checked_set(
+    lock: &StateRootLock,
+    entry: &Path,
+    format: Option<u64>,
+    scope: IndexScope<'_>,
+    this_computer: Option<bool>,
+) -> CheckResult<super::super::CheckedSet> {
+    let mode = this_computer.map_or(Mode::Strict, |this_computer| Mode::Restore {
+        this_computer,
+    });
+    let inspection = classify(lock, entry, format, scope, mode)?;
+    let mut set = super::super::CheckedSet {
+        addresses: Vec::with_capacity(inspection.addresses.len()),
+        kept: Vec::new(),
+        replaced: Vec::new(),
+        reserved: Vec::new(),
+        keys: inspection.keys,
+    };
+    for (addr, status) in inspection.addresses {
+        match status {
+            ChatMatch::Kept => set.kept.push(addr.clone()),
+            ChatMatch::Replaced => set.replaced.push(addr.clone()),
+            ChatMatch::Reserved => set.reserved.push(addr.clone()),
+            _ => {}
+        }
+        set.addresses.push(addr);
+    }
+    Ok(set)
+}
+
+fn classify(
+    lock: &StateRootLock,
+    entry: &Path,
+    format: Option<u64>,
+    scope: IndexScope<'_>,
+    mode: Mode,
 ) -> CheckResult<ChatMatchInspection> {
     let state = checked_state(lock, format, scope)?;
     let mut incoming = walk_stopped_heads(
@@ -64,29 +122,8 @@ pub fn inspect_chat_matches(
     }
 
     let current = durable_current_heads(state, &incoming)?;
-    for ((addr, _), bind) in incoming.iter().zip(&binds) {
-        if occupied(state, addr, bind)? {
-            return Err(IN_USE);
-        }
-    }
-
-    let mut keys = KeyRequirements::default();
-    let root = StorageClass::Durable.store_root(state);
-    let backend = LocalBackend::for_state_root(&root, state);
-    for (addr, preview) in &incoming {
-        if current.contains(addr) {
-            let path = root.join("heads").join(&addr.0).join("head");
-            if !checked_type(&path, Metadata::is_file, NO_DESTINATION)? {
-                return Err(HERE_UNREADABLE);
-            }
-            let bytes = read_current_head(&backend, addr, HERE_UNREADABLE)?;
-            let local = head::preview_stopped(&bytes)
-                .map_err(|error| head_refusal(error, HERE_UNREADABLE))?;
-            if !same_lineage(preview, &local) {
-                return Err(IN_USE);
-            }
-            record_keys(&mut keys, local.cipher, local.deployment_ids);
-        }
+    if matches!(mode, Mode::Strict) && !current.is_empty() {
+        return Err(IN_USE);
     }
 
     let reservations = open_index(state, scope)?
@@ -97,21 +134,69 @@ pub fn inspect_chat_matches(
             ClassifyError::Index(error) => index_error(error),
         })?;
     let mut addresses = Vec::with_capacity(incoming.len());
-    for (addr, preview) in incoming {
+    let mut keys = KeyRequirements::default();
+    let root = StorageClass::Durable.store_root(state);
+    let backend = LocalBackend::for_state_root(&root, state);
+    for ((addr, preview), bind) in incoming.into_iter().zip(&binds) {
         let reservation = match &reservations {
             Some(results) => *results.get(&addr).ok_or(CheckError::NotFinished)?,
             None => BindClassification::Unreserved,
         };
+        let pending = move_pending(state, &addr, bind)?;
+        #[cfg(test)]
+        if matches!(mode, Mode::Inspect)
+            && (pending || move_fence::has_moved(state, &addr.0).map_err(move_read_error)?)
+        {
+            return Err(IN_USE);
+        }
         let status = match (current.contains(&addr), reservation) {
             (true, BindClassification::Unreserved | BindClassification::Exact) => {
-                ChatMatch::ProvisionalMatch
+                let path = root.join("heads").join(&addr.0).join("head");
+                if !checked_type(&path, Metadata::is_file, NO_DESTINATION)? {
+                    return Err(HERE_UNREADABLE);
+                }
+                let bytes = read_current_head(&backend, &addr, HERE_UNREADABLE)?;
+                let local = head::preview_stopped(&bytes)
+                    .map_err(|error| head_refusal(error, HERE_UNREADABLE))?;
+                if !same_lineage(&preview, &local) {
+                    return Err(IN_USE);
+                }
+                match mode {
+                    Mode::Strict => return Err(IN_USE),
+                    #[cfg(test)]
+                    Mode::Inspect => {
+                        if !preview.is_local || !local.is_local || preview.cipher != local.cipher {
+                            return Err(IN_USE);
+                        }
+                        record_keys(&mut keys, local.cipher, local.deployment_ids);
+                        ChatMatch::ProvisionalMatch
+                    }
+                    Mode::Restore { this_computer } => {
+                        disposition(state, &addr, &preview, &local, pending, this_computer)?
+                    }
+                }
             }
-            (false, BindClassification::Unreserved) => ChatMatch::New,
+            (false, BindClassification::Unreserved) => {
+                if pending
+                    || (!matches!(mode, Mode::Restore { .. })
+                        && move_fence::has_moved(state, &addr.0).map_err(move_read_error)?)
+                {
+                    return Err(IN_USE);
+                }
+                ChatMatch::New
+            }
+            (false, BindClassification::Exact)
+                if matches!(mode, Mode::Restore { .. }) && !pending =>
+            {
+                ChatMatch::Reserved
+            }
             (_, BindClassification::Conflict) | (false, BindClassification::Exact) => {
                 return Err(IN_USE);
             }
         };
-        record_keys(&mut keys, preview.cipher, preview.deployment_ids);
+        if status != ChatMatch::Kept {
+            record_keys(&mut keys, preview.cipher, preview.deployment_ids);
+        }
         addresses.push((addr, status));
     }
 
@@ -122,11 +207,68 @@ pub fn inspect_chat_matches(
         {
             return Ok(false);
         }
-        competing_head(backend, root, heads, addr, &references)
+        competing_head(
+            backend,
+            root,
+            heads,
+            addr,
+            &references,
+            !matches!(mode, Mode::Strict),
+        )
     })? {
         return Err(IN_USE);
     }
     Ok(ChatMatchInspection { addresses, keys })
+}
+
+fn disposition(
+    state: &Path,
+    addr: &SessionAddr,
+    incoming: &StoppedHeadPreview,
+    local: &StoppedHeadPreview,
+    pending: bool,
+    this_computer: bool,
+) -> CheckResult<ChatMatch> {
+    if matches!(
+        local.residence,
+        Residence::Creating(_) | Residence::Recovering(_)
+    ) {
+        return Err(HERE_UNREADABLE);
+    }
+    if pending || matches!(local.residence, Residence::Moving(_)) {
+        return if this_computer {
+            Err(IN_USE)
+        } else {
+            Ok(ChatMatch::Kept)
+        };
+    }
+    let closed = closed_here(state, addr, local)?;
+    let backup_closed = matches!(
+        incoming.residence,
+        Residence::Moved(_) | Residence::Archived(_)
+    );
+    Ok(match (this_computer, closed, backup_closed) {
+        (true, true, _) | (true, false, false) | (false, true, false) => ChatMatch::Replaced,
+        _ => ChatMatch::Kept,
+    })
+}
+
+pub(super) fn closed_here(
+    state: &Path,
+    addr: &SessionAddr,
+    local: &StoppedHeadPreview,
+) -> CheckResult<bool> {
+    let incarnation = hex(&local.incarnation.0);
+    let history = local.history_identity.map(|history| hex(&history.0));
+    Ok(matches!(
+        local.residence,
+        Residence::Moved(_) | Residence::Archived(_)
+    ) || move_fence::matching_moved(state, &addr.0, &incarnation, history.as_deref())
+        .map_err(move_read_error)?
+        .is_some()
+        || move_fence::left::matching(state, &addr.0, &incarnation, history.as_deref())
+            .map_err(move_read_error)?
+            .is_some())
 }
 
 fn durable_current_heads(
@@ -177,12 +319,9 @@ fn durable_current_heads(
 }
 
 fn same_lineage(incoming: &StoppedHeadPreview, local: &StoppedHeadPreview) -> bool {
-    incoming.is_local
-        && local.is_local
-        && incoming.triple == local.triple
+    incoming.triple == local.triple
         && incoming.session_id == local.session_id
         && incoming.incarnation == local.incarnation
-        && incoming.cipher == local.cipher
 }
 
 fn competing_head(
@@ -191,7 +330,17 @@ fn competing_head(
     heads: &Path,
     addr: &SessionAddr,
     references: &BTreeSet<String>,
+    recognize_misplaced: bool,
 ) -> CheckResult<bool> {
+    let claims_name =
+        |bind: &BindIdentity| references.contains(&broca_core::agent_session_ref(bind));
+    let stored_claims_name =
+        || Ok(stored_head(backend, root, heads, addr)?.is_some_and(|(bind, _)| claims_name(&bind)));
+    if !recognize_misplaced {
+        // Without a restore plan, trust only the last readable version at the head's own address;
+        // a misplaced current payload does not prove which chat lives there.
+        return stored_claims_name();
+    }
     let path = heads.join(&addr.0);
     if !checked_type(&path, Metadata::is_dir, NO_DESTINATION)?
         || !checked_type(&path.join("head"), Metadata::is_file, NO_DESTINATION)?
@@ -204,7 +353,7 @@ fn competing_head(
         Ok(Some((bytes, _))) => {
             if let Ok(triple) = head::stored_triple(&bytes) {
                 let bind = triple_bind(&triple);
-                if references.contains(&broca_core::agent_session_ref(&bind)) {
+                if claims_name(&bind) {
                     return Ok(true);
                 }
                 if broca_core::session_addr(&bind) == addr.0 {
@@ -215,6 +364,5 @@ fn competing_head(
         Ok(None) | Err(BackendError::Corrupt(_)) => {}
         Err(_) => return Err(CheckError::NotFinished),
     }
-    Ok(stored_head(backend, root, heads, addr)?
-        .is_some_and(|(bind, _)| references.contains(&broca_core::agent_session_ref(&bind))))
+    stored_claims_name()
 }

@@ -1,18 +1,14 @@
 use super::*;
 
-pub(super) enum Work<'a> {
-    Step(&'a mut HeldRequest),
-    Fallback {
-        step: u64,
-        nth: u32,
-        selection: &'a AuthSelection,
-        estimate: u64,
-    },
+pub(super) struct Fallback<'a> {
+    pub step: u64,
+    pub nth: u32,
+    pub selection: &'a AuthSelection,
+    pub estimate: u64,
 }
 
 pub(super) trait Questions {
     type Error;
-    const LINKED: bool;
 
     async fn priced(
         &mut self,
@@ -20,18 +16,6 @@ pub(super) trait Questions {
         request: VerdictRequest,
         deadline: Instant,
     ) -> Result<BudgetReply, Self::Error>;
-
-    async fn step(
-        &mut self,
-        budget: &RunBudget,
-        run_id: &str,
-        held: &mut HeldRequest,
-        deadline: Instant,
-    ) -> Result<BudgetReply, Self::Error>;
-
-    fn validate_hold(&self, _held: &HeldRequest, _hold: Option<&str>) -> Result<(), Self::Error> {
-        Ok(())
-    }
 }
 
 pub(super) struct Ordinary<'a> {
@@ -41,7 +25,6 @@ pub(super) struct Ordinary<'a> {
 
 impl Questions for Ordinary<'_> {
     type Error = Infallible;
-    const LINKED: bool = false;
 
     async fn priced(
         &mut self,
@@ -51,14 +34,16 @@ impl Questions for Ordinary<'_> {
     ) -> Result<BudgetReply, Infallible> {
         Ok(budget.ask(self.scope, request, self.paused, deadline).await)
     }
+}
 
+impl Ordinary<'_> {
     async fn step(
         &mut self,
         budget: &RunBudget,
         run_id: &str,
         held: &mut HeldRequest,
         deadline: Instant,
-    ) -> Result<BudgetReply, Infallible> {
+    ) -> BudgetReply {
         let reply = budget
             .ask_step(
                 self.scope,
@@ -72,7 +57,7 @@ impl Questions for Ordinary<'_> {
             // After a lookup refusal, the unanswered extension now fixes the form of its retry.
             budget.state.lock().unwrap().held_request = Some(held.clone());
         }
-        Ok(reply)
+        reply
     }
 }
 
@@ -81,15 +66,15 @@ fn fallback_request(id: &str, selection: &AuthSelection, estimate: u64) -> Verdi
 }
 
 impl RunBudget {
-    pub(super) async fn authorize_step<Q: Questions>(
+    pub(super) async fn authorize_step(
         &self,
         run_id: &str,
         hold_request_id: &str,
         mut held: HeldRequest,
-        questions: Q,
-    ) -> Result<Authorization, Q::Error> {
+        questions: Ordinary<'_>,
+    ) -> Result<Authorization, Infallible> {
         let answer = self
-            .authorize(run_id, hold_request_id, Work::Step(&mut held), questions)
+            .authorize_ordinary_step(run_id, hold_request_id, &mut held, questions)
             .await?;
         if let Authorization::Paused(pause) = &answer {
             let mut state = self.state.lock().unwrap();
@@ -99,55 +84,31 @@ impl RunBudget {
         Ok(answer)
     }
 
-    pub(super) async fn authorize<Q: Questions>(
+    async fn authorize_ordinary_step(
         &self,
         run_id: &str,
         hold_request_id: &str,
-        work: Work<'_>,
-        mut questions: Q,
-    ) -> Result<Authorization, Q::Error> {
+        held: &mut HeldRequest,
+        mut questions: Ordinary<'_>,
+    ) -> Result<Authorization, Infallible> {
         let deadline = Instant::now() + self.owner.bound();
         let hold_id = match self.usable_hold() {
-            Some(hold) => {
-                if let Work::Step(held) = &work {
-                    questions.validate_hold(held, Some(&hold))?;
-                }
-                hold
-            }
+            Some(hold) => hold,
             None => {
-                let open = match &work {
-                    Work::Step(held) => Self::opening_request(hold_request_id, &held.quote.request),
-                    Work::Fallback { selection, .. } => {
-                        fallback_request(hold_request_id, selection, 0)
-                    }
-                };
+                let open = Self::opening_request(hold_request_id, &held.quote.request);
                 match questions.priced(self, open, deadline).await? {
                     BudgetReply::Answer(verdict) => match *verdict {
                         Verdict::Allow { hold_id, .. } => {
-                            if let Work::Step(held) = &work {
-                                questions.validate_hold(held, hold_id.as_deref())?;
-                            }
                             let Some(hold) = hold_id else {
                                 // Recovering a saved placement is not a reservation for this step.
-                                return Ok(if self.is_marked() {
-                                    Authorization::HoldUnconfirmed
-                                } else {
-                                    Authorization::Ready
-                                });
+                                return Ok(self.no_open_hold());
                             };
                             self.learn_hold(hold.clone());
                             hold
                         }
                         verdict => {
-                            let Work::Step(held) = work else {
-                                return Ok(Authorization::Refused);
-                            };
-                            if !Q::LINKED {
-                                tracing::warn!(target: "budget", %run_id, "budget owner refused or carded a zero-estimate hold lookup");
-                            }
-                            if !Q::LINKED {
-                                held.quote.request.request_id = hold_request_id.to_owned();
-                            }
+                            tracing::warn!(target: "budget", %run_id, "budget owner refused or carded a zero-estimate hold lookup");
+                            held.quote.request.request_id = hold_request_id.to_owned();
                             let answer = pause(held, Some(hold_request_id), verdict);
                             return Ok(match answer {
                                 Authorization::Unavailable if self.is_marked() => {
@@ -162,26 +123,55 @@ impl RunBudget {
                 }
             }
         };
-        let (reply, held) = match work {
-            Work::Step(held) => {
-                held.quote.request.hold_id = Some(hold_id);
-                (
-                    questions.step(self, run_id, held, deadline).await?,
-                    Some(held),
-                )
-            }
-            Work::Fallback {
-                step,
-                nth,
-                selection,
-                estimate,
-            } => {
-                let id = format!("{}:fallback-{nth}", priced_step_id(run_id, step));
-                let request = fallback_request(&id, selection, estimate).with_hold_id(hold_id);
-                (questions.priced(self, request, deadline).await?, None)
+        held.quote.request.hold_id = Some(hold_id);
+        let reply = questions.step(self, run_id, held, deadline).await;
+        Ok(self.extension_answer(reply, Some(held)))
+    }
+
+    pub(super) async fn authorize_fallback<Q: Questions>(
+        &self,
+        run_id: &str,
+        hold_request_id: &str,
+        work: Fallback<'_>,
+        mut questions: Q,
+    ) -> Result<Authorization, Q::Error> {
+        let deadline = Instant::now() + self.owner.bound();
+        let hold_id = match self.usable_hold() {
+            Some(hold) => hold,
+            None => {
+                let open = fallback_request(hold_request_id, work.selection, 0);
+                match questions.priced(self, open, deadline).await? {
+                    BudgetReply::Answer(verdict) => match *verdict {
+                        Verdict::Allow { hold_id, .. } => {
+                            let Some(hold) = hold_id else {
+                                return Ok(self.no_open_hold());
+                            };
+                            self.learn_hold(hold.clone());
+                            hold
+                        }
+                        _ => return Ok(Authorization::Refused),
+                    },
+                    _ if self.is_marked() => return Ok(Authorization::HoldUnconfirmed),
+                    other => return Ok(unanswered(other)),
+                }
             }
         };
-        Ok(self.extension_answer(reply, held))
+        let id = format!(
+            "{}:fallback-{}",
+            priced_step_id(run_id, work.step),
+            work.nth
+        );
+        let request = fallback_request(&id, work.selection, work.estimate).with_hold_id(hold_id);
+        let reply = questions.priced(self, request, deadline).await?;
+        Ok(self.extension_answer(reply, None))
+    }
+
+    fn no_open_hold(&self) -> Authorization {
+        if self.is_marked() {
+            Authorization::HoldUnconfirmed
+        } else {
+            Authorization::Ready
+        }
     }
 
     fn extension_answer(
@@ -217,7 +207,6 @@ fn pause(held: &mut HeldRequest, opening_id: Option<&str>, verdict: Verdict) -> 
         // The opener's answer does not resolve an already submitted extension.
         id.to_owned()
     } else {
-        held.reply = ReplyState::Retained;
         held.quote.request.request_id.clone()
     };
     Authorization::Paused(Box::new(SpendLimitPause {

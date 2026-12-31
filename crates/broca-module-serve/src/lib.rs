@@ -18,6 +18,7 @@ static ALLOCATOR: broca_test_support::alloc::CountingAlloc =
 pub mod account_routing;
 pub mod agent_data;
 pub mod auth_routing;
+mod billing_owner;
 pub mod bus_events;
 pub mod bus_events_nats;
 pub mod cache_routing;

@@ -24,7 +24,7 @@ pub(super) fn reopen(command: LineageCmd) {
         LineageCmd::HarnessMove { reply, .. } => {
             let _ = reply.send(None);
         }
-        LineageCmd::Send { reply, .. } => {
+        LineageCmd::Send { reply, .. } | LineageCmd::SendWithFirstPayer { reply, .. } => {
             let _ = reply.send(SendOutcome::Reopen);
         }
         LineageCmd::Import { reply, .. } => {
@@ -33,7 +33,7 @@ pub(super) fn reopen(command: LineageCmd) {
         LineageCmd::Store { reply, .. } => {
             let _ = reply.send(crate::store_import::StoreOutcome::Reopen);
         }
-        LineageCmd::StoreRead { reply, .. } => {
+        LineageCmd::StoreRead { reply, .. } | LineageCmd::HeadAfterStart { reply } => {
             let _ = reply.send(crate::store_reads::StoreReadOutcome::Reopen);
         }
         LineageCmd::Cancel { reply, .. } | LineageCmd::CancelFrom { reply, .. } => {
@@ -103,7 +103,7 @@ pub(super) fn refuse(command: LineageCmd) {
         LineageCmd::Store { reply, .. } => {
             let _ = reply.send(crate::store_import::StoreOutcome::Reopen);
         }
-        LineageCmd::StoreRead { reply, .. } => {
+        LineageCmd::StoreRead { reply, .. } | LineageCmd::HeadAfterStart { reply } => {
             let _ = reply.send(crate::store_reads::StoreReadOutcome::Reopen);
         }
         LineageCmd::ResumeRestart { reply } => {
@@ -154,6 +154,7 @@ pub(super) fn refuse(command: LineageCmd) {
         #[cfg(test)]
         LineageCmd::PanicInActor => {}
         LineageCmd::Send { .. }
+        | LineageCmd::SendWithFirstPayer { .. }
         | LineageCmd::Status { .. }
         | LineageCmd::Cancel { .. }
         | LineageCmd::CancelFrom { .. }

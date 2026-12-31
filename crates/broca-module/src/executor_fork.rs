@@ -161,6 +161,8 @@ pub enum ForkCallRefusal {
     CatalogWithdrawn(broca_core::run::CatalogWithdrawn),
     /// No model list is available yet. Answered with the ordinary `transient` refusal.
     Transient(String),
+    /// The spending service did not authorize this attempt before its check ended.
+    SpendCheckUnavailable(broca_session_loop::spend_limit::SpendUnavailable),
     /// This executor can't serve the fork: no fork support, or a head config it can't send
     /// again. Answered `fork_unsupported`.
     Unsupported(String),

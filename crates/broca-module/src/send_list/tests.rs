@@ -218,3 +218,25 @@ async fn waits_that_overlap_count_once() {
     tokio::time::sleep(secs(9)).await;
     assert_eq!(waiting.left(), (secs(1), false));
 }
+
+/// The list may be used, but something later in the admission always finds that it may not. Each
+/// round ends at once, so the time limit never comes.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_is_always_decided_again_is_refused_in_the_end() {
+    let line = Arc::new(SendLine::default());
+    let list = List::usable_after(Some(Duration::ZERO));
+    let send = send(&line);
+    let start = Instant::now();
+    for _ in 0..MAX_ROUNDS {
+        assert!(decided(&send, &list, true, start).await.1.is_none());
+        send.decide_again();
+    }
+    assert!(decided(&send, &list, true, start).await.1.is_none());
+    send.decide_again();
+    let (after, refusal) = decided(&send, &list, true, start).await;
+    assert!(
+        matches!(refusal, Some(RunError::WaitingCantHelp(_))),
+        "{refusal:?}"
+    );
+    assert!(after < SEND_LIST_LIMIT, "{after:?}");
+}

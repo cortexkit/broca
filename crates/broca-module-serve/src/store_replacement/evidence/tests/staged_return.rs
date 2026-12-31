@@ -49,6 +49,8 @@ fn fixture(rig: &Rig, lock: &StateRootLock, original: bool) -> (Journal, ReturnR
         candidate: "candidate".into(),
         candidate_digest: "c".repeat(64),
         old_digest: old_digest.clone(),
+        closed_at_place: Vec::new(),
+        moved_at_place: Vec::new(),
         send_checkpoint: SendCheckpointSeal::fixture(),
         floors: RecordedFloors::default(),
     };

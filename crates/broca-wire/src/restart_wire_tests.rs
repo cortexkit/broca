@@ -5,6 +5,7 @@ fn restart_pause_status_and_invalid_policy_match_goldens() {
     scope_refusal_golden::assert_golden(
         RunStatusResponse::Paused {
             awaits: None,
+            model_change: None,
             resume_not_before_ms: None,
             held_calls: Vec::new(),
             auth_selection: None,

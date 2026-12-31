@@ -68,15 +68,32 @@ pub(super) fn exclude(
 /// only when the step stopped there: when a move, a pause or a resume follows it before another
 /// attempt. The caller adds the refusal it is just handling, whose attempt nothing follows yet.
 pub fn refused_in_step(records: &[(u64, Record)], run_id: &str, step_id: u64) -> Vec<Refusal> {
+    use broca_session_store::fold::operations::RecordedSettings;
     let mut read = Reading::default();
-    for (_, record) in records {
+    let mut settings: Option<RecordedSettings> = None;
+    for (seq, record) in records {
+        let changed = settings
+            .as_mut()
+            .is_some_and(|settings| settings.observe(*seq, record));
         match record {
             Record::RunStart(start) if start.run_id == run_id => {
+                settings = Some(RecordedSettings::new(*seq, start));
                 read = Reading {
                     account: start.auth_selection.as_ref().and_then(account_of),
                     step: 1,
                     ..Reading::default()
                 };
+            }
+            Record::ModelChange(_) if changed => {
+                read.stopped(step_id);
+                read.limit_was_last = false;
+                if let Some(entry) = settings.as_ref().and_then(|settings| settings.at(*seq)) {
+                    read.account = entry
+                        .refrozen_auth
+                        .as_ref()
+                        .or(entry.start.auth_selection.as_ref())
+                        .and_then(account_of);
+                }
             }
             Record::StepStart(start) if start.run_id == run_id => read.enter(start.step_id),
             Record::StepEnd(end) if end.run_id == run_id => {

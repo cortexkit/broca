@@ -277,15 +277,20 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         phases: &mut super::send_preview::HistoryPhases,
     ) -> Result<bool, ComparisonError> {
         phases.comparisons += 1;
-        let current_freeze = self.session.operations().run.as_ref().is_some_and(|run| {
-            run.run_id == attempt.run_id
-                && run.refrozen_render.is_none()
-                && !run.structured_downgraded
-                && run
-                    .start
-                    .as_ref()
-                    .is_some_and(|start| !start.declares_mid_run_apply())
-        });
+        let model_timeline = self
+            .session
+            .head()
+            .names(broca_records::floor::MODEL_CHANGE_FEATURE);
+        let current_freeze = !model_timeline
+            && self.session.operations().run.as_ref().is_some_and(|run| {
+                run.run_id == attempt.run_id
+                    && run.refrozen_render.is_none()
+                    && !run.structured_downgraded
+                    && run
+                        .start
+                        .as_ref()
+                        .is_some_and(|start| !start.declares_mid_run_apply())
+            });
         let target = routed_model(attempt)
             .map_err(|_| ComparisonError::Unavailable("previous_route_unavailable"))?;
         let digest: String = attempt
@@ -325,6 +330,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
                     run_id: &attempt.run_id,
                     step_id: attempt.step_id,
                     render_config,
+                    settings_seq: replay_seq.filter(|_| model_timeline),
                 });
         let started = std::time::Instant::now();
         let history = broca_session_loop::run::next_history_request(

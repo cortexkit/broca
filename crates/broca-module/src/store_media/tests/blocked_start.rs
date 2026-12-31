@@ -49,6 +49,7 @@ async fn blocked_start_tests_the_order_deadline_after_the_parts_read() {
                 account_allows: Some(&mut allowed),
                 bind: &bind,
                 queued_start: Some(Arc::new(check)),
+                selected: None,
             });
             let result = append_start(&mut writer, &records, with_media).await;
             assert_eq!(sample(), after_read);

@@ -182,6 +182,7 @@ mod tests {
         }
         let bytes = std::sync::Arc::new(Mutex::new(Vec::new()));
         let buffer = Buffer(bytes.clone());
+        broca_test_support::keep_log_interest();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
             .with_ansi(false)

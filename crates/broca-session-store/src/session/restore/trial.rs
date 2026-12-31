@@ -121,14 +121,14 @@ pub async fn trial_for_replacement<'a>(
         return Ok(None);
     }
 
-    let added_formats: Vec<_> = complete.missing_spending_formats().collect();
+    let added_formats: Vec<_> = complete.missing_formats.iter().copied().collect();
     let state = trial.state.get_mut().unwrap();
-    for name in complete.requires_spending_formats() {
+    for name in complete.required_formats(RestoreMode::Replacement) {
         if !store.has_feature(name)? {
             state.features.insert(name.to_owned());
         }
     }
-    complete.add_formats(&added_formats);
+    complete.name_missing_formats();
     if replacement_publishes(abort_version, highest, !added_formats.is_empty()) {
         state.head = (head::seal(&complete.head, &complete.key), publish_version);
     }

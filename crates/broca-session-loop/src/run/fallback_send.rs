@@ -9,6 +9,8 @@ use super::*;
 use crate::account_move::Sending;
 use broca_core::provider::BeforeAttempt;
 
+mod linked;
+
 fn fallback_render<'a>(admission: &'a Admission, model: &ModelHandle) -> Option<&'a Value> {
     crate::refusal::frozen_fallbacks(&admission.render_config)
         .find_map(|(fallback, render)| (fallback == *model).then_some(render))
@@ -108,7 +110,46 @@ pub(super) struct FallbackSend<'a> {
     pub credited: bool,
 }
 
+pub(super) enum Withheld {
+    Payer(Box<ProviderError>),
+    Interrupted,
+}
+
+impl Withheld {
+    pub(super) fn step_failure<P, T>(
+        self,
+        seams: &Seams<'_, P, T>,
+        retries: u32,
+    ) -> super::StepFailure {
+        match self {
+            Self::Payer(error) => super::StepFailure::Error(error, retries, None),
+            Self::Interrupted if seams.cancel.is_cancelled() => super::StepFailure::Cancelled,
+            Self::Interrupted => super::StepFailure::Restarted,
+        }
+    }
+}
+
 impl FallbackSend<'_> {
+    pub async fn check<W: Writer, P: Provider, T>(
+        &self,
+        writer: &mut W,
+        seams: &Seams<'_, P, T>,
+        admission: &Admission,
+        opts: &CallOptions,
+    ) -> Result<Result<bool, Withheld>, LoopError> {
+        let scope = match spend_limit::linked::linked_scope(writer, seams) {
+            Ok(Some(scope)) => scope,
+            Ok(None) => {
+                let allowed = self.allowed(writer, seams, admission, opts).await;
+                return Ok(spend_limit::linked::local_error(seams)
+                    .map(|error| Withheld::Payer(Box::new(error)))
+                    .map_or(Ok(allowed), Err));
+            }
+            Err(error) => return Ok(Err(Withheld::Payer(error))),
+        };
+        self.linked(writer, seams, admission, opts, &scope).await
+    }
+
     /// Whether the fallback may be sent: its price is still there, and the spending service, when
     /// it applies to this sign-in, reserved its cost. A refused spend never pauses the run, since
     /// the model's own refusal is an answer already.
@@ -173,19 +214,27 @@ impl FallbackSend<'_> {
 /// refusal as the step's answer.
 pub(super) async fn allowed_resend<W: Writer, P: Provider, T>(
     target: Option<ModelHandle>,
-    writer: &W,
+    writer: &mut W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
     (step_id, refused): (u64, &Step),
     opts: &CallOptions,
-) -> Option<ModelHandle> {
-    let target = target?;
-    // Without a measured prompt, its rendered size is all there is, at four bytes a token.
+) -> Result<Result<Option<ModelHandle>, Withheld>, LoopError> {
+    let Some(target) = target else {
+        return Ok(Ok(None));
+    };
+    // Without a measured prompt, use its size, keeping native media out of the byte estimate.
     let prompt_tokens = refused.usage.fill_tokens().unwrap_or_else(|| {
         seams
             .provider
-            .request_len(opts)
-            .map_or(0, |bytes| bytes as u64 / 4)
+            .media_input_tokens(opts)
+            .unwrap_or_else(|| {
+                seams
+                    .provider
+                    .request_len(opts)
+                    .map(|bytes| bytes as u64 / 4)
+            })
+            .unwrap_or(0)
     });
     let send = FallbackSend {
         step: step_id,
@@ -194,9 +243,10 @@ pub(super) async fn allowed_resend<W: Writer, P: Provider, T>(
         prompt_tokens,
         credited: false,
     };
-    send.allowed(writer, seams, admission, opts)
-        .await
-        .then_some(target)
+    Ok(send
+        .check(writer, seams, admission, opts)
+        .await?
+        .map(|allowed| allowed.then_some(target)))
 }
 
 /// How many attempts at a fallback step `step_id` already recorded. The next fallback send of

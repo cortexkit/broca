@@ -138,7 +138,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             WHERE published_ms IS NULL AND best_effort=0;
          CREATE INDEX IF NOT EXISTS bus_event_age ON bus_event_outbox(at_ms);
          -- Send state notices (`event.broca.send_state.v1.{sender}`), one row per change of a
-         -- keyed send. The message id is the notice's own (`{session_ref}:{send_id}:{seq}`), so
+         -- keyed send. The message id is the notice's own (`{sender}:{session_ref}:{send_id}:{seq}`), so
          -- recording a change twice adds nothing. Published after run events, in insertion order.
          CREATE TABLE IF NOT EXISTS send_state_outbox (
             message_id TEXT PRIMARY KEY, subject TEXT NOT NULL, session_ref TEXT NOT NULL,
@@ -164,7 +164,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
 pub struct Publication {
     /// The bus message id: for a run event, the key `run.event.get` fetches its body by,
     /// `<session_ref>:advanced:<seq>` for a compaction advance notice,
-    /// `<session_ref>:<send_id>:<seq>` for a send state notice, and the fact's event id for a
+    /// `<sender>:<session_ref>:<send_id>:<seq>` for a new send state notice, and the fact's event id for a
     /// route fact.
     pub event_key: String,
     pub subject: String,
@@ -1133,7 +1133,7 @@ fn insert_send_states(
         };
         tx.execute(
             "INSERT OR IGNORE INTO send_state_outbox(message_id,subject,session_ref,send_id,seq,body,at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![notice.message_id(), subject, notice.session_ref, notice.send_id, sqlite_integer(notice.seq)?, body, sqlite_integer(now_ms)?],
+            params![notice.message_id(sender), subject, notice.session_ref, notice.send_id, sqlite_integer(notice.seq)?, body, sqlite_integer(now_ms)?],
         )?;
     }
     Ok(refused)
@@ -1925,7 +1925,7 @@ mod tests {
             .acknowledge_bus_event(&run_event, PublishReceipt::new(1, false), 1001)
             .unwrap();
         let published = store.pending_bus_event().unwrap().unwrap();
-        assert_eq!(published.event_key, "ses_ref:send-1:4");
+        assert_eq!(published.event_key, "aft:ses_ref:send-1:4");
         assert!(
             published
                 .subject
@@ -1964,6 +1964,71 @@ mod tests {
         assert_eq!(rows, 0, "a day-old notice is pruned");
     }
 
+    #[test]
+    fn a_shared_turn_end_notifies_both_senders_that_chose_the_same_key() {
+        let store = enabled();
+        let notice = send_state("job:1", 7, "finished");
+        let changes = [
+            ("sender-a".into(), notice.clone()),
+            ("sender-b".into(), notice.clone()),
+        ];
+        for at in [1000, 1001] {
+            assert!(store.record_send_states(&changes, at).unwrap());
+        }
+        let first = store.pending_bus_event().unwrap().unwrap();
+        assert!(first.subject.ends_with(".send_state.v1.sender-a"));
+        assert_eq!(first.body, notice.to_bytes().unwrap());
+        store
+            .acknowledge_bus_event(&first, PublishReceipt::new(1, false), 1002)
+            .unwrap();
+        let second = store
+            .pending_bus_event()
+            .unwrap()
+            .expect("the second sender still needs a notice");
+        assert!(second.subject.ends_with(".send_state.v1.sender-b"));
+        assert_ne!(first.event_key, second.event_key);
+        assert_eq!(second.body, first.body);
+        assert_eq!(second.headers, first.headers);
+        assert_eq!(first.event_key, "sender-a:ses_ref:job:1:7");
+        assert_eq!(second.event_key, "sender-b:ses_ref:job:1:7");
+        store
+            .acknowledge_bus_event(&second, PublishReceipt::new(2, false), 1003)
+            .unwrap();
+        assert!(store.pending_bus_event().unwrap().is_none());
+    }
+
+    #[test]
+    fn send_state_queued_before_an_update_keeps_its_original_bus_id() {
+        let store = enabled();
+        let prior = send_state("aft:job:1", 7, "paused");
+        let prior_id = "ses_ref:aft:job:1:7";
+        let subject = prior
+            .subject(&AccountNames::derive("box_test").unwrap(), "sender-b")
+            .unwrap();
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO send_state_outbox(message_id,subject,session_ref,send_id,seq,body,at_ms) VALUES(?1,?2,?3,?4,7,?5,1000)",
+            params![prior_id, subject, prior.session_ref, prior.send_id, prior.to_bytes().unwrap()],
+        ).unwrap();
+        let notice = send_state("job:1", 7, "paused");
+        assert!(store
+            .record_send_states(&[("aft".into(), notice.clone())], 1001)
+            .unwrap());
+        let old = store.pending_bus_event().unwrap().unwrap();
+        assert_eq!(old.event_key, prior_id);
+        assert_eq!(old.subject, subject);
+        assert_eq!(old.body, prior.to_bytes().unwrap());
+        store
+            .acknowledge_bus_event(&old, PublishReceipt::new(1, false), 1002)
+            .unwrap();
+        let new = store.pending_bus_event().unwrap().unwrap();
+        assert_eq!(new.event_key, "aft:ses_ref:job:1:7");
+        assert_eq!(new.body, notice.to_bytes().unwrap());
+        store
+            .acknowledge_bus_event(&new, PublishReceipt::new(2, false), 1003)
+            .unwrap();
+        assert!(store.pending_bus_event().unwrap().is_none());
+    }
+
     /// Writes sample files of send state notices, for the modules that read them to check
     /// their decoders against, when `BROCA_SEND_STATE_SAMPLES` names a folder: one file per state as the publisher sends it (subject, message id, headers and
     /// the body's exact bytes), recorded and read back through the outbox.
@@ -1977,7 +2042,7 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         store.enable_bus_events("box_test").unwrap();
         let reference = agent_session_ref(&session());
-        let cases: [(&str, &str, u64, &'static str); 8] = [
+        let cases: [(&str, &str, u64, &'static str); 9] = [
             ("aft", "aft-notice-1", 41, "pending"),
             ("aft", "aft-notice-1", 44, "active"),
             ("aft", "aft-notice-2", 45, "superseded"),
@@ -1986,6 +2051,7 @@ mod tests {
             ("occipital", "app-send-7", 51, "active"),
             ("occipital", "app-send-7", 60, "paused"),
             ("occipital", "app-send-7", 72, "finished"),
+            ("aft", "app-send-7", 72, "finished"),
         ];
         for (index, (sender, send_id, seq, state)) in cases.into_iter().enumerate() {
             let notice = SendStateNotice {

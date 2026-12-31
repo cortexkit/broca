@@ -36,12 +36,14 @@ use broca_session_store::keys::{Cipher, DeploymentKey};
 use broca_session_store::metrics::{accounted, step, Step};
 use broca_session_store::record::{PartKind, PartRef};
 use broca_session_store::session::{Position, Recovery, Session, SessionError};
+use broca_store::SqliteStore;
 use tokio::sync::mpsc;
 
 use crate::closed_view_load;
 use crate::executor::RunExecutor;
 use crate::registry::{ActorHandle, OpenError, RegistryHandle};
 use crate::store_actor::{Lifecycle, StoreActor};
+use crate::store_head::folder_claim::retirement::{RetirementError, RetirementGuard};
 use crate::store_status::outgoing::Snapshot;
 
 /// The capacity of a store session's command channel.
@@ -118,6 +120,7 @@ pub(crate) type CheckedRead<A> =
 pub struct StoreRuntime {
     state_root: PathBuf,
     outgoing_receipts: Option<Arc<Snapshot>>,
+    run_index: Option<Arc<SqliteStore>>,
     /// The mode of the sessions this runtime creates.
     new_sessions: Cipher,
     deployment: Arc<DeploymentKey>,
@@ -424,6 +427,7 @@ impl StoreRuntime {
         Ok(Self {
             state_root: state_root.to_path_buf(),
             outgoing_receipts: None,
+            run_index: None,
             new_sessions,
             deployment,
             keys_loaded: tokio::sync::watch::Sender::new(()),
@@ -506,6 +510,12 @@ impl StoreRuntime {
         self.outgoing_receipts
             .as_ref()
             .filter(|snapshot| !snapshot.is_empty())
+    }
+
+    pub(crate) fn unknown_outgoing_address(&self, key: &BindIdentity) -> bool {
+        self.outgoing_receipts
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.unknown_address(|| broca_core::session_addr(key)))
     }
 
     #[cfg(test)]
@@ -672,6 +682,26 @@ impl StoreRuntime {
         &self.state_root
     }
 
+    fn run_index_path(&self) -> PathBuf {
+        // The claim key uses the opening path's spelling, not a canonicalized path.
+        self.state_root.join("run-index.db")
+    }
+
+    /// Retire the local folder permission before changing the session head.
+    /// The caller must keep its session lease or move cut exclusion until the guard drops.
+    pub(crate) fn retire_folder_evidence(
+        &self,
+        bind: &BindIdentity,
+    ) -> Result<RetirementGuard<'_>, RetirementError> {
+        RetirementGuard::retire(self.run_index.as_deref(), &self.run_index_path(), bind)
+    }
+
+    #[cfg(feature = "test-clock")]
+    #[doc(hidden)]
+    pub fn run_index_for_test(&self) -> Option<(&Arc<SqliteStore>, PathBuf)> {
+        Some((self.run_index.as_ref()?, self.run_index_path()))
+    }
+
     /// The views kept of sessions no actor holds.
     pub fn views(
         &self,
@@ -741,8 +771,7 @@ impl StoreRuntime {
             #[cfg(all(test, feature = "test-clock"))]
             self.closed_payer_test
                 .probe(closed_payer::Probe::MovementHead);
-            let Some((stored, _)) = self
-                .backend(class)
+            let Some((stored, _)) = self.backend(class)
                 .read_stored_head(&SessionAddr(broca_core::session_addr(key)))
                 .map_err(|error| {
                     tracing::warn!(session = ?key, ?error, "read the session's stored head to check its move");
@@ -756,10 +785,7 @@ impl StoreRuntime {
             Ok(Some(head))
         };
         use broca_records::move_fence::Tombstone;
-        if let Some(tombstone) =
-            broca_records::move_fence::read_json::<Tombstone>(&self.moved_file(key))
-                .map_err(|error| fence_unread(key, &error))?
-        {
+        if let Some(tombstone) = self.move_tombstone(key)? {
             if let Tombstone::Archived(archived) = tombstone {
                 return Err(OpenError::SessionArchived {
                     archive: archived.archive,
@@ -806,7 +832,10 @@ impl StoreRuntime {
     /// arrival leaves that in place until its last step.
     pub(crate) fn refuse_unfinished_move(&self, key: &BindIdentity) -> Result<(), OpenError> {
         use broca_records::move_fence::{read_json, Freeze};
-        let moving = self.moved_file(key).with_extension("moving");
+        let moving = broca_records::move_fence::moving_path(
+            &self.state_root,
+            &broca_core::session_addr(key),
+        );
         match read_json::<Freeze>(&moving).map_err(|error| fence_unread(key, &error))? {
             Some(freeze) => Err(OpenError::SessionMoving {
                 cut_id: freeze.cut_id,
@@ -819,32 +848,72 @@ impl StoreRuntime {
     /// deleted since: its name stays held until it comes back. With `write`, also while a move
     /// brings it here.
     pub(crate) fn check_absent(&self, key: &BindIdentity, write: bool) -> Result<(), OpenError> {
-        use broca_records::move_fence::{read_json, Tombstone};
-        let fence = read_json::<Tombstone>(&self.moved_file(key))
-            .map_err(|error| fence_unread(key, &error))?;
-        match fence {
+        match self.move_tombstone(key)? {
             Some(_) => self.check_move(key, write),
             None if write => self.check_arrives(key),
             None => Ok(()),
         }
     }
 
-    /// The file that says that the session `key` has moved to another computer or into an archive.
+    /// The legacy fence filename used by test fixtures.
+    #[cfg(test)]
     pub(crate) fn moved_file(&self, key: &BindIdentity) -> PathBuf {
-        self.state_root
-            .join("session-store-moves/fences")
-            .join(broca_core::session_addr(key))
-            .with_extension("moved")
+        broca_records::move_fence::moved_path(
+            &self.state_root,
+            &broca_core::session_addr(key),
+            None,
+        )
     }
 
-    /// Whether the session `key` has moved to another computer or into an archive, by its move
-    /// fence alone. Every finished release leaves that file and only the session's return removes
-    /// it, so a caller that asks often needn't look for the session's head as
-    /// [`check_move`](Self::check_move) does. A fence that can't be read counts as still here.
+    /// Whether the session left a terminal fence. A fence that can't be read counts as still here.
     pub(crate) fn has_left(&self, key: &BindIdentity) -> bool {
-        let fence = self.moved_file(key);
-        broca_records::move_fence::read_json::<broca_records::move_fence::Tombstone>(&fence)
+        self.move_tombstone(key)
             .is_ok_and(|tombstone| tombstone.is_some())
+    }
+
+    pub(crate) fn move_tombstone(
+        &self,
+        key: &BindIdentity,
+    ) -> Result<Option<broca_records::move_fence::Tombstone>, OpenError> {
+        use broca_records::move_fence;
+        use broca_session_store::{codec::hex, head};
+        let addr = SessionAddr(broca_core::session_addr(key));
+        let unread = |error| fence_unread(key, &error);
+        let legacy = || move_fence::read_moved(&self.state_root, &addr.0, None).map_err(unread);
+        let bytes = self.stored_head_bytes(&addr);
+        if let Ok(Some(bytes)) = &bytes {
+            if let Ok((incarnation, history)) = head::stored_history(bytes) {
+                return move_fence::matching_moved(
+                    &self.state_root,
+                    &addr.0,
+                    &hex(&incarnation.0),
+                    history.map(|id| hex(&id.0)).as_deref(),
+                )
+                .map_err(unread);
+            }
+        }
+        // A legacy mark already reserved a headless address before scoped marks existed.
+        if let Some(mark) = legacy()? {
+            return Ok(Some(mark));
+        }
+        for (name, history) in move_fence::moved_names(&self.state_root).map_err(unread)? {
+            if name != addr.0 || history.is_none() {
+                continue;
+            }
+            if !matches!(bytes, Ok(None)) {
+                return Err(unread(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "cannot identify the move fence without the stored head",
+                )));
+            }
+            if let Some(mark) =
+                move_fence::read_moved(&self.state_root, &addr.0, history.as_deref())
+                    .map_err(unread)?
+            {
+                return Ok(Some(mark));
+            }
+        }
+        Ok(None)
     }
 
     /// The class of the root holding the session `key`'s head, `None` when no root holds it.
@@ -983,9 +1052,15 @@ impl StoreRuntime {
             }
         }
         // Still moving: read it as it is, without keeping the view.
-        match load_stored_view(backend, &addr, &triple(key), self.deployment(), reason)
-            .await
-            .map(Box::new)
+        match Box::pin(load_stored_view(
+            backend,
+            &addr,
+            &triple(key),
+            self.deployment(),
+            reason,
+        ))
+        .await
+        .map(Box::new)
         {
             Ok(view) => {
                 let position = view.position();
@@ -1102,13 +1177,14 @@ impl StoreRuntime {
         stream_head: Option<Option<broca_core::Cursor>>,
         stay: Stay,
     ) -> Result<crate::store_read::StoredView<LocalBackend>, SessionError> {
-        let view = Session::view_at(
+        // Only a cache miss runs the large future that rebuilds session state from the log.
+        let view = Box::pin(Session::view_at(
             self.backend(class),
             SessionAddr(broca_core::session_addr(key)),
             &triple(key),
             self.deployment(),
             &position,
-        )
+        ))
         .await
         .map(Box::new)?;
         if view.position() == position {
@@ -1331,11 +1407,17 @@ impl StoreRuntime {
         }
         let expiry_timing = Phase::Expiry.start();
         let expiry = if ownership_probe.is_some() {
-            registry.probe_bind_expiry(self, key, Some(class)).await?
+            Box::pin(registry.probe_bind_expiry(self, key, Some(class))).await?
         } else {
-            registry
-                .check_expired_on(self, key, run, Some(class), !upload_link)
-                .await?
+            // On the heap: it holds everything that deleting a due session needs, which few reads do.
+            Box::pin(registry.check_expired_on(
+                self,
+                key,
+                run,
+                Some(class),
+                !upload_link && !request.is_model_costs(),
+            ))
+            .await?
         };
         drop(expiry_timing);
         if let Some(proof) = &mut ownership_probe {
@@ -1421,7 +1503,10 @@ impl StoreRuntime {
             }
             position = None;
         }
-        if !request.is_authorization() && (!head || no_actor) && registry.open_handle(key).is_none()
+        if !request.is_authorization()
+            && !request.is_model_costs()
+            && (!head || no_actor)
+            && registry.open_handle(key).is_none()
         {
             let view_timing = Phase::View.start();
             let current = match probed.take() {
@@ -1466,7 +1551,7 @@ impl StoreRuntime {
                 // The background inventory is only a liveness aid. This session's actor
                 // must recover before any read can observe state that recovery would change.
                 let _actor = Phase::Actor.start();
-                Box::pin(registry.actor_for_mode(key, None, None, true, None)).await?;
+                Box::pin(registry.recover_for_store_read(key)).await?;
             }
         }
         let reached_actor = match self
@@ -1608,7 +1693,11 @@ impl StoreRuntime {
         {
             return Err(view_error(key, SessionError::Moved).into());
         }
-        if !upload_link && !request.is_authorization() && recovery_changes_reads(&view) {
+        if !upload_link
+            && !request.is_authorization()
+            && !request.is_model_costs()
+            && recovery_changes_reads(&view)
+        {
             // The actor closed before answering. Refuse rather than serve a pre-recovery
             // snapshot; a later read will reopen it through the same barrier.
             return Err(view_error(key, SessionError::NeedsRecovery).into());
@@ -1624,16 +1713,16 @@ impl StoreRuntime {
         {
             self.keep_parked_status(key, class, &view);
         }
-        let reply = self
-            .read_stored(
-                key,
-                class,
-                &view,
-                slot,
-                &request,
-                expiry.deletion_generation,
-            )
-            .await;
+        // The largest stored reply should not enlarge every read's future.
+        let reply = Box::pin(self.read_stored(
+            key,
+            class,
+            &view,
+            slot,
+            &request,
+            expiry.deletion_generation,
+        ))
+        .await;
         if let Some(proof) = ownership_probe {
             proof.note_view(self, key, class, &view, registry).await;
         }
@@ -1805,8 +1894,7 @@ impl StoreRuntime {
                     compaction,
                 }) => {
                     if let crate::store_reads::StoreReadRequest::HeldCalls { call_keys } = request {
-                        match self
-                            .read_held_calls(key, class, call_keys, Some(position))
+                        match Box::pin(self.read_held_calls(key, class, call_keys, Some(position)))
                             .await
                         {
                             Ok(Some(reply)) => return ByActor::Answered(Ok(Box::new(reply))),
@@ -1890,9 +1978,8 @@ impl StoreRuntime {
                             context.live_step = live_step.as_deref();
                             context.entry_speaks_for = entry_speaks_for;
                             context.token_counts = Some(counts);
-                            return ByActor::Answered(Ok(Box::new(
-                                execute(&view, &context, request).await,
-                            )));
+                            let reply = Box::pin(execute(&view, &context, request)).await;
+                            return ByActor::Answered(Ok(Box::new(reply)));
                         }
                         // The actor sealed since it answered: ask it again.
                         Err(SessionError::Moved) => continue,
@@ -2280,6 +2367,8 @@ pub struct StoreRuntimeSetup {
     pub state_root: PathBuf,
     /// Verified send evidence from the most recent store replacement, if any.
     pub outgoing_receipts: Option<Arc<Snapshot>>,
+    /// The already-open `run-index.db` under `state_root`. Only a standalone test can omit it.
+    pub run_index: Option<Arc<SqliteStore>>,
     pub executor: Arc<dyn RunExecutor>,
     pub idle_ttl: Duration,
     /// `import.roots` from `broca.jsonc` (see [`StoreRuntime::with_import_roots`]).
@@ -2332,6 +2421,7 @@ impl StoreRuntimeSetup {
             .with_import_roots(self.import_roots.clone())
             .with_part_folders(self.part_folders.clone())
             .with_omp_agent_folders(self.omp_agent_folders.clone());
+        runtime.run_index = self.run_index.clone();
         if let Some(billing) = &self.billing {
             runtime = runtime.with_billing(billing.clone());
         }
@@ -2656,9 +2746,20 @@ fn session_in_two_classes(
 /// `symlink_metadata` of its head in each root. A head that can't be checked is an error, never
 /// read as absent, and a head in two roots is refused `session_in_two_classes`.
 fn head_class(state_root: &Path, key: &BindIdentity) -> Result<Option<StorageClass>, OpenError> {
+    let address = SessionAddr(broca_core::session_addr(key));
+    let durable = LocalBackend::new(StorageClass::Durable.store_root(state_root));
+    if durable.restore_key_absent(&address).map_err(|error| {
+        open_error(
+            key,
+            SessionError::from(broca_session_store::backend::BackendError::from(error)),
+            false,
+        )
+    })? {
+        return Err(stored_key_unavailable());
+    }
     broca_records::session_storage::session_storage_class_by(
         state_root,
-        &broca_core::session_addr(key),
+        &address.0,
         head_present,
     )
     .map_err(

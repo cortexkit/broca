@@ -79,7 +79,7 @@ fields!(Conversation {
     changes,
     open_sources,
     tool_repetition,
-} runtime { session });
+} runtime { session, episode_switch, copied_model_boundaries });
 
 fields!(HighMarks { number, runner });
 fields!(PersistentDeadline {

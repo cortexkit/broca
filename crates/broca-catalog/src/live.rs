@@ -1187,7 +1187,12 @@ fn resolve_provider_inner(
             // The override endpoint is opaque (no catalog model spec) — the transform, if
             // wired, falls back to its own persisted limit.
             context_limit: None,
-            trust_id: None,
+            // None of these settings come from the list, but the run was admitted under it and is
+            // judged by it like any other. Without the id, a run would never be let start.
+            trust_id: opts
+                .model_list()
+                .ok()
+                .and_then(|list| list.trust_id().map(str::to_owned)),
         });
     }
 

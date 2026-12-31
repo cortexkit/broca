@@ -24,8 +24,8 @@ use super::super::evidence::{
 };
 use super::super::exchange::{project_chats, CheckedWriter, ProjectionDirection};
 use super::super::handoff::{ENTRY, MODULE};
-use super::super::{place, start, undo};
-use super::{CheckResult, STOP};
+use super::super::{command::UndoOutcome, place, start};
+use super::{receive_undo, CheckResult, STOP};
 
 pub(super) const AT: u64 = 1200;
 pub(super) const RUN: &str = "transaction-fixture";
@@ -88,6 +88,15 @@ impl Rig {
     pub fn taken_back(&self) -> PathBuf {
         self.undo.join(TAKEN_BACK_NAME)
     }
+    pub fn kept(&self) -> PathBuf {
+        let lock = crate::state_root_lock::acquire(&self.state).unwrap();
+        let pointer = Evidence::new(&lock, self.run)
+            .unwrap()
+            .read_send_pointer()
+            .unwrap()
+            .unwrap();
+        super::super::evidence::kept_return::folder(&self.state, pointer.seal().unwrap().exchange())
+    }
     pub fn private(&self) -> PathBuf {
         self.state.join(format!("{PRIVATE_PREFIX}{}", self.run))
     }
@@ -131,7 +140,7 @@ impl Rig {
         if phase != Phase::Start {
             step["undo"] = json!(self.undo);
         }
-        if phase == Phase::Place {
+        if matches!(phase, Phase::Place | Phase::Check) {
             step["folder"] = json!(self.backup);
             step["document_sha256"] =
                 json!(sha(&fs::read(self.backup.join(DOCUMENT_NAME)).unwrap()));
@@ -231,7 +240,7 @@ impl Rig {
         .await
     }
 
-    pub async fn undo(&self, run: &Attempt<'_>) -> CheckResult<()> {
+    pub async fn undo(&self, run: &Attempt<'_>) -> CheckResult<UndoOutcome> {
         let call = Call::parse([
             "--undo",
             self.undo.to_str().unwrap(),
@@ -240,24 +249,15 @@ impl Rig {
             "--json",
         ])
         .unwrap();
-        let mut reply = self.reply(Phase::Undo);
-        run.answers.set(run.answers.get() + 1);
-        let answer = match run.answer {
-            Some(answer) => answer(run.answers.get() - 1, &mut reply).map(|()| decode(reply)),
-            None => Ok(decode(reply)),
-        };
-        undo::transaction_driver::drive(
-            &call,
-            async |root: &Path,
-                   writer: CheckedWriter<'_>,
-                   direction,
-                   worked: &mut dyn FnMut(u64) -> CheckResult<()>| {
-                assert_eq!(direction, ProjectionDirection::Reverted);
-                self.project(root, writer, direction, run, worked).await
-            },
-            &mut |_| Ok(()),
-            answer,
-        )
+        receive_undo(&call, &mut |_| Ok(()), async || {
+            let mut reply = self.reply(Phase::Undo);
+            let i = run.answers.get();
+            run.answers.set(i + 1);
+            if let Some(answer) = run.answer {
+                answer(i, &mut reply)?;
+            }
+            Ok(decode(reply))
+        })
         .await
     }
 
@@ -376,6 +376,7 @@ pub(super) fn keys(status: KeyStatus) -> PreparationKeys {
     PreparationKeys {
         deployment: Arc::new(DeploymentKey::unloaded(None)),
         status,
+        absent: Default::default(),
     }
 }
 

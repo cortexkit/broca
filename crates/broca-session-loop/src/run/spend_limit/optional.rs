@@ -76,4 +76,4 @@ pub(in crate::run) async fn check_optional<W: Writer, P: Provider, T>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::run) mod tests;

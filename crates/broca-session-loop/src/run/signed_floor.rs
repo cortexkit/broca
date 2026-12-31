@@ -229,7 +229,21 @@ pub(super) async fn render_history<W: Writer>(
                 _ => None,
             }
         });
-        let cut = if let Some(attempt) = attempt {
+        let changed_since_attempt = records.as_ref().is_some_and(|records| records.iter().any(|record| {
+            matches!(record, Record::ModelChange(change) if change.run_id == from.run_id
+                && matches!(change.phase, broca_session_store::record::ModelChangePhase::Sending | broca_session_store::record::ModelChangePhase::Failed))
+        }));
+        let cut = if changed_since_attempt
+            && current.is_some_and(|run| run.model_placement().is_some())
+        {
+            // The last attempt can belong to the previous model even though it
+            // has the same run id. Cut where the new episode sees its history.
+            let before =
+                run_start_ordinal(writer, &from.run_id).unwrap_or(writer.conversation().placed);
+            retry(|| name_cut(writer, before))
+                .await?
+                .ok_or(LoopError::Unsupported(UNVERIFIABLE))?
+        } else if let Some(attempt) = attempt {
             retry(|| resolve_cut(writer, attempt))
                 .await?
                 .ok_or(LoopError::Unsupported(UNVERIFIABLE))?

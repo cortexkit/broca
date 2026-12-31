@@ -330,6 +330,16 @@ state! {
             reset: "never",
             bound: Bound::Fixed,
         },
+        20 opt [must] episode_switch: Box<EpisodeSwitch> => {
+            owner: "model admission",
+            reset: "model change outcome, first answer or run end",
+            bound: Bound::Fixed,
+        },
+        21 rep pub(crate) [must] copied_model_boundaries: ModelBoundary => {
+            owner: "storage",
+            reset: "replay of the copied transcript",
+            bound: Bound::OpenWork("one entry per retained ledger boundary awaiting replay"),
+        },
     }
     runtime {
         /// Which placed window messages changed after they were placed, for a reader that keeps
@@ -456,6 +466,31 @@ impl crate::held::HeldBytes for WindowChanges {
 }
 
 impl Conversation {
+    /// Ledger frames are sealed before the open log copies its transcript. Preserve
+    /// just the model boundaries still needed to fold that suffix again.
+    pub(crate) fn carry_model_boundaries<'a>(
+        &mut self,
+        records: impl IntoIterator<Item = (u64, &'a Record)>,
+    ) {
+        let mut state = Self::starting(self.appends_in_conversation, self.session);
+        state.episode_switch.clone_from(&self.episode_switch);
+        state
+            .copied_model_boundaries
+            .clone_from(&self.copied_model_boundaries);
+        for (seq, record) in records {
+            if let Record::Assistant(answer) = record {
+                state.replay_model_boundaries(seq);
+                state.end_model_episode_on_answer(&answer.run_id, answer.step_id);
+            } else if let Some(boundary) = state.capture_model_boundary(seq, record) {
+                self.copied_model_boundaries.push(boundary);
+            }
+        }
+        self.copied_model_boundaries
+            .sort_unstable_by_key(|boundary| std::cmp::Reverse(boundary.seq));
+        self.copied_model_boundaries
+            .dedup_by_key(|boundary| boundary.seq);
+    }
+
     /// The heap the assistant message held for its tool results holds, with the replies it has
     /// so far, for the memory report (see `crate::held`).
     pub fn open_heap_bytes(&self) -> usize {
@@ -687,6 +722,8 @@ impl Conversation {
             persistent_notes: Vec::new(),
             latest_deadline: None,
             high_marks: None,
+            episode_switch: None,
+            copied_model_boundaries: Vec::new(),
             changes: WindowChanges::default(),
             open_sources: OpenSources::default(),
             tool_repetition: ToolRepetitionState::default(),
@@ -746,6 +783,8 @@ impl Conversation {
             persistent_notes: Vec::new(),
             latest_deadline: self.latest_deadline.clone(),
             high_marks: self.high_marks,
+            episode_switch: self.episode_switch.clone(),
+            copied_model_boundaries: self.copied_model_boundaries.clone(),
             changes: WindowChanges::default(),
             open_sources: self.open_sources.clone(),
             tool_repetition: ToolRepetitionState::default(),
@@ -917,6 +956,19 @@ impl Conversation {
             .push(WindowMessage::from_records(message, sources));
         self.entries.push(entry);
         self.placed += 1;
+        // A steer or a carried result can be placed before the new model's
+        // first reply. It belongs to the history the new episode reads.
+        if let (Some(switch), Some(episode)) = (&mut self.episode_switch, self.episodes.last_mut())
+        {
+            if switch.start == self.placed
+                && episode.start == switch.start
+                && episode.run_id == switch.run_id
+            {
+                switch.start += 1;
+                episode.start = switch.start;
+                episode.first_user = None;
+            }
+        }
     }
 
     /// A run's input message is about to be placed: the first one of a run starts its episode,
@@ -1015,6 +1067,9 @@ impl Conversation {
 
     /// Folds `record`, at `seq` in the open log when it is known.
     pub fn apply_at(&mut self, seq: Option<u64>, record: &Record) -> Result<(), FoldError> {
+        if let Some(seq) = seq {
+            self.replay_model_boundaries(seq);
+        }
         let sources =
             || -> Arc<[u64]> { seq.map_or_else(|| Arc::from([]), |seq| Arc::from([seq])) };
         if record.stream() != Stream::Transcript {
@@ -1044,6 +1099,7 @@ impl Conversation {
                 self.place(Arc::clone(&input.message), EntryState::default(), sources());
             }
             Record::Assistant(assistant) => {
+                self.end_model_episode_on_answer(&assistant.run_id, assistant.step_id);
                 if let Some(deadline) =
                     PersistentDeadline::newest_in(&assistant.message, self.placed + 1)
                 {
@@ -1297,6 +1353,192 @@ impl Conversation {
             _ => unreachable!("every transcript kind is matched above"),
         }
         Ok(())
+    }
+}
+
+crate::message! {
+    #[derive(Debug, Clone)]
+    struct EpisodeSwitch {
+        1 req run_id: String,
+        2 req generation: u64,
+        3 req step_id: u64,
+        4 req start: u64,
+        5 opt render_config: PartRef,
+        6 opt render_key: Digest,
+        7 opt committed: bool,
+    }
+}
+
+crate::message! {
+    #[derive(Debug, Clone)]
+    pub(crate) struct ModelBoundary {
+        1 req seq: u64,
+        2 opt phase: crate::record::ModelChangePhase,
+        3 opt run_id: String,
+        4 opt generation: u64,
+        5 opt step_id: u64,
+        6 opt render_config: PartRef,
+        7 opt render_key: Digest,
+    }
+}
+
+impl Conversation {
+    /// Ledger facts that place or settle a boundary in the model-facing window.
+    /// A replay of both streams feeds these alongside its transcript records.
+    pub fn apply_model_boundary_at(&mut self, seq: u64, record: &Record) {
+        self.capture_model_boundary(seq, record);
+    }
+
+    /// A repaired log copies transcript batches but seals their ledger. Keep just
+    /// the facts needed to replay the model boundary with the copied messages.
+    pub(crate) fn capture_model_boundary(
+        &mut self,
+        seq: u64,
+        record: &Record,
+    ) -> Option<ModelBoundary> {
+        use crate::record::ModelChangePhase::*;
+        self.replay_model_boundaries(seq);
+        let boundary = match record {
+            Record::ModelChange(change)
+                if change.phase == Sending
+                    || (matches!(change.phase, Done | Failed | Dropped)
+                        && self.episode_switch.as_ref().is_some_and(|episode| {
+                            episode.run_id == change.run_id
+                                && episode.generation == change.generation
+                        })) =>
+            {
+                let render_config = change.settings.as_ref().and_then(|settings| {
+                    settings
+                        .setup
+                        .iter()
+                        .find(|part| part.kind == PartKind::RenderConfig)
+                        .cloned()
+                });
+                ModelBoundary {
+                    seq,
+                    phase: Some(change.phase),
+                    run_id: Some(change.run_id.clone()),
+                    generation: Some(change.generation),
+                    step_id: Some(change.step_id),
+                    render_config,
+                    render_key: change.settings.as_ref().map(|settings| settings.render_key),
+                }
+            }
+            _ if match record {
+                Record::StepEnd(step) => self.episode_switch.as_ref().is_some_and(|change| {
+                    change.run_id == step.run_id && change.step_id == step.step_id
+                }),
+                Record::RunStart(_) => self.episode_switch.is_some(),
+                Record::RunEnd(end) => self
+                    .episode_switch
+                    .as_ref()
+                    .is_some_and(|change| change.run_id == end.run_id),
+                _ => false,
+            } =>
+            {
+                ModelBoundary {
+                    seq,
+                    phase: None,
+                    run_id: None,
+                    generation: None,
+                    step_id: None,
+                    render_config: None,
+                    render_key: None,
+                }
+            }
+            _ => return None,
+        };
+        self.place_model_boundary(&boundary);
+        Some(boundary)
+    }
+
+    pub(crate) fn replay_model_boundaries(&mut self, seq: u64) {
+        // Newest first lets each replay step take the next boundary off the end.
+        while self
+            .copied_model_boundaries
+            .last()
+            .is_some_and(|boundary| boundary.seq <= seq)
+        {
+            if let Some(boundary) = self.copied_model_boundaries.pop() {
+                self.place_model_boundary(&boundary);
+            }
+        }
+    }
+
+    fn end_model_episode_on_answer(&mut self, run_id: &str, step_id: u64) {
+        if self
+            .episode_switch
+            .as_ref()
+            .is_some_and(|change| change.run_id == run_id && change.step_id == step_id)
+        {
+            self.episode_switch = None;
+        }
+    }
+
+    fn place_model_boundary(&mut self, change: &ModelBoundary) {
+        use crate::record::ModelChangePhase::*;
+        let Some(phase) = change.phase else {
+            self.episode_switch = None;
+            return;
+        };
+        let (Some(run_id), Some(generation), Some(step_id)) =
+            (&change.run_id, change.generation, change.step_id)
+        else {
+            return;
+        };
+        match phase {
+            Sending => {
+                let Some(render_key) = change.render_key else {
+                    return;
+                };
+                let start = self.placed + 1;
+                let render_config = change.render_config.clone();
+                self.episode_switch = Some(Box::new(EpisodeSwitch {
+                    run_id: run_id.clone(),
+                    generation,
+                    step_id,
+                    start,
+                    render_config: std::mem::replace(
+                        &mut self.render_config,
+                        render_config.clone(),
+                    ),
+                    render_key: self.render_key.replace(render_key),
+                    committed: None,
+                }));
+                self.episodes.push(Episode {
+                    run_id: run_id.clone(),
+                    start,
+                    first_user: None,
+                    render_config,
+                    render_key: Some(render_key),
+                    first_model_answer: None,
+                });
+            }
+            Done | Failed | Dropped => {
+                if self.episode_switch.as_ref().is_some_and(|episode| {
+                    episode.run_id == *run_id && episode.generation == generation
+                }) {
+                    if phase == Done {
+                        if let Some(episode) = &mut self.episode_switch {
+                            episode.committed = Some(true);
+                        }
+                    } else if let Some(episode) = self
+                        .episode_switch
+                        .take()
+                        .filter(|episode| episode.committed != Some(true))
+                    {
+                        self.render_config = episode.render_config;
+                        self.render_key = episode.render_key;
+                        if let Some(position) = self.episodes.iter().rposition(|candidate| {
+                            candidate.run_id == episode.run_id && candidate.start == episode.start
+                        }) {
+                            self.episodes.remove(position);
+                        }
+                    }
+                }
+            }
+            Asked => {}
+        }
     }
 }
 

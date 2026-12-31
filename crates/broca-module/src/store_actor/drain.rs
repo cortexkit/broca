@@ -93,8 +93,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             return;
         }
+        let submission = broca_protocol::SubmissionId(first.clone());
+        // The persisted timer belongs to the queue occurrence, whether the executor reads the
+        // original in the drain or reads it later in start preparation.
+        if self
+            .spending_start_limit(&submission)
+            .is_some_and(|at| (self.now_ms)() >= at)
+        {
+            let run_id = crate::actor::run_id_of_queued(&submission);
+            if self
+                .end_spending_wait(&submission, &run_id, None)
+                .await
+                .is_ok()
+            {
+                Box::pin(self.drain_once(waiting, mailbox, phases)).await;
+            }
+            return;
+        }
         if original.is_some() {
-            let submission = broca_protocol::SubmissionId(first.clone());
             // The original may have become readable after the expiry scan. Do not prepare its
             // run if its stored vault wait has already run out.
             if self.vault_wait_is_over(&submission, false, (self.now_ms)()) {
@@ -149,6 +165,37 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.drained_start(&first, own_admission, original).await
         ) {
             Ok((mut start, mut drained)) => {
+                if let Some(model) = &drained.selected_model {
+                    match self.check_selected_turn_choice(model) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.due_turn = None;
+                            match self
+                                .end_selected_turn(&drained.submission, &start.run_id)
+                                .await
+                            {
+                                Ok(()) => Box::pin(self.drain_once(waiting, mailbox, phases)).await,
+                                Err(error) => warn_refusal(
+                                    &self.key,
+                                    Some(&start.run_id.0),
+                                    "end a selected turn whose choice changed",
+                                    error,
+                                ),
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            warn_refusal(
+                                &self.key,
+                                Some(&start.run_id.0),
+                                "read the selected turn's current choice",
+                                error,
+                            );
+                            self.retry_queued_original(first);
+                            return;
+                        }
+                    }
+                }
                 start.prepared.list_wait = list_wait;
                 let admitted = match self.session_class(start.session_class.as_deref()) {
                     Ok(class) => {

@@ -13,17 +13,19 @@ impl RidingRefresh {
         writer: &mut W,
     ) -> Result<Option<u64>, SessionError> {
         let operations = writer.operations();
-        let still_waiting = operations.run.as_ref().is_some_and(|run| {
-            run.run_id == self.run_id
-                && run.finished.is_none()
-                && self.applied.at_step == Some(run.completed_steps + 1)
-        }) && operations
-            .plan
-            .as_ref()
-            .and_then(|plan| plan.pending.as_ref())
-            .is_some_and(|pending| {
-                pending.generation == self.applied.generation && pending.policy == self.policy
-            });
+        let still_waiting = !operations.model_wait_blocks_plan()
+            && operations.run.as_ref().is_some_and(|run| {
+                run.run_id == self.run_id
+                    && run.finished.is_none()
+                    && self.applied.at_step == Some(run.completed_steps + 1)
+            })
+            && operations
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.pending.as_ref())
+                .is_some_and(|pending| {
+                    pending.generation == self.applied.generation && pending.policy == self.policy
+                });
         if !still_waiting {
             return Ok(None);
         }

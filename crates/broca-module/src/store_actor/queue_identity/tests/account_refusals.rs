@@ -286,9 +286,9 @@ async fn account_refusal_final_typed_answers_retract_once_after_reopen() {
     for (error, class, provider_code) in [
         (
             selection(
-                "spending_placement_changed",
+                "account_unservable",
                 ErrorClass::Permanent,
-                json!({}),
+                json!({"reason":"spending_placement_changed"}),
                 None,
                 None,
             ),
@@ -328,6 +328,7 @@ async fn account_refusal_final_typed_answers_retract_once_after_reopen() {
             "routing_unavailable",
         ),
     ] {
+        let mismatch = matches!(&error, RunError::AccountSelectionRefused(error) if error.spending_placement_changed());
         let fixture = Fixture::new("account-refusal-final");
         let (_, mut actor) = fixture.actor(vec![], &[], None, false).await;
         enqueue(&mut actor, FIRST, true, None, false).await;
@@ -352,8 +353,16 @@ async fn account_refusal_final_typed_answers_retract_once_after_reopen() {
             );
         };
         assert_eq!(end.submission_id, FIRST);
-        assert!(end.ended.is_none());
+        assert_eq!(end.ended.is_some(), mismatch);
         let failure = end.failure.as_ref().unwrap();
+        if mismatch {
+            assert_eq!(end.ended.as_ref().unwrap().reason["kind"], "start_refused");
+            assert_eq!(failure["error"]["cause"], "spending_placement_changed");
+            assert_eq!(
+                failure["error"]["detail"]["cause"],
+                "spending_placement_changed"
+            );
+        }
         assert_eq!(failure["run_id"], "first");
         assert_eq!(failure["error"]["class"], class);
         assert_eq!(failure["error"]["provider_code"], provider_code);
@@ -368,6 +377,146 @@ async fn account_refusal_final_typed_answers_retract_once_after_reopen() {
         assert_eq!(started_and_ended(&actor.session).await.0, ["follower"]);
         assert_no_wait(&mut actor);
     }
+}
+
+#[tokio::test]
+async fn routing_spending_refusals_wait_only_when_enabled_and_never_ask_after_the_deadline() {
+    for code in ["spend_check_unavailable", "spending_unsettled"] {
+        let error = transient(code, None, None);
+        // Once every build waits, there is no other way to test.
+        if !crate::spend_card::WAITS_FOR_SPENDING_CHECKS {
+            let off = Fixture::new("no-spending-clock");
+            let (inner, mut actor) = off.actor(vec![Some(error.clone())], &[], None, false).await;
+            enable_replay(&mut actor, inner);
+            enqueue(&mut actor, FIRST, true, None, false).await;
+            actor.drain().await;
+            actor.run_to_end().await;
+            assert_no_wait(&mut actor);
+            let (started, ends) = started_and_ended(&actor.session).await;
+            assert!(started.is_empty());
+            assert_eq!(ends.len(), 1);
+            assert!(ends[0].ended.is_none());
+            assert_eq!(
+                ends[0].failure.as_ref().unwrap()["error"]["provider_code"],
+                "account_selection_refused"
+            );
+        }
+
+        let fixture = Fixture::new("spending-clock");
+        let (inner, mut actor) = fixture.actor(vec![Some(error)], &[], None, false).await;
+        actor.test_waits_for_spending_checks = true;
+        let replay = enable_replay(&mut actor, inner);
+        enqueue(&mut actor, FIRST, true, None, false).await;
+        let sub = SubmissionId(FIRST.into());
+        actor.drain().await;
+        actor.run_to_end().await;
+        assert_eq!(actor.queued_send_deadline(), Some(START + FIRST_RETRY));
+        assert_eq!(actor.spending_start_limit(&sub), Some(START + 60_000));
+        actor.session.close().await.unwrap();
+        let (inner, mut actor) = fixture.actor(vec![], &[], None, true).await;
+        let after_restart = enable_replay(&mut actor, inner);
+        fixture.time(START + 60_000);
+        actor.drain().await;
+        assert_eq!(*replay.submissions.lock().unwrap(), [sub]);
+        assert!(after_restart.submissions.lock().unwrap().is_empty());
+        let (started, ends) = started_and_ended(&actor.session).await;
+        assert!(started.is_empty());
+        let [end] = ends.as_slice() else {
+            panic!("expected one ending: {ends:?}")
+        };
+        assert_eq!(end.ended.as_ref().unwrap().reason["kind"], "start_refused");
+        assert_eq!(
+            end.failure.as_ref().unwrap()["error"]["provider_code"],
+            "spend_check_unavailable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn routing_spending_retry_can_start_before_but_not_at_the_deadline() {
+    let deadline = START + 60_000;
+    for (name, answer_at) in [("last-ms", deadline - 1), ("deadline", deadline)] {
+        let fixture = Fixture::new(name);
+        let refusal = transient("spend_check_unavailable", None, None);
+        let (inner, mut actor) = fixture
+            .actor(vec![Some(refusal)], &["answer"], None, false)
+            .await;
+        actor.test_waits_for_spending_checks = true;
+        let replay = enable_replay(&mut actor, inner.clone());
+        enqueue(&mut actor, FIRST, false, None, false).await;
+        actor.drain().await;
+        actor.run_to_end().await;
+        assert_eq!(actor.queued_send_deadline(), Some(START + FIRST_RETRY));
+
+        let answer = Arc::new(tokio::sync::Notify::new());
+        *inner.hold.lock().unwrap() = Some(answer.clone());
+        fixture.time(START + FIRST_RETRY);
+        actor.wake_queued_send().await;
+        assert!(actor.run.is_some(), "the retry must already be in flight");
+        assert!(started_and_ended(&actor.session).await.0.is_empty());
+        fixture.time(answer_at);
+        answer.notify_one();
+        // Serve the in-flight answer and its write before running any expiry timer.
+        broca_test_support::wait_for(
+            "the spending retry's answer",
+            actor.run_to_end(),
+            String::new,
+        )
+        .await;
+        let (starts, ends) = started_and_ended(&actor.session).await;
+        let submission = SubmissionId(FIRST.into());
+        assert_eq!(
+            *replay.submissions.lock().unwrap(),
+            [submission.clone(), submission]
+        );
+        if answer_at < deadline {
+            assert_eq!(starts, ["first"]);
+            assert!(ends.is_empty());
+        } else {
+            assert!(
+                starts.is_empty(),
+                "the writer started an expired spending wait: {starts:?}"
+            );
+            let [end] = ends.as_slice() else {
+                panic!("expected one ending: {ends:?}")
+            };
+            assert_eq!(end.ended.as_ref().unwrap().at_ms, deadline);
+            assert_eq!(
+                end.failure.as_ref().unwrap()["error"]["provider_code"],
+                "spend_check_unavailable"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn routing_spending_refusals_end_at_once_when_the_ledger_is_damaged() {
+    let fixture = Fixture::new("damaged-spending-ledger");
+    let refused = selection(
+        "spend_check_unavailable",
+        ErrorClass::Transient,
+        json!({"causes":[{"code":"database_damaged"}]}),
+        None,
+        None,
+    );
+    let (inner, mut actor) = fixture.actor(vec![Some(refused)], &[], None, false).await;
+    actor.test_waits_for_spending_checks = true;
+    let replay = enable_replay(&mut actor, inner);
+    enqueue(&mut actor, FIRST, true, None, false).await;
+    actor.drain().await;
+    actor.run_to_end().await;
+    assert_no_wait(&mut actor);
+    assert_eq!(
+        *replay.submissions.lock().unwrap(),
+        [SubmissionId(FIRST.into())]
+    );
+    let (started, ends) = started_and_ended(&actor.session).await;
+    assert!(started.is_empty());
+    assert_eq!(ends.len(), 1);
+    let error = &ends[0].failure.as_ref().unwrap()["error"];
+    assert_eq!(error["class"], "transient");
+    assert_eq!(error["provider_code"], "spend_check_unavailable");
+    assert_eq!(error["cause"], "database_damaged");
 }
 
 #[tokio::test]

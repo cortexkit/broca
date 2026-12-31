@@ -25,6 +25,7 @@ pub(crate) struct Accepted {
     pub system_note: Option<String>,
     pub run_in_progress: bool,
     pub applies_from_next_run: bool,
+    pub model_timing: Option<broca_session_store::record::ModelTiming>,
 }
 
 /// What the plan-change rules read about a session for one request: its change counters, the
@@ -94,6 +95,29 @@ pub(crate) fn refresh_order(
     refetch: &[String],
     system_note: Option<&str>,
 ) -> Result<Option<(bool, bool)>, SessionChangeError> {
+    refresh_order_with_choice(
+        facts,
+        generation,
+        plan_identity,
+        policy,
+        refetch,
+        system_note,
+        &crate::model_change::RefreshChoice::default(),
+    )
+    .map(|repeat| repeat.map(|(running, next_run, _)| (running, next_run)))
+}
+
+pub(crate) type RefreshReceipt = (bool, bool, Option<broca_session_store::record::ModelMoment>);
+
+pub(crate) fn refresh_order_with_choice(
+    facts: &ChangeFacts,
+    generation: u64,
+    plan_identity: &str,
+    policy: &str,
+    refetch: &[String],
+    system_note: Option<&str>,
+    model_change: &crate::model_change::RefreshChoice,
+) -> Result<Option<RefreshReceipt>, SessionChangeError> {
     use cortexkit_role_llm_runner::session_change::{refresh_order_with_refetch, RefreshOrder};
     fn named(list: &[String]) -> Option<&[String]> {
         (!list.is_empty()).then_some(list)
@@ -105,8 +129,15 @@ pub(crate) fn refresh_order(
             named(accepted.refetch.as_slice()),
         )
     });
+    // The acceptance for this generation, when present, is the original reply, not
+    // necessarily the newest refresh. Do not compare it with a different generation's plan.
+    let order_against = if crate::model_change::changes_model_in_a_run() && earlier.is_some() {
+        generation
+    } else {
+        facts.accepted_generation
+    };
     match refresh_order_with_refetch(
-        facts.accepted_generation,
+        order_against,
         generation,
         (plan_identity, policy, named(refetch)),
         earlier,
@@ -122,7 +153,12 @@ pub(crate) fn refresh_order(
             // so a note its repeat carries is ignored as the first one's was.
             let ignored = accepted.system_note.is_none()
                 && accepted.policy == cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD;
-            if accepted.system_note.as_deref() != system_note && !ignored {
+            let timing = accepted.model_timing.as_ref();
+            if (accepted.system_note.as_deref() != system_note && !ignored)
+                || timing.map(|timing| timing.requested) != model_change.from
+                || timing.and_then(|timing| timing.basis.as_deref())
+                    != model_change.basis.as_deref()
+            {
                 return Err(SessionChangeError::GenerationStale {
                     accepted: facts.accepted_generation,
                 });
@@ -130,6 +166,7 @@ pub(crate) fn refresh_order(
             Ok(Some((
                 accepted.run_in_progress,
                 accepted.applies_from_next_run,
+                timing.map(|timing| timing.effective),
             )))
         }
         RefreshOrder::Stale => Err(SessionChangeError::GenerationStale {
@@ -674,6 +711,7 @@ mod tests {
                 system_note: None,
                 run_in_progress: true,
                 applies_from_next_run: true,
+                model_timing: None,
             }),
             ..ChangeFacts::default()
         }

@@ -409,6 +409,16 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
                         },
                     )
                     .await
+                } else if let Some(error) = spend_limit::linked::local_error(seams) {
+                    answered(
+                        plan,
+                        call,
+                        key,
+                        DispatchResult::NotSent {
+                            reason: error.provider_code.unwrap_or(error.message),
+                        },
+                    )
+                    .await
                 } else if let Some(reason) = plan.registration_error {
                     answered(
                         plan,
@@ -563,9 +573,9 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
 pub(super) const FROZEN_HELD_RESUME: LoopError =
     LoopError::Unsupported("resuming a frozen run with a saved held result");
 
-/// A late result that was saved while the chat was frozen.
+/// A late result that was saved while the chat was held or frozen.
 enum SavedAnswer {
-    /// Its post-tool hooks were asked when it was saved, so it is taken as it is.
+    /// Its post-tool processing was done before saving, so it is taken as it is.
     Settled(Box<HarnessHeldResult>),
     /// No hook was asked: none is subscribed, or an older build saved it.
     Uncut(UncutResult),
@@ -575,6 +585,7 @@ enum SavedAnswer {
 fn settled_answer(plan: &DispatchPlan<'_>, call: &ToolCall, saved: HarnessHeldResult) -> Resolved {
     let hooked = saved.hooked.unwrap_or_default();
     let mut resolved = Resolved {
+        saved_media: saved.media,
         reason: hooked.reason,
         hooks: hooked.hooks.map(|hooks| hooks.parse()),
         ..(saved.result, CallOutcome::Completed).into()
@@ -646,6 +657,7 @@ async fn settle<W: Writer, P, T: ToolPlane>(
 ) -> Result<Option<String>, LoopError> {
     let Resolved {
         result,
+        saved_media,
         outcome,
         reason,
         scope_end,
@@ -678,7 +690,8 @@ async fn settle<W: Writer, P, T: ToolPlane>(
             reason,
             Some((seams.now_ms)()),
         );
-        if let Some(Record::ToolOutcome(record)) = records.last_mut() {
+        if let [Record::ToolReply(reply), Record::ToolOutcome(record)] = records.as_mut_slice() {
+            reply.media = saved_media;
             record.hooks = hooks.map(Into::into);
             record.detail = detail.map(Into::into);
             record.yielded_by = yielded_by.clone();

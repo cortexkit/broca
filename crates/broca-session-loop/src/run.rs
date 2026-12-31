@@ -101,7 +101,7 @@ use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_reply;
 mod live_step;
-mod mid_run;
+pub(crate) mod mid_run;
 mod offline_pause;
 mod post_hooks;
 pub use mid_run::{defers_reply_start, tests_mid_run_refresh};
@@ -113,6 +113,7 @@ use mid_run::{frozen_admission, resumed_admission};
 use model_step::{incomplete_stream, model_step, Step, StepFailure};
 mod pause;
 mod refused;
+mod spend_check;
 mod spend_limit;
 use pause::{pause, restart_pause, sign_in_at_start, sign_in_refused, take_deposited};
 pub mod plan_notes;
@@ -154,8 +155,8 @@ use ordered_sends::{
 use start_config::differs_only_in_persona;
 mod tag_numbering;
 pub use start_config::{
-    frozen_marker_order, run_config_members, run_config_of_run, run_config_of_start,
-    run_frozen_facts, ConfigMembers, FrozenFacts, SetupParts,
+    accepted_run, frozen_marker_order, run_config_at, run_config_members, run_config_of_run,
+    run_config_of_start, run_frozen_facts, ConfigMembers, FrozenFacts, SetupParts,
 };
 use tag_numbering::number_runs;
 
@@ -719,7 +720,19 @@ where
         }
         optional::Resume::End(finished) => return Ok(finished),
     };
-    if matches!(resolution, Resolution::Paused(_)) && !cancelling_held && !restarting_reminder {
+    let recover_spend_check = matches!(
+        resolution,
+        Resolution::Resume | Resolution::Paused(PauseReason::Restart)
+    ) && spend_check::saved(writer, seams, &admission).is_some();
+    if recover_spend_check {
+        resolution = Resolution::Paused(PauseReason::SpendCheck);
+    }
+    if matches!(resolution, Resolution::Paused(_))
+        && !cancelling_held
+        && !restarting_reminder
+        && !(resolution == Resolution::Paused(PauseReason::SpendCheck)
+            && spend_check::budget(seams).is_some())
+    {
         if let Some(finished) = call_ready::refused_resume_end(writer, seams, run_id).await? {
             return Ok(finished);
         }
@@ -736,6 +749,16 @@ where
             _ if seams.cancel.is_cancelled() => {
                 return finish(writer, seams, run_id, RunFinishReason::Cancelled).await
             }
+            spend_limit::Wake::Ready(_)
+                if reason == PauseReason::SpendCheck
+                    && spend_check::budget(seams).is_some()
+                    && (seams.stop.is_cancelled() || seams.is_accepting_drain()) =>
+            {
+                return Ok(Finished {
+                    paused: run_state(writer).paused,
+                    ..finished(writer, RunFinishReason::Interrupted)
+                });
+            }
             spend_limit::Wake::Waiting => {
                 return Ok(Finished {
                     paused: Some(reason),
@@ -749,6 +772,16 @@ where
             spend_limit::Wake::RoutingAdmitted => (None, true),
             spend_limit::Wake::Ended(end) => {
                 return end_with_error(writer, seams, run_id, RunFinishReason::Error, &end).await;
+            }
+            spend_limit::Wake::PayerWaitInterrupted => {
+                // The payer check did not displace the outstanding spending question or pause.
+                return Ok(Finished {
+                    paused: run_state(writer).paused,
+                    ..finished(writer, RunFinishReason::Interrupted)
+                });
+            }
+            spend_limit::Wake::ExactEnded(error, causes) => {
+                return close_out::end_spend_check(writer, seams, run_id, &error, causes).await;
             }
         }
     } else {
@@ -1014,14 +1047,16 @@ where
             .as_ref()
             .filter(|_| seams.pause_for_auth_at_start.is_none())
             .filter(|_| reason != PauseReason::AccountLimit)
-            .filter(|selection| Some(*selection) != admission.auth_selection.as_ref())
+            .filter(|selection| spend_limit::refreeze_selection(seams, selection, &admission))
         {
             refrozen.push(Record::AuthRefrozen(
                 broca_session_store::record::AuthRefrozen {
                     run_id: admission.run_id.clone(),
                     ts_ms: Some((seams.now_ms)()),
-                    auth_selection: serde_json::to_value(selection)
-                        .map_err(|e| LoopError::Parts(e.to_string()))?,
+                    auth_selection: spend_limit::record_selection(
+                        seams, selection, &admission, &refrozen,
+                    )
+                    .map_err(|e| LoopError::Parts(e.to_string()))?,
                 },
             ));
         }
@@ -2108,6 +2143,11 @@ where
     };
     'steps: loop {
         let admission = changed_admission.as_ref().unwrap_or(original_admission);
+        if let Some(done) =
+            spend_limit::linked::finish_locked(writer, seams, &admission.run_id).await?
+        {
+            return Ok(done);
+        }
         // A live reentry writes no start. A timed account-limit replay writes a start to end
         // the pause but takes no new input: its request must match the one the provider refused.
         let mut entering = reentry.take();
@@ -2702,30 +2742,63 @@ where
             .is_some_and(|client| client.probe_for_reasoning);
         let outcome = loop {
             if std::mem::take(&mut check_spend) {
-                if optional {
-                    if !Box::pin(optional::may_send(
+                if optional && matches!(spend_limit::linked::linked_scope(writer, seams), Ok(None))
+                {
+                    let allowed = Box::pin(optional::may_send(
                         writer, seams, admission, step_id, &route, &opts,
                     ))
-                    .await?
+                    .await?;
+                    if let Some(done) =
+                        spend_limit::linked::finish_locked(writer, seams, &admission.run_id).await?
                     {
+                        return Ok(done);
+                    }
+                    if !allowed {
                         match optional::finish_optional(writer, seams, admission, 0, None).await? {
                             Some(finished) => return Ok(finished),
                             None => continue 'steps,
                         }
                     }
                 } else {
-                    match Box::pin(spend_limit::check(
+                    let checked = Box::pin(spend_limit::check(
                         writer, seams, admission, step_id, &route, &opts,
                     ))
-                    .await
+                    .await;
+                    if let Some(done) =
+                        spend_limit::linked::finish_locked(writer, seams, &admission.run_id).await?
                     {
+                        return Ok(done);
+                    }
+                    match checked {
+                        Ok(Some(_)) if optional => {
+                            match optional::finish_optional(writer, seams, admission, 0, None)
+                                .await?
+                            {
+                                Some(finished) => return Ok(finished),
+                                None => continue 'steps,
+                            }
+                        }
                         Ok(Some(pause)) => {
                             return pause::write_pause(writer, seams, *pause, None).await
                         }
                         Ok(None) => {}
                         Err(spend_limit::CheckError::Read(error)) => return Err(error),
+                        Err(spend_limit::CheckError::PayerWaitInterrupted) => {
+                            return spend_limit::linked::interrupted(writer, seams, admission)
+                                .await;
+                        }
                         Err(spend_limit::CheckError::Request(error)) => {
                             break Err(StepFailure::Error(error, 0, None))
+                        }
+                        Err(spend_limit::CheckError::ExactEnded(error, causes)) => {
+                            return close_out::end_spend_check(
+                                writer,
+                                seams,
+                                &admission.run_id,
+                                &error,
+                                causes,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2832,7 +2905,7 @@ where
             if let Ok(step) = &outcome {
                 let refused = step.finish_reason == FinishReason::ContentFilter;
                 let target = route.resend_to(&step.message, refused).cloned();
-                if let Some(fallback) = fallback_send::allowed_resend(
+                let fallback = match fallback_send::allowed_resend(
                     target,
                     writer,
                     seams,
@@ -2840,8 +2913,21 @@ where
                     (step_id, step),
                     &opts,
                 )
-                .await
+                .await?
                 {
+                    Ok(fallback) => fallback,
+                    Err(error) => {
+                        let record = refused::before_withheld_retry(
+                            admission,
+                            step_id,
+                            step,
+                            (seams.now_ms)(),
+                        )?;
+                        writer.append(&[record], true).await?;
+                        break Err(error.step_failure(seams, step.retries_used));
+                    }
+                };
+                if let Some(fallback) = fallback {
                     let now = Some((seams.now_ms)()).filter(|at| *at != 0);
                     let schedule = broca_core::refusal_fallback::on_source_refusal(
                         crate::refusal::schedule(writer)?.as_ref(),
@@ -2891,7 +2977,17 @@ where
             };
         };
         if optional {
-            if let Some((retries, reply)) = optional::gave_up(&outcome, &route) {
+            // In a chat that pays for itself, a payer's refusal of the reminder costs nothing: the
+            // person already has the turn's reply. A linked chat ends with the refusal, because its
+            // caller must learn that nobody pays for it any more.
+            let payer_refused = !matches!(
+                spend_limit::linked::linked_scope(writer, seams),
+                Ok(None)
+            ) && matches!(&outcome, Err(StepFailure::Error(error, _, _)) if spend_limit::linked::is_payer_refusal(error));
+            if let Some((retries, reply)) = (!payer_refused)
+                .then(|| optional::gave_up(&outcome, &route))
+                .flatten()
+            {
                 #[cfg(all(debug_assertions, feature = "test-answer-check"))]
                 optional::cut_after_failure(&outcome).await;
                 match optional::finish_optional(writer, seams, admission, retries, reply).await? {
@@ -3551,6 +3647,11 @@ where
                 route_model.is_some(),
             )
             .await?;
+        }
+        if let Some(done) =
+            spend_limit::linked::finish_locked(writer, seams, &admission.run_id).await?
+        {
+            return Ok(done);
         }
         if calls.is_empty() {
             match Box::pin(answer_check::transition(

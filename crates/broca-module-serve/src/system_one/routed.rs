@@ -1371,7 +1371,12 @@ async fn release_spending(
         let expired = hold.expires_at_ms <= (service.clock)().max(0) as u64;
         if expired
             || match &service.spend_budget {
-                Some(owner) => owner.release(run_id, hold.hold_id.clone()).await,
+                // Only the service that issued the hold: another one can use the same number.
+                Some(owner) => {
+                    owner
+                        .release_at(run_id, hold.hold_id.clone(), hold.owner())
+                        .await
+                }
                 None => false,
             }
         {

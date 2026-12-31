@@ -37,7 +37,7 @@ use broca_protocol::{provider::NormalizedEvent, request::CallOptions, StepContex
 use serde_json::{json, Value};
 
 use crate::families::gemini::{with_request_body, GeminiBody, GeminiNormalizer};
-use crate::media_render::{InlineMedia, MediaRender};
+use crate::media_render::InlineMedia;
 use crate::sse::SseDecoder;
 use crate::wire::{
     AuthHandle, FrozenRenderConfig, HttpMethod, HttpRequest, NormalizeError, StreamNormalizer,
@@ -219,15 +219,16 @@ impl WireFamily for GoogleCodeAssist {
         payloads: &[InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Value {
-        let media = MediaRender { frozen, payloads };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| build_envelope(frozen, opts, body).to_value(),
-        )
+        crate::media_render::tracked(frozen, payloads, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| build_envelope(frozen, opts, body).to_value(),
+            )
+        })
     }
 
     fn render_with_media_and_provenance(
@@ -237,15 +238,16 @@ impl WireFamily for GoogleCodeAssist {
         payloads: &[InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Vec<u8> {
-        let media = MediaRender { frozen, payloads };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| build_envelope(frozen, opts, body).canonical_bytes(),
-        )
+        crate::media_render::tracked(frozen, payloads, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| build_envelope(frozen, opts, body).canonical_bytes(),
+            )
+        })
     }
 
     fn endpoint(

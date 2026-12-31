@@ -3,6 +3,9 @@
 use super::{BindIdentity, BudgetOwner, RunBudget};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
+
 /// Keep the request id even for an allowance without a hold. Its usage must never reduce the
 /// reservation for the turn that requested it.
 pub struct Reservation {
@@ -33,12 +36,35 @@ impl Reservation {
         request_id: String,
         hold: Option<String>,
     ) -> Self {
+        Self::at(owner, session, request_id, hold, None)
+    }
+
+    pub fn at(
+        owner: Arc<dyn BudgetOwner>,
+        session: BindIdentity,
+        request_id: String,
+        hold: Option<String>,
+        issuer: Option<&str>,
+    ) -> Self {
         let hold = hold.map(|id| {
             let budget = RunBudget::new(owner, session);
-            budget.learn_hold(id);
+            if let Some(issuer) = issuer {
+                budget.exact_hold_answer(issuer, Some(id), None);
+            } else {
+                budget.learn_hold(id);
+            }
             Arc::new(budget)
         });
         Self { request_id, hold }
+    }
+
+    /// The hold of a run. When the run has `ended`, its release says so to a service that counts
+    /// by run.
+    pub(super) fn of_run(self, ended: bool) -> Self {
+        if let Some(budget) = self.hold.as_ref().filter(|_| ended) {
+            budget.mark_run_ended();
+        }
+        self
     }
 
     /// Only release a hold that this check actually got. Looking up an unanswered question

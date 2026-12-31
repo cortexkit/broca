@@ -183,6 +183,10 @@ impl Export {
                     let parent = destination.parent().unwrap();
                     create_dirs(parent)?;
                     std::fs::rename(&source, &destination)?;
+                    #[cfg(any(test, feature = "fs-override"))]
+                    if path == &head {
+                        stops::before_head_sync(state_root)?;
+                    }
                     sync(parent)?;
                     sync(source.parent().unwrap())?;
                 }
@@ -214,12 +218,27 @@ pub fn activation_step(state_root: &Path) -> std::io::Result<()> {
 /// Ends such an operation before a chosen step, for tests of what a crash there leaves behind.
 #[cfg(any(test, feature = "fs-override"))]
 pub mod stops {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     /// By state root, since other tests may run in the same process.
     static LEFT: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+    static HEAD_SYNC: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    /// Fails the next activation after its head rename, at the destination directory sync.
+    pub fn fail_next_head_sync(state_root: &Path) {
+        HEAD_SYNC.lock().unwrap().insert(state_root.to_path_buf());
+    }
+
+    pub(super) fn before_head_sync(state_root: &Path) -> std::io::Result<()> {
+        if HEAD_SYNC.lock().unwrap().remove(state_root) {
+            return Err(std::io::Error::other(
+                "the activated head directory sync failed",
+            ));
+        }
+        Ok(())
+    }
 
     /// Lets `steps` more steps of the operations under `state_root` happen and fails every one
     /// after them; with `None`, all of them happen again.

@@ -84,6 +84,17 @@ fn folder(root: &Path, addr: &SessionAddr) -> Result<PathBuf, Error> {
     Ok(root.join("expired").join(&addr.0))
 }
 
+/// A completed marker for this exact session means deletion has begun, even when its head
+/// still exists. Checking the marker's name does not require the key for its contents.
+pub fn has_marker(root: &Path, addr: &SessionAddr, session_id: &Id128) -> Result<bool, Error> {
+    match std::fs::symlink_metadata(folder(root, addr)?.join(hex(&session_id.0))) {
+        Ok(meta) if meta.is_file() && !broca_owner_only::is_reparse(&meta) => Ok(true),
+        Ok(_) => Err(Error::Damaged("expiry marker is not a regular file".into())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn aad(addr: &SessionAddr, name: &str, prefix: &[u8]) -> Vec<u8> {
     let mut out = format!("broca-expired-v1/{}/{name}", addr.0).into_bytes();
     out.extend_from_slice(prefix);

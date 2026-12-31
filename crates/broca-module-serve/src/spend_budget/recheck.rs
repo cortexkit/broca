@@ -110,7 +110,12 @@ fn timed_out(client: &Client) -> BudgetReply {
 
 /// A late grant belongs only to the route that issued it. Do not send its ID to a
 /// replacement owner or make a second verdict request to recover a missing reply.
-async fn return_hold(conn: &SubcConnection, route: RouteHandle, hold: String, bound: Duration) {
+pub(super) async fn return_hold(
+    conn: &SubcConnection,
+    route: RouteHandle,
+    hold: String,
+    bound: Duration,
+) {
     let release = async {
         let body = encode_call(wire::RELEASE, ReleaseRequest::new(hold)).map_err(unavailable)?;
         decode_call(

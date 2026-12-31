@@ -1024,6 +1024,7 @@ async fn account_limit_timer_requires_the_durable_source_evidence() {
             broca_session_store::record::CancelRequest {
                 run_id: "r1".into(),
                 at: broca_session_store::record::CancelPoint::Now,
+                reason: None,
             },
         ))
         .await

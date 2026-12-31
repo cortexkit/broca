@@ -31,6 +31,7 @@ use super::super::{
 use super::*;
 
 mod closed_admission;
+mod ended_link;
 #[cfg(feature = "test-clock")]
 mod frames;
 mod handoff;

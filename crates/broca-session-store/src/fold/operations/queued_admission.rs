@@ -146,7 +146,7 @@ impl Operations {
         match record {
             Record::QueuedAdmission(admission) => self.apply_queued_admission(admission)?,
             Record::QueuedSpendRetry(retry) => self.apply_spend_retry(retry)?,
-            Record::StepSpendQuestion(_) => {}
+            Record::StepSpendQuestion(_) | Record::ModelChange(_) => {}
             _ => self.apply_queue(record),
         }
         Ok(())

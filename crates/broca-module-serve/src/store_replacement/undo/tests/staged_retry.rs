@@ -4,22 +4,18 @@ use serde_json::{json, Value};
 
 use super::rig::{plan_digest, Forward, Original, Rig, OLD, STOPPED};
 use super::*;
-use crate::store_replacement::command::{from_service, stage_undo_from_service};
 use crate::store_replacement::evidence::return_record::{
     RETURN_NAME, RETURN_PREVIOUS, RETURN_TEMP,
 };
 use crate::store_replacement::evidence::{read_staged_return, RECEIPT_TEMP};
+use crate::store_replacement::transaction_tests::receive_undo;
 use crate::store_replacement::transaction_tests::{self, Boundary};
 
 mod conflicts;
 mod durability;
 
 async fn replay(rig: &Rig) -> CheckResult<UndoOutcome> {
-    stage_undo_from_service(&rig.call(), &mut |_| Ok(()), async || Ok(rig.answer())).await
-}
-
-async fn immediate(rig: &Rig) -> CheckResult<cortexkit_restore::answer::Answer> {
-    from_service(&rig.call(), 0, &mut |_| Ok(()), async || Ok(rig.answer())).await
+    receive_undo(&rig.call(), &mut |_| Ok(()), async || Ok(rig.answer())).await
 }
 
 async fn refuses_unchanged(rig: &Rig, error: CheckError) {
@@ -59,6 +55,23 @@ fn assert_original_local(rig: &Rig, expected: Original) {
     if let Some((original, _)) = staged.original() {
         assert_eq!(original, rig.private().join(RETURN_PREVIOUS));
         assert_eq!(fs::read(original.join("old")).unwrap(), OLD);
+    }
+}
+
+/// The first attempt compared the original before it decided to return it. A repeat after an
+/// interruption compares it again: something may have written into it meanwhile.
+#[tokio::test]
+async fn an_interrupted_undo_returns_only_an_unchanged_original() {
+    for step in ["after undoing receipt", "before returning original"] {
+        let rig = Rig::new(Original::Nonempty);
+        rig.forward(Forward::Saved);
+        interrupted(&rig, Boundary::Step(step), 1).await;
+        fs::write(rig.previous().join("old"), b"changed bytes").unwrap();
+        refuses_unchanged(&rig, DAMAGED).await;
+        assert!(!rig.live().exists(), "{step}");
+        fs::write(rig.previous().join("old"), OLD).unwrap();
+        assert_eq!(replay(&rig).await, Ok(UndoOutcome::Completed), "{step}");
+        rig.original_restored();
     }
 }
 
@@ -166,7 +179,7 @@ async fn staged_retry_requires_a_confirmed_plan_and_checks_optional_document() {
             (Ok(wrong_run.clone()), UNKNOWN),
         ] {
             assert_eq!(
-                stage_undo_from_service(&rig.call(), &mut |_| Ok(()), async || answer).await,
+                receive_undo(&rig.call(), &mut |_| Ok(()), async || answer).await,
                 Err(error)
             );
             assert_eq!(rig.snapshot(), before);
@@ -175,7 +188,7 @@ async fn staged_retry_requires_a_confirmed_plan_and_checks_optional_document() {
     let mut answer = rig.answer();
     answer.step.as_mut().unwrap().document_sha256 = Some(document);
     assert_eq!(
-        stage_undo_from_service(&rig.call(), &mut |_| Ok(()), async || Ok(answer)).await,
+        receive_undo(&rig.call(), &mut |_| Ok(()), async || Ok(answer)).await,
         Ok(UndoOutcome::Staged)
     );
 }

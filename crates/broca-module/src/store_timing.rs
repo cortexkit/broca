@@ -61,6 +61,7 @@ pub(crate) fn read_operation(request: &StoreReadRequest) -> Option<&'static str>
         AuthorizationOwnership
         | AuthorizationChecks
         | AuthorizationRead(_)
+        | LinkedScope
         | AuthorizationSubmissionSender(_)
         | PlanChange { .. }
         | PlanIdentities
@@ -85,6 +86,7 @@ pub(crate) fn read_operation(request: &StoreReadRequest) -> Option<&'static str>
         | RunToolCalls(_)
         | SendStatus { .. }
         | Head
+        | ModelChangeCosts(..)
         | Page(_)
         | Entries { .. }
         | HistoryHead { .. }
@@ -106,7 +108,7 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
         AcceptHeldResult { .. } => "AcceptHeldResult",
         SettleLateResult { .. } => "SettleLateResult",
         HarnessMove { .. } => "HarnessMove",
-        Send { .. } => "Send",
+        Send { .. } | SendWithFirstPayer { .. } => "Send",
         Import { .. } => "Import",
         Store { command, .. } => match command {
             StoreCommand::Import(_) => "Store::Import",
@@ -117,6 +119,7 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
             StoreCommand::ReleasePackage(_) => "Store::ReleasePackage",
         },
         StoreRead { request, .. } => read_kind(request),
+        HeadAfterStart { .. } => "HeadAfterStart",
         Cancel { .. } => "Cancel",
         CancelFrom { .. } => "CancelFrom",
         StopAll(_) => "StopAll",
@@ -150,10 +153,12 @@ fn read_kind(request: &StoreReadRequest) -> &'static str {
         RunToolCalls(_) => "StoreRead::RunToolCalls",
         SendStatus { .. } => "StoreRead::SendStatus",
         Head => "StoreRead::Head",
+        ModelChangeCosts(..) => "StoreRead::ModelChangeCosts",
         Page(_) => "StoreRead::Page",
         Entries { .. } => "StoreRead::Entries",
         AuthorizationOwnership => "StoreRead::AuthorizationOwnership",
         AuthorizationChecks => "StoreRead::AuthorizationChecks",
+        LinkedScope => "StoreRead::LinkedScope",
         AuthorizationRead(_) => "StoreRead::AuthorizationRead",
         AuthorizationSubmissionSender(_) => "StoreRead::AuthorizationSubmissionSender",
         Compaction { .. } => "StoreRead::Compaction",

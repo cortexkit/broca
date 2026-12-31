@@ -97,6 +97,10 @@ pub enum StoreReadRequest {
     },
     /// `session.head`, as the session alone decides it.
     Head,
+    ModelChangeCosts(
+        Box<cortexkit_role_llm_runner::head_selection::PlanModel>,
+        Option<BindPrincipal>,
+    ),
     /// A `session.read` page.
     Page(PageRequest),
     /// A page of entries, as `session.entries` reads them: up to `limit` from ordinal `from`.
@@ -105,6 +109,8 @@ pub enum StoreReadRequest {
     AuthorizationOwnership,
     /// The smaller ownership projection used by authorization checks.
     AuthorizationChecks,
+    /// The chat's own scope, only when its recorded payer was linked.
+    LinkedScope,
     /// Internal reader-policy admission, without page work or an actor recovery.
     AuthorizationRead(crate::reader_admission::ReadAccess),
     /// Internal authorization only: the immutable sender of a queued submission.
@@ -181,7 +187,10 @@ impl StoreReadRequest {
     pub(crate) fn keeps_authorization(&self) -> bool {
         matches!(
             self,
-            Self::AuthorizationOwnership | Self::AuthorizationChecks | Self::AuthorizationRead(_)
+            Self::AuthorizationOwnership
+                | Self::AuthorizationChecks
+                | Self::AuthorizationRead(_)
+                | Self::LinkedScope
         )
     }
 
@@ -192,6 +201,7 @@ impl StoreReadRequest {
                 | Self::AuthorizationChecks
                 | Self::AuthorizationSubmissionSender(_)
                 | Self::AuthorizationRead(_)
+                | Self::LinkedScope
         )
     }
 
@@ -211,7 +221,14 @@ impl StoreReadRequest {
     /// Whether broca reads it for itself: it needs durable records like a caller's read, but
     /// no subscribe cursor comes with its answer, so it doesn't seed the subscriber projection.
     pub(crate) fn is_internal(&self) -> bool {
-        matches!(self, Self::HeldCalls { .. } | Self::UploadLink(_))
+        matches!(
+            self,
+            Self::HeldCalls { .. } | Self::UploadLink(_) | Self::ModelChangeCosts(..)
+        )
+    }
+
+    pub(crate) fn is_model_costs(&self) -> bool {
+        matches!(self, Self::ModelChangeCosts(..))
     }
 
     /// The read's name, as the memory report counts the closed-session views it loads.
@@ -223,10 +240,12 @@ impl StoreReadRequest {
             Self::RunToolCalls(_) => "run.tool_calls",
             Self::SendStatus { .. } => "send_status",
             Self::Head => "session.head",
+            Self::ModelChangeCosts(..) => crate::model_change::COSTS_METHOD,
             Self::Page(_) => "session.read",
             Self::Entries { .. } => "session.entries",
             Self::AuthorizationOwnership | Self::AuthorizationChecks => "authorization.ownership",
             Self::AuthorizationRead(_) => "authorization.read",
+            Self::LinkedScope => "authorization.linked_scope",
             Self::AuthorizationSubmissionSender(_) => "authorization.sender",
             Self::Compaction { .. } => "compaction",
             Self::HistoryHead { .. } => "session.history",
@@ -316,10 +335,14 @@ pub enum StoreReadReply {
         senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
     },
     Head(Result<Box<crate::store_head::StoreHead>, ServeError>),
+    ModelChangeCosts(
+        Result<Box<cortexkit_role_llm_runner::head_selection::ModelChangeCosts>, ServeError>,
+    ),
     Page(Result<PageAnswer, ServeError>),
     Entries(Result<Vec<StoredEntry>, ServeError>),
     AuthorizationOwnership(Result<broca_core::SessionOwnershipV1, String>),
     AuthorizationChecks(Result<Box<crate::store_authorization::OwnershipChecks>, String>),
+    LinkedScope(Option<broca_protocol::SessionScope>),
     AuthorizationRead(Result<(), ServeError>),
     AuthorizationSubmissionSender(Result<Option<BindPrincipal>, ServeError>),
     Compaction(
@@ -547,6 +570,17 @@ async fn execute_with_actor<B: SessionBackend>(
         StoreReadRequest::RunAdmission(run_id) => {
             StoreReadReply::RunAdmission(reader.run_admission(session, run_id).await)
         }
+        StoreReadRequest::ModelChangeCosts(model, principal) => StoreReadReply::ModelChangeCosts(
+            Box::pin(crate::model_change::read_costs(
+                session,
+                ctx,
+                read_parts,
+                model,
+                principal.as_ref(),
+            ))
+            .await
+            .map(Box::new),
+        ),
         StoreReadRequest::RunStatus(run_id) => {
             StoreReadReply::RunStatus(reader.run_status(session, run_id).await)
         }
@@ -621,13 +655,28 @@ async fn execute_with_actor<B: SessionBackend>(
         ),
         StoreReadRequest::AuthorizationChecks => StoreReadReply::AuthorizationChecks(
             broca_session_loop::owner::ownership_with_plan(&session.operations, read_parts)
-                .map(crate::store_authorization::OwnershipChecks::project)
+                .map(|owner| {
+                    crate::store_authorization::OwnershipChecks::from_fold(
+                        owner,
+                        &session.operations,
+                    )
+                })
                 .map(|mut checks| {
                     checks.owner_lost = crate::store_authorization::owner_lost(session);
                     Box::new(checks)
                 })
                 .map_err(|error| format!("the session's stored owner can't be read: {error}")),
         ),
+        StoreReadRequest::LinkedScope => {
+            let owner = &session.operations.owner;
+            let scope = broca_session_loop::owner::ownership(owner)
+                .ok()
+                .and_then(|owner| owner.scope);
+            StoreReadReply::LinkedScope(crate::registry::linked_scope::linked_scope(
+                owner.billing_binding(),
+                scope.as_ref(),
+            ))
+        }
         StoreReadRequest::AuthorizationRead(access) => StoreReadReply::AuthorizationRead(
             crate::reader_admission::admit(session, read_parts, access, ctx.deletion_generation)
                 .await,
@@ -969,7 +1018,7 @@ pub async fn answer_in_memory<B: SessionBackend>(
     // Authorization may inspect pending records without flushing them: an admitted operation
     // writes after those records in this single-writer log, so its write cannot become durable
     // without them. A refusal writes nothing. Never use these requests to serve caller data.
-    if !request.is_authorization() {
+    if !request.is_authorization() && !request.is_model_costs() {
         if let Some(refused) = durable_for_read(session).await {
             return refused;
         }

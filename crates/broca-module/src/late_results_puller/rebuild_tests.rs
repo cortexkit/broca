@@ -210,19 +210,19 @@ struct EndsTheRebuild {
 
 #[async_trait]
 impl HeldDelivery for EndsTheRebuild {
-    async fn deliver(
+    async fn deliver_outcome(
         &self,
         call: &LateResultRegistration,
         _: &ToolCallId,
-        _: &LateEntry,
-    ) -> Result<(), String> {
+        _: LateAnswer<'_>,
+    ) -> Result<HeldDeliveryOutcome, String> {
         self.delivered.lock().unwrap().push(call.call_key.clone());
         let intake = self.intake.get().unwrap();
         intake
             .store
             .register_calls(std::slice::from_ref(&self.found))?;
         intake.set_rebuilding(false);
-        Ok(())
+        Ok(HeldDeliveryOutcome::Delivered)
     }
 }
 

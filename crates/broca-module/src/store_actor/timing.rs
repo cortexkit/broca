@@ -93,6 +93,7 @@ impl Event {
             | Self::SignInsChanged
             | Self::RoutingChanged
             | Self::SpendLimit
+            | Self::SpendRosterChanged
             | Self::QueuedSend
             | Self::QueuedExpiry
             | Self::KeyLoaded
@@ -100,6 +101,7 @@ impl Event {
             | Self::StopAllOver
             | Self::RestartRetry
             | Self::TerminalRetry
+            | Self::ModelReleased(_)
             | Self::VaultDeadline => None,
         }
     }

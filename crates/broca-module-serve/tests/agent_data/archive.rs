@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "archive/adopt.rs"]
+mod adopt;
+
 const ARCHIVE: &str = "11112222333344445555666677778888";
 
 // The read and send refusals have the same body.
@@ -42,9 +45,14 @@ async fn production_describe_advertises_archive_and_release_succeeds() {
         .root
         .join("restart-cache/sealed-summaries")
         .join(broca_core::session_addr(&session));
+    let evidence = folder_evidence::plant(&rig, &session);
     broca_owner_only::create_dir_all(summary.parent().unwrap()).unwrap();
     std::fs::write(&summary, b"a summary").unwrap();
     archive(&rig, &mut mover, &session).await;
+    assert_eq!(
+        folder_evidence::read(&rig, &evidence),
+        broca_store::session_folder::FolderRead::Absent
+    );
     assert!(!summary.exists());
     assert!(authority.exists());
     assert!(!sidecar.with_extension("moving").exists());

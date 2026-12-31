@@ -23,7 +23,7 @@ fn tagged_export() -> Value {
     export
 }
 
-async fn completed(rig: &mut Rig, run_id: &Value) {
+pub(super) async fn completed(rig: &mut Rig, run_id: &Value) {
     broca_test_support::event_timeout(
         "the owner run to finish",
         async {

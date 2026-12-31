@@ -296,6 +296,7 @@ async fn a_recorded_cancel_holds_after_a_kill_whichever_calls_were_cut() {
         killed.records.push(Record::CancelRequest(CancelRequest {
             run_id: run_id.unwrap(),
             at: CancelPoint::Now,
+            reason: None,
         }));
         let resumed = new_from(&scenario, Some(killed), vec![last]).await;
         assert_eq!(run_end_reason(&resumed), "cancelled", "{context}");

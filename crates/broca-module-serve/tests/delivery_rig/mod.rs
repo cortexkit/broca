@@ -1122,6 +1122,7 @@ impl Rig {
             "runner",
             false,
             "run-index.db",
+            false,
         )
         .await;
         rig.enable_retention();
@@ -1179,7 +1180,16 @@ impl Rig {
         daemon_scopes: bool,
         harness: &str,
     ) -> Self {
-        Self::open_with_run_events(dir, idle_ttl, daemon_scopes, harness, false, "store.db").await
+        Self::open_with_run_events(
+            dir,
+            idle_ttl,
+            daemon_scopes,
+            harness,
+            false,
+            "store.db",
+            false,
+        )
+        .await
     }
 
     pub async fn start_with_run_events() -> Self {
@@ -1192,8 +1202,36 @@ impl Rig {
             "broca",
             true,
             "store.db",
+            false,
         )
         .await
+    }
+
+    pub async fn reporting_waits(tag: &str) -> Self {
+        let dir = broca_test_support::scratch_root()
+            .join(format!("drain-reports-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        Self::open_with_run_events(
+            dir,
+            broca_module::actor::IDLE_TTL,
+            false,
+            "runner",
+            false,
+            "store.db",
+            true,
+        )
+        .await
+    }
+
+    pub async fn waiting_report(&mut self) -> Frame {
+        broca_test_support::wait_for(
+            "anonymous wait report",
+            read_frame(&mut self.reader),
+            || format!("{} runs", self.registry.slot_counts().runs_in_flight),
+        )
+        .await
+        .unwrap()
+        .unwrap()
     }
 
     async fn open_with_run_events(
@@ -1203,6 +1241,7 @@ impl Rig {
         harness: &str,
         run_events: bool,
         index_name: &str,
+        report_waits: bool,
     ) -> Self {
         let store = Arc::new(broca_store::SqliteStore::open(dir.join(index_name)).unwrap());
         broca_store::session_refs::migrate(
@@ -1275,6 +1314,7 @@ impl Rig {
                     subc_protocol::session::ACCEPTING_DRAIN_CAPABILITY,
                 )
                 .chain(daemon_scopes.then_some(subc_protocol::scope::CAP_SCOPES_V1))
+                .chain(report_waits.then_some(subc_protocol::session::DRAIN_WAITING_CAPABILITY))
                 .map(str::to_owned)
                 .collect(),
                 storage: None,

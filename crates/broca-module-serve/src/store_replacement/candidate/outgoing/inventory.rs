@@ -17,7 +17,22 @@ pub(in super::super) fn inventory(
     path: &Path,
     keys: &mut KeyRequirements,
 ) -> CheckResult<IncomingHeads> {
-    let mut found = checks::incoming_heads(path, keys, DAMAGED, |child| {
+    inventory_with_marks(path, keys, false)
+}
+
+pub(in super::super) fn undo_inventory(
+    path: &Path,
+    keys: &mut KeyRequirements,
+) -> CheckResult<IncomingHeads> {
+    inventory_with_marks(path, keys, true)
+}
+
+fn inventory_with_marks(
+    path: &Path,
+    keys: &mut KeyRequirements,
+    allow_marked: bool,
+) -> CheckResult<IncomingHeads> {
+    let mut found = checks::incoming_heads(path, keys, DAMAGED, allow_marked, |child| {
         exact_name(child)?;
         paths::require_same_volume(path, child)
     })?;
@@ -120,6 +135,9 @@ pub(in super::super) fn check_keys(
 ) -> CheckResult<()> {
     let backend = LocalBackend::new(class);
     for chat in &heads.published {
+        if chat.key_absent {
+            continue;
+        }
         let bytes = checks::read_current_head(&backend, &chat.addr, DAMAGED)?;
         let (head, _) = head::open(&bytes, &keys.deployment)
             .map_err(|error| head_open_refusal(error, keys.status))?;

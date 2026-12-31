@@ -1,6 +1,7 @@
 use super::with_account_service_tiers;
 use broca_module::chat_parts::PartFolder;
 use broca_module::sealed_history::offer::HistoryStores;
+use cortexkit_role_llm_runner::capabilities::CARD_WITHDRAWAL;
 
 fn stores() -> HistoryStores {
     HistoryStores::reading(&[PartFolder {
@@ -18,6 +19,8 @@ fn served_role_description_pins_the_complete_writer_reply() {
         true,
     ));
     reply.role = stores().declare(reply.role);
+    // As `serves::describe` adds it while the clean-up of ended cards is on.
+    reply.role.capabilities.push(CARD_WITHDRAWAL.into());
     let bytes = serde_json::to_string(&reply).unwrap();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden/served_role_describe.json");
@@ -61,14 +64,15 @@ fn the_offer_to_move_chats_adds_only_its_two_groups() {
             "formats": {"broca": readable, "thalamus-harness": readable},
         }))
     );
-    let mut take = |list: &str, added: Vec<&str>| {
+    let mut take = |list: &str, added: &[&str]| {
         let list = offered.pointer_mut(list).unwrap().as_array_mut().unwrap();
         let from = list.len() - added.len();
         assert_eq!(list.split_off(from), added);
     };
-    take("/capabilities", vec![HARNESS_MOVE, SEALED_HISTORY]);
+    take("/capabilities", &[CARD_WITHDRAWAL]);
+    take("/capabilities", &[HARNESS_MOVE, SEALED_HISTORY]);
     let methods = [HARNESS_MOVE, SEALED_HISTORY].map(|group| group_ops(group).unwrap());
-    take("/majors/0/ops", methods.concat());
+    take("/majors/0/ops", &methods.concat());
     assert_eq!(offered, today);
 }
 

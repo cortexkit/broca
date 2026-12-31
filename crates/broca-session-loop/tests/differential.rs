@@ -5358,6 +5358,7 @@ impl SteerSink for NewSink {
             broca_session_store::record::CancelRequest {
                 run_id: "r1".into(),
                 at: broca_session_store::record::CancelPoint::StepBoundary,
+                reason: None,
             },
         ));
     }
@@ -13516,6 +13517,7 @@ async fn a_resume_after_an_acknowledged_stop_now_sends_none_of_its_calls() {
     let stop = Record::CancelRequest(CancelRequest {
         run_id,
         at: CancelPoint::Now,
+        reason: None,
     });
     {
         let mut session = Session::load(

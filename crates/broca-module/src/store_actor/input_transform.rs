@@ -266,12 +266,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some(LineageCmd::CancelFrom {
                 run_id,
                 at,
+                reason,
                 principal,
                 scope,
                 reply,
             }) => {
                 let _ = reply.send(
-                    self.cancel_from(&run_id, at, principal.as_ref(), &scope)
+                    self.cancel_from(&run_id, at, reason, principal.as_ref(), &scope)
                         .await,
                 );
             }

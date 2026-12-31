@@ -35,13 +35,13 @@ thread_local! {
     static PROVIDES: std::cell::Cell<&'static [&'static str]> = const { std::cell::Cell::new(&[]) };
     /// The params of every `compaction.setup` that [`ReadyProvider`] got on this thread.
     static SETUPS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LOSE_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What [`ReadyProvider`] does before it answers the next `compaction.setup` on this thread.
     static BEFORE_READY: std::cell::RefCell<Option<futures::future::BoxFuture<'static, ()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// A compaction provider that is always ready. It hands over a view only when a test gives it
-/// one ([`BEFORE_READY`]).
+/// A compaction provider that can hand over a view or lose its first answer during Setup.
 struct ReadyProvider;
 
 #[async_trait]
@@ -80,6 +80,9 @@ impl broca_core::CompactionPlane for ReadyProvider {
                 let before_ready = BEFORE_READY.take();
                 if let Some(before_ready) = before_ready {
                     before_ready.await;
+                }
+                if LOSE_READY.replace(false) {
+                    return Err(broca_core::compaction_v2::runtime::CallError::Unavailable);
                 }
                 json!({"answer": "ready"})
             }
@@ -201,6 +204,7 @@ impl<P: broca_core::provider::Provider + 'static> RunExecutor for Loops<P> {
 /// A module over a scratch folder, which it removes when dropped.
 struct Side {
     dir: std::path::PathBuf,
+    keep_storage: bool,
     registry: LineageRegistry,
     key: BindIdentity,
     gate: Option<Arc<Notify>>,
@@ -212,7 +216,9 @@ struct Side {
 
 impl Drop for Side {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.keep_storage {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -297,12 +303,6 @@ async fn side_with_events(
     deployment: broca_session_store::keys::DeploymentKey,
     step_events: Option<Arc<crate::step_events::StepEvents>>,
 ) -> Side {
-    let Build {
-        gated,
-        compaction,
-        hooks,
-        idle,
-    } = build;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = broca_test_support::scratch_root().join(format!(
         "store-entries-{}-{}",
@@ -310,6 +310,22 @@ async fn side_with_events(
         N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    side_with_events_at(dir, build, steps, deployment, step_events).await
+}
+
+async fn side_with_events_at(
+    dir: std::path::PathBuf,
+    build: Build,
+    steps: Vec<Vec<NormalizedEvent>>,
+    deployment: broca_session_store::keys::DeploymentKey,
+    step_events: Option<Arc<crate::step_events::StepEvents>>,
+) -> Side {
+    let Build {
+        gated,
+        compaction,
+        hooks,
+        idle,
+    } = build;
     let gate = gated.then(|| Arc::new(Notify::new()));
     let provider = broca_core::provider::StubProvider::new(steps.clone());
     let scripted = || Gated {
@@ -347,6 +363,7 @@ async fn side_with_events(
     let key = BindIdentity::new(dir.join("project"), "store-entries", "s1");
     Side {
         dir,
+        keep_storage: false,
         registry,
         key,
         gate,

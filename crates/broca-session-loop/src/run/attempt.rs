@@ -192,6 +192,24 @@ pub(super) fn attempt_record(
     } else if *sent_on_primary && attempt.sent_at_ms.is_some() {
         fields.insert("sent_on_primary".into(), Value::Bool(true));
     }
+    if let Some(mut facts) = request
+        .model_change
+        .filter(|_| attempt.sent_at_ms.is_some())
+    {
+        if !request.removed_reasoning.is_empty()
+            || attempt
+                .input_transformations
+                .as_ref()
+                .is_some_and(|reports| !reports.is_empty())
+        {
+            facts.signed_reasoning = None;
+            facts.turn_reasoning = None;
+        }
+        fields.insert(
+            "request_facts".into(),
+            serde_json::to_value(facts).map_err(|error| invalid(&error.to_string()))?,
+        );
+    }
     let telemetry = (!fields.is_empty()).then(|| Value::Object(std::mem::take(fields)));
     Ok(Record::Attempt(Box::new(Attempt {
         run_id: run_id.into(),
@@ -326,6 +344,7 @@ pub(super) struct RequestFacts {
     pub signed_floor: Option<String>,
     /// The fallback reasoning the request left out (see `crate::refusal::return_path`).
     pub removed_reasoning: Vec<broca_session_store::record::RemovedReasoning>,
+    pub model_change: Option<broca_core::model_change::ModelRequestFacts>,
 }
 
 impl RequestFacts {
@@ -344,6 +363,7 @@ impl RequestFacts {
             }),
             signed_floor,
             removed_reasoning: Vec::new(),
+            model_change: None,
         }
     }
 }

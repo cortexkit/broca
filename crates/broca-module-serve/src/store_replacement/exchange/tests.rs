@@ -171,8 +171,7 @@ async fn no_class_handles_are_open_at_either_rename() {
 }
 
 #[tokio::test]
-async fn after_a_restart_the_checked_writer_repeats_install_and_undo_without_duplicate_names() {
-    use super::super::evidence::{UndoDisposition, UndoState, TAKEN_BACK_NAME};
+async fn after_a_restart_the_checked_writer_repeats_install_without_duplicate_names() {
     use broca_store::replacement_index;
     let (rig, index) = Rig::place_with_index(Original::Absent).await;
     drop(index);
@@ -204,40 +203,4 @@ async fn after_a_restart_the_checked_writer_repeats_install_and_undo_without_dup
     assert_eq!(resumed.counts(), (1, 1));
     rig.completed();
     assert!(present());
-    {
-        let mut receipt = rig.receipt();
-        let lock = rig.lock();
-        let evidence = Evidence::new(&lock, RUN).unwrap();
-        let undo = evidence.undo(&rig.undo).unwrap();
-        receipt.undo_state = UndoState::Undoing(UndoDisposition::TakeBack);
-        undo.write_receipt(&receipt).unwrap();
-        std::fs::rename(rig.live(), rig.undo.join(TAKEN_BACK_NAME)).unwrap();
-    }
-    for _ in 0..2 {
-        let receipt = rig.receipt();
-        let lock = rig.lock();
-        let evidence = Evidence::new(&lock, RUN).unwrap();
-        let mut progress = 0;
-        reconcile(
-            &evidence,
-            &receipt,
-            ProjectionDirection::Reverted,
-            project_chats,
-            &mut |n| {
-                progress += n;
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-        assert!(progress > 0);
-        assert!(!present());
-        assert!(rig
-            .undo
-            .join(TAKEN_BACK_NAME)
-            .join("heads")
-            .join(&rig.addr.0)
-            .join("head")
-            .is_file());
-    }
 }

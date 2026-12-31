@@ -8,7 +8,7 @@ use super::model::validate_exchange_transition;
 use super::{
     io_stopped, validate_pair, CheckResult, Evidence, ExchangeState, Journal, MarkerFiles, Receipt,
     UndoDisposition, UndoState, DAMAGED, JOURNAL_NAME, JOURNAL_TEMP, PREVIOUS_NAME, RECEIPT_NAME,
-    RECEIPT_TEMP, TAKEN_BACK_NAME, UNSAFE_PATH,
+    RECEIPT_TEMP, UNSAFE_PATH,
 };
 
 /// A checked listing. Temporary bytes are not evidence, even when they decode.
@@ -16,7 +16,6 @@ pub struct UndoFolder {
     pub receipt: Option<Receipt>,
     pub temporary: bool,
     pub previous: bool,
-    pub taken_back: bool,
 }
 
 /// An undo folder supplied by the caller, not selected by a record on disk.
@@ -99,12 +98,8 @@ impl UndoEvidence<'_, '_> {
             receipt,
             temporary: false,
             previous: false,
-            taken_back: false,
         };
-        let (allow_previous, allow_taken_back) = layout
-            .receipt
-            .as_ref()
-            .map_or((false, false), allowed_saved_classes);
+        let allow_previous = layout.receipt.as_ref().is_some_and(allows_previous);
         for item in fs::read_dir(self.path()).map_err(io_stopped)? {
             let item = item.map_err(io_stopped)?;
             let meta = fs::symlink_metadata(item.path()).map_err(io_stopped)?;
@@ -113,9 +108,6 @@ impl UndoEvidence<'_, '_> {
                 Some(RECEIPT_TEMP) if is_regular(&meta) => layout.temporary = true,
                 Some(PREVIOUS_NAME) if allow_previous && is_real_dir(&meta) => {
                     layout.previous = true;
-                }
-                Some(TAKEN_BACK_NAME) if allow_taken_back && is_real_dir(&meta) => {
-                    layout.taken_back = true;
                 }
                 _ => return Err(DAMAGED),
             }
@@ -217,20 +209,16 @@ fn allowed_undo_transition(committed: &Receipt, next: &Receipt) -> bool {
     }
 }
 
-fn allowed_saved_classes(receipt: &Receipt) -> (bool, bool) {
+fn allows_previous(receipt: &Receipt) -> bool {
     use UndoDisposition::*;
     match receipt.undo_state {
-        UndoState::None => (
+        UndoState::None => {
             receipt.binding.original_present
-                && !matches!(receipt.exchange, ExchangeState::NotStarted { .. }),
-            false,
-        ),
-        UndoState::Undoing(disposition) => (
-            matches!(disposition, ReturnPrevious | TakeBackAndReturn),
-            matches!(disposition, TakeBack | TakeBackAndReturn),
-        ),
-        UndoState::Undone(disposition) => {
-            (false, matches!(disposition, TakeBack | TakeBackAndReturn))
+                && !matches!(receipt.exchange, ExchangeState::NotStarted { .. })
         }
+        UndoState::Undoing(disposition) => {
+            matches!(disposition, ReturnPrevious | TakeBackAndReturn)
+        }
+        UndoState::Undone(_) => false,
     }
 }

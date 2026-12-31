@@ -77,6 +77,7 @@ impl ScopedRouting {
                 module,
                 self.lifecycle.as_ref(),
                 retry,
+                broca_module::spend_card::waits_for_spending_checks(),
             )
             .await
             .map_err(|error| {

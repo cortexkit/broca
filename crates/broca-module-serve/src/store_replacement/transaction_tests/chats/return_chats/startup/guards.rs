@@ -93,6 +93,7 @@ async fn startup_distinguishes_a_missing_key_from_a_loading_vault_without_moving
                 Ok(PreparationKeys {
                     deployment: Arc::new(DeploymentKey::unloaded(Some(9))),
                     status,
+                    absent: Default::default(),
                 })
             }),
             ..Attempt::default()

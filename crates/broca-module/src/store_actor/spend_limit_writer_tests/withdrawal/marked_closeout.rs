@@ -96,12 +96,12 @@ async fn mark_run(fixture: &mut Fixture, mark: Mark) {
         records.extend([
             Record::StepStart(StepStart {
                 run_id: RUN.into(),
+                answer_check: None,
                 step_id: 1,
                 mid: None,
                 started_at_ms: Some(START),
                 account_ref: None,
                 steers: vec![],
-                answer_check: None,
             }),
             refused_attempt(),
         ]);

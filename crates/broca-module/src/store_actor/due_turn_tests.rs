@@ -22,6 +22,8 @@ use crate::executor::SendListCheck;
 use crate::send_list::DUE_TURN_LIST_LIMIT;
 use crate::store_send_states::{SendStateChange, SendStateSink};
 
+mod start_boundary;
+
 /// The model list, which a send may use or has to wait for.
 struct List {
     /// `None` permits every check; otherwise only the given number of checks may pass.
@@ -600,6 +602,7 @@ async fn one_record_ends_a_due_send_whose_list_may_not_be_used() {
             root: fixture.root,
             clock: fixture.clock,
             parts: fixture.parts,
+            cipher: fixture.cipher,
         };
         let serving = fixture.serve(vec![], &["again"], None, true).await;
         serving.until_asked(1).await;

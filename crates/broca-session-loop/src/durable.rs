@@ -321,6 +321,14 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.admit_mid_run_apply()
     }
 
+    fn model_follow(&self) -> Option<&broca_session_store::record::ModelFollow> {
+        self.writer.model_follow()
+    }
+
+    fn records_model_request_facts(&self) -> bool {
+        self.writer.records_model_request_facts()
+    }
+
     fn started_unfrozen(&self) -> bool {
         self.writer.started_unfrozen()
     }

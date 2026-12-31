@@ -213,7 +213,7 @@ impl StoreRuntime {
         Ok(Some(broca_session_store::codec::hex(&incarnation.0)))
     }
 
-    fn stored_head_bytes(&self, addr: &SessionAddr) -> Result<Option<Vec<u8>>, String> {
+    pub(super) fn stored_head_bytes(&self, addr: &SessionAddr) -> Result<Option<Vec<u8>>, String> {
         let Some(class) =
             broca_records::session_storage::session_storage_class(&self.state_root, &addr.0)
                 .map_err(|error| error.to_string())?
@@ -341,6 +341,15 @@ impl StoreRuntime {
             if stopping.is_cancelled() {
                 break;
             }
+            match backend.restore_key_absent(&addr) {
+                // This copy never serves and does not keep parts alive for its own use.
+                Ok(true) => continue,
+                Err(error) => {
+                    read.unread.push((addr, error.to_string()));
+                    continue;
+                }
+                Ok(false) => {}
+            }
             let earlier = match backend.read_stored_head(&addr) {
                 Ok(None) => continue,
                 Ok(Some((stored, _))) => {
@@ -415,9 +424,14 @@ impl StoreRuntime {
                 Err(_) => true,
             };
             let naming = SessionAddr(name.clone());
-            let needed = StorageClass::ALL
-                .into_iter()
-                .any(|class| needs(self.backend(class).read_stored_head(&naming)));
+            let needed = StorageClass::ALL.into_iter().any(|class| {
+                let backend = self.backend(class);
+                match backend.restore_key_absent(&naming) {
+                    Ok(true) => false,
+                    Ok(false) => needs(backend.read_stored_head(&naming)),
+                    Err(_) => true,
+                }
+            });
             if !needed {
                 part_names::remove(&self.state_root, &part.0, &name)?;
             } else {

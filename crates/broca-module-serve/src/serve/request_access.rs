@@ -12,25 +12,28 @@ pub(super) fn only_reads(method: &str) -> bool {
 /// after it moved away. The status of a sent message isn't: it is answered as it is stored, even
 /// for a session that was left.
 pub(super) fn is_session_read(method: &str) -> bool {
-    matches!(
-        method,
-        OP_READ
-            | OP_HEAD
-            | OP_RUN_RESULT
-            | OP_RUN_TOOL_CALLS
-            | OP_RUN_EVENT_GET
-            | OP_STATUS
-            | OP_RUN_ADMISSION
-            | OP_SUBSCRIBE
-            | OP_BASELINE
-            | OP_TAG_MAP
-            | OP_REQUEST_DUMP
-            | broca_wire::plan_view::OP_SESSION_PLAN_VIEW
-            | "session.upload_status"
-            | cortexkit_role_llm_runner::ops::SESSION_HISTORY
-            | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS
-            | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ
-    ) || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ
+    (method == broca_module::model_change::COSTS_METHOD
+        && broca_module::model_change::changes_model_in_a_run())
+        || matches!(
+            method,
+            OP_READ
+                | OP_HEAD
+                | OP_RUN_RESULT
+                | OP_RUN_TOOL_CALLS
+                | OP_RUN_EVENT_GET
+                | OP_STATUS
+                | OP_RUN_ADMISSION
+                | OP_SUBSCRIBE
+                | OP_BASELINE
+                | OP_TAG_MAP
+                | OP_REQUEST_DUMP
+                | broca_wire::plan_view::OP_SESSION_PLAN_VIEW
+                | "session.upload_status"
+                | cortexkit_role_llm_runner::ops::SESSION_HISTORY
+                | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS
+                | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ
+        )
+        || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ
 }
 
 /// Whether `method` moves a queued send into the running turn.
@@ -69,7 +72,11 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<(), ServeError> {
-    if method == OP_SEND || promotes(method) {
+    if method == broca_module::model_change::COSTS_METHOD {
+        // The preview checks the head reader policy against the same snapshot as its facts.
+        // When disabled it answers unknown without looking at the bound session at all.
+        Ok(())
+    } else if method == OP_SEND || promotes(method) {
         // The session's writer checks a send's grants, and a promotion's as those of a steer.
         handler
             .authorize_session_send(session, bind.principal.as_ref())

@@ -104,6 +104,13 @@ fn each_outcome_is_reported_as_one_line_with_its_facts() {
         report().error(RestoreError::KeyUnavailable)["outcome"],
         "key_unavailable"
     );
+    let newer = report().error(RestoreError::UnsupportedFormat);
+    assert_eq!(newer["outcome"], "refused");
+    assert_eq!(
+        newer["report"],
+        "durable ab12 (ses_head): not restored, a saved version of it was written by a newer \
+         Model Runner; nothing changed"
+    );
     assert_eq!(report().busy("run_active")["outcome"], "busy");
 }
 
@@ -171,6 +178,7 @@ async fn a_restored_chat_keeps_the_messages_it_needs_in_another_session() {
     slot.open_without_key(&StoreRuntimeSetup {
         outgoing_receipts: None,
         state_root: root.clone(),
+        run_index: None,
         executor: executor.clone(),
         idle_ttl: Duration::from_secs(600),
         import_roots: None,

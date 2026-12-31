@@ -40,6 +40,13 @@ fn allowed_opens(path: &str) -> &'static [&'static str] {
         "broca-module/src/late_results_puller/withdrawal_tests.rs" => {
             &["rusqlite::Connection::open(owed.root.join(\"late-results.db\")).unwrap()"]
         }
+        "broca-module/src/store_actor/differential/held/call_outcomes/hooks_first/sleeping/crash_wake.rs" => {
+            &["rusqlite::Connection::open(side.dir.join(\"late-results.db\")).unwrap()"]
+        }
+        "broca-module/src/store_actor/differential/held/call_outcomes/hooks_first/sleeping/puller.rs" => &[
+            "letdb=rusqlite::Connection::open(&db_path).unwrap()",
+            "rusqlite::Connection::open(&db_path).unwrap().execute_batch(",
+        ],
         "broca-module/src/late_results_store/spending.rs" => {
             &["Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)"]
         }
@@ -48,6 +55,12 @@ fn allowed_opens(path: &str) -> &'static [&'static str] {
         }
         "broca-module/src/store_actor/spend_limit_writer_tests/withdrawal.rs" => {
             &["rusqlite::Connection::open(path).unwrap()"]
+        }
+        "broca-module/src/move_files/tests/folder_retirement.rs" => {
+            &["rusqlite::Connection::open(rig.root.join(\"run-index.db\")).unwrap()"]
+        }
+        "broca-module/src/store_head/folder_observation/retirement_tests.rs" => {
+            &["Connection::open(db).unwrap()"]
         }
         "broca-module/src/store_import/tests.rs" => &["Connection::open(&host).unwrap()"],
         "broca-module/src/store_actor/tests.rs" => &["Connection::open(&self.db)"],

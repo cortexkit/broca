@@ -93,6 +93,7 @@ async fn place_renews_a_history_after_backup_repair() {
                 Ok(PreparationKeys {
                     deployment: Arc::new(deployment(cipher)),
                     status: KeyStatus::Settled,
+                    absent: Default::default(),
                 })
             },
             |_| Ok(()),
@@ -127,6 +128,7 @@ async fn place_renews_backup_histories_but_preserves_the_local_history() {
             Ok(PreparationKeys {
                 deployment: Arc::new(deployment(cipher)),
                 status: KeyStatus::Settled,
+                absent: Default::default(),
             })
         };
         rig.start(&Attempt {

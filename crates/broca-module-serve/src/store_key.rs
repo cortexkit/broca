@@ -118,6 +118,17 @@ pub trait DeploymentKeySource: Send + Sync {
         Err(broca_subc::VaultError::NotFound)
     }
 
+    async fn supports_own_record_state(&self) -> bool {
+        false
+    }
+
+    async fn own_record_state(
+        &self,
+        _credential_id: &str,
+    ) -> Result<broca_subc::vault::OwnRecordState, broca_subc::VaultError> {
+        Err(broca_subc::VaultError::NotFound)
+    }
+
     /// Resolves when a vault that refused as locked may be open.
     async fn unlocked(&self) {
         std::future::pending().await
@@ -133,6 +144,17 @@ impl DeploymentKeySource for broca_subc::VaultClient {
 
     async fn list(&self) -> Result<broca_subc::vault::ScopedList, broca_subc::VaultError> {
         self.list_scoped().await
+    }
+
+    async fn supports_own_record_state(&self) -> bool {
+        broca_subc::VaultClient::supports_own_record_state(self).await
+    }
+
+    async fn own_record_state(
+        &self,
+        credential_id: &str,
+    ) -> Result<broca_subc::vault::OwnRecordState, broca_subc::VaultError> {
+        broca_subc::VaultClient::own_record_state(self, credential_id).await
     }
 
     async fn unlocked(&self) {

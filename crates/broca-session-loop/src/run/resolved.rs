@@ -1,11 +1,14 @@
 //! What one dispatched call resolved to, before its batch takes it.
 
 use super::*;
+use broca_session_store::record::MediaObject;
 
 /// What a call resolved to, before the batch takes it: the result and outcome, the code the
 /// outcome records, and what its post-tool hooks did.
 pub(super) struct Resolved {
     pub(super) result: ToolResult,
+    /// Objects already stored for this occurrence's saved answer, not live captures.
+    pub(super) saved_media: Vec<MediaObject>,
     pub(super) outcome: CallOutcome,
     pub(super) reason: Option<String>,
     /// The tool plane proved the run's own scope or its parent ended.
@@ -26,6 +29,7 @@ impl From<(ToolResult, CallOutcome)> for Resolved {
     fn from((result, outcome): (ToolResult, CallOutcome)) -> Self {
         Self {
             result,
+            saved_media: Vec::new(),
             outcome,
             reason: None,
             scope_end: None,

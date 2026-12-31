@@ -14,10 +14,11 @@ use super::super::{
     observe, Boundary, ScopedObserver, CONFIRM_RESTORE_STEP, REQUEST_PREPARATION_KEYS, STOP,
 };
 use super::{deployment, snapshot, turn, Attempt, Chat, Rig, AT, INDEX};
-use crate::store_replacement::command::{from_service, stage_undo_from_service, UndoOutcome};
+use crate::store_replacement::command::UndoOutcome;
 use crate::store_replacement::evidence::return_record::RETURN_PREVIOUS;
 use crate::store_replacement::evidence::{read_staged_return, ReturnDirection};
 use crate::store_replacement::paths::identity;
+use crate::store_replacement::transaction_tests::{receive_reply, receive_undo};
 use crate::store_replacement::{checks, CheckError};
 
 use super::{fs, json, Arc, Cipher, DeploymentKey, KeyStatus, LocalBackend};
@@ -116,6 +117,7 @@ impl EditedStore {
                 Ok(PreparationKeys {
                     deployment: Arc::new(deployment(cipher)),
                     status: KeyStatus::Settled,
+                    absent: Default::default(),
                 })
             }),
             ..Attempt::default()
@@ -262,7 +264,7 @@ async fn staged_return(cipher: Cipher, with_original: bool) {
     let previous = rig.private().join(RETURN_PREVIOUS);
     let before = (snapshot(&rig.state), snapshot(&rig.undo));
     assert_eq!(
-        stage_undo_from_service(&call, &mut |_| Ok(()), async || Err(STOP)).await,
+        receive_undo(&call, &mut |_| Ok(()), async || Err(STOP)).await,
         Err(STOP)
     );
     assert_eq!((snapshot(&rig.state), snapshot(&rig.undo)), before);
@@ -274,8 +276,9 @@ async fn staged_return(cipher: Cipher, with_original: bool) {
         let mut progress = Vec::new();
         // Only the service reply is injected; the staged command uses the real
         // confirmation checks, progress hook and production projection callback.
-        let outcome = stage_undo_from_service(
+        let reply = receive_reply(
             &call,
+            AT,
             &mut |status: &ProgressStatus| {
                 progress.push(status.done);
                 Ok(())
@@ -287,8 +290,7 @@ async fn staged_return(cipher: Cipher, with_original: bool) {
         )
         .await
         .unwrap();
-        assert_eq!(outcome, UndoOutcome::Staged);
-        assert_reply(&call, outcome.into_answer(), true);
+        assert_reply(&call, reply, true);
         assert!(progress.first().is_some_and(|done| *done > 0));
         assert!(progress.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(store.timing(), PROTECTED, "stopped attempt {attempt}");
@@ -340,31 +342,28 @@ async fn staged_return(cipher: Cipher, with_original: bool) {
         Err(CheckError::Refused("here_unreadable"))
     );
     assert_eq!((snapshot(&rig.state), snapshot(&retired)), stopped[1]);
-}
-
-#[tokio::test]
-async fn synchronous_undo_exposes_the_archived_timing_regression() {
-    for cipher in CIPHERS {
-        let store = EditedStore::new(cipher, true).await;
-        let call = store.call();
-        let (activity, _observer) = observe_activity();
-        for _ in 0..2 {
-            // This is the existing command dispatch, not the staged component.
-            let reply = from_service(&call, AT, &mut |_| Ok(()), async || Ok(store.answer()))
-                .await
-                .unwrap();
-            assert_reply(&call, reply, false);
-            assert_eq!(store.timing(), (false, true, false, true));
-            assert_ne!(store.timing(), PROTECTED);
-        }
-        assert_eq!(
-            activity.get(),
-            Activity {
-                confirmations: 2,
-                keys: 0,
-                projections: 1
-            }
-        );
+    let start = Attempt {
+        keys: Some(&|| Ok(startup::keys(&store.key))),
+        ..Attempt::default()
+    };
+    rig.start_return(&start, AT + 1).await.unwrap();
+    assert_eq!(start.counts(), (0, 1, 1));
+    rig.acknowledged();
+    let kept = startup::folder(rig, &startup::pointer(rig));
+    assert_eq!(snapshot(&kept.join("displaced")), store.edited);
+    fs::rename(retired, &rig.undo).unwrap();
+    let after_start = (snapshot(&rig.state), snapshot(&rig.undo));
+    for _ in 0..2 {
+        let reply = receive_reply(
+            &call,
+            AT + 2,
+            &mut |_| panic!("completed Undo must not report progress"),
+            async || Ok(store.answer()),
+        )
+        .await
+        .unwrap();
+        assert_reply(&call, reply, false);
+        assert_eq!((snapshot(&rig.state), snapshot(&rig.undo)), after_start);
     }
 }
 
@@ -383,16 +382,26 @@ async fn undo_outgoing_receipts_include_local_only_chats_and_later_chats() {
             edited,
             ..
         } = store;
-        let run = Attempt::default();
+        assert_eq!(rig.undo(&Attempt::default()).await, Ok(UndoOutcome::Staged));
+        let run = Attempt {
+            keys: Some(&|| Ok(startup::keys(&key))),
+            ..Attempt::default()
+        };
+        rig.start_return(&run, AT + 1).await.unwrap();
+        let kept = startup::folder(&rig, &startup::pointer(&rig));
+        let displaced = kept.join("displaced");
         for _ in 0..2 {
-            rig.undo(&run).await.unwrap();
+            assert_eq!(
+                rig.undo(&Attempt::default()).await,
+                Ok(UndoOutcome::Completed)
+            );
             let live = Fingerprints::collect(&local.view(&rig.live(), &key).await)
                 .await
                 .unwrap();
-            let out = Fingerprints::collect(&local.view(&rig.taken_back(), &key).await)
+            let out = Fingerprints::collect(&local.view(&displaced, &key).await)
                 .await
                 .unwrap();
-            let added = Fingerprints::collect(&later.view(&rig.taken_back(), &key).await)
+            let added = Fingerprints::collect(&later.view(&displaced, &key).await)
                 .await
                 .unwrap();
             assert_eq!(
@@ -411,9 +420,9 @@ async fn undo_outgoing_receipts_include_local_only_chats_and_later_chats() {
             }
             assert!(added.contains(&principal, "new").unwrap());
             assert!(!out.contains(&principal, "fresh").unwrap());
-            assert_eq!(Some(snapshot(&rig.live())), original);
-            assert_eq!(snapshot(&rig.taken_back()), edited);
+            assert_eq!(Some(snapshot(&kept.join("original"))), original);
+            assert_eq!(snapshot(&displaced), edited);
         }
-        assert_eq!(run.counts(), (2, 0, 1));
+        assert_eq!(run.counts(), (0, 1, 1));
     }
 }

@@ -4,7 +4,7 @@ use broca_records::{move_fence, session_storage::StorageClass};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 
-use super::{fixture::NAMES, snapshot, Rig, Sample};
+use super::{fixture::NAMES, Rig, Sample};
 
 pub(super) fn address(chat: &str) -> String {
     broca_core::session_addr(&bind(chat))
@@ -115,7 +115,7 @@ pub(super) fn before_place(rig: &Rig) -> Value {
     json!(state)
 }
 
-pub(super) async fn assert_second_place(rig: &mut Rig) {
+pub(super) fn prepare_second_place(rig: &mut Rig) {
     assert_eq!(
         super::heads(&rig.entry()),
         [
@@ -136,20 +136,4 @@ pub(super) async fn assert_second_place(rig: &mut Rig) {
     rig.undo = rig.base.join("undo-again");
     fs::create_dir(&rig.undo).unwrap();
     rig.seal();
-    let before = snapshot(&rig.state);
-    // A refused Place cannot publish anything into the destination, including for names
-    // previously installed by a successful Place and then taken back by Undo.
-    assert_eq!(
-        rig.place().await,
-        Err(crate::store_replacement::CheckError::Refused(
-            "chat_address_in_use"
-        ))
-    );
-    let after = snapshot(&rig.state);
-    let changed: Vec<_> = before
-        .keys()
-        .chain(after.keys())
-        .filter(|name| before.get(*name) != after.get(*name))
-        .collect();
-    assert!(changed.is_empty(), "refused Place changed: {changed:?}");
 }

@@ -29,7 +29,7 @@ async fn pause_at_completion(store: &EditedStore) {
 
 async fn answer_undo(rig: &Rig, undo: &Path, reply: Value) -> Result<UndoOutcome, CheckError> {
     let call = Call::parse(["--undo", undo.to_str().unwrap(), "--run", rig.run, "--json"]).unwrap();
-    stage_undo_from_service(
+    receive_undo(
         &call,
         &mut |_| panic!("a completion check must not report progress"),
         async move || Ok(decode(reply)),

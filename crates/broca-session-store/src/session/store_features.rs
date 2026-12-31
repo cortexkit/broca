@@ -7,12 +7,12 @@ pub(super) use broca_records::floor::OPENING_AGENT_ID_FEATURE;
 use broca_records::floor::{
     ACCOUNT_WAIT_FEATURE, ANSWER_CHECK_FEATURE, BILLING_BINDING_FEATURE, CATALOG_TRUST_FEATURE,
     CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE, HARNESS_FREEZE_FEATURE,
-    HOOKED_HELD_RESULT_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, MODEL_CHOICE_FEATURE,
-    PERSISTENT_REASONING_FEATURE, PREPAID_REFUSAL_FEATURE, QUEUED_ADMISSION_FEATURE,
-    RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE_V2,
-    SELECTED_TURN_FEATURE, SEND_PROMOTED_FEATURE, SEND_WAITING_FEATURE, SESSION_HOLD_FEATURE,
-    SPEND_CHECK_WAIT_FEATURE, STEP_SPEND_QUESTION_FEATURE, TOOL_REMOVALS_FEATURE,
-    TOOL_ROUTES_FEATURE,
+    HOOKED_HELD_RESULT_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, MODEL_CHANGE_FEATURE,
+    MODEL_CHOICE_FEATURE, PERSISTENT_REASONING_FEATURE, PREPAID_REFUSAL_FEATURE,
+    QUEUED_ADMISSION_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
+    SEALED_IMPORT_FEATURE_V2, SELECTED_TURN_FEATURE, SEND_PROMOTED_FEATURE, SEND_WAITING_FEATURE,
+    SESSION_HOLD_FEATURE, SPEND_CHECK_WAIT_FEATURE, STEP_SPEND_QUESTION_FEATURE,
+    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub use broca_records::floor::SPEND_RETRY_FEATURE;
@@ -22,6 +22,7 @@ pub(super) struct SegmentFeatures {
     spend_retry: bool,
     prepaid_refusal: bool,
     model_choice: bool,
+    model_change: bool,
     pub(super) selected_turn: bool,
     spend_check: bool,
     step_spend: bool,
@@ -34,6 +35,7 @@ impl SegmentFeatures {
         self.selected_turn |= matches!(record, Record::QueuedSend(send) if send.is_selected_turn());
         self.spend_check |= record_is_spend_check(record);
         self.step_spend |= record_has_step_spend_question(record);
+        self.model_change |= matches!(record, Record::ModelChange(_));
         self.model_choice |= match record {
             Record::RunStart(start) => start.model_follow.is_some(),
             Record::SessionRefresh(refresh) => refresh.model_timing.is_some(),
@@ -357,7 +359,10 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     {
         needed.push(MODEL_CHOICE_FEATURE);
     }
-    if state_has_hooked_held_result(state) {
+    if saved_held_results(state).next().is_some() {
+        needed.push(HARNESS_FREEZE_FEATURE);
+    }
+    if saved_held_results(state).any(|saved| saved.hooked.is_some()) {
         needed.push(HOOKED_HELD_RESULT_FEATURE);
     }
     if state.queue.iter().any(|pending| pending.was_promoted()) {
@@ -370,7 +375,9 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     {
         needed.push(SEND_WAITING_FEATURE);
     }
-    if state.session_hold().is_some() {
+    if state.session_hold().is_some()
+        || saved_held_results(state).any(|saved| !saved.media.is_empty())
+    {
         needed.push(SESSION_HOLD_FEATURE);
     }
     let (mut account_wait, mut spend_check_wait, mut spend_retry) = (false, false, false);
@@ -420,10 +427,21 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     if state_has_step_spend_question(state) {
         needed.push(STEP_SPEND_QUESTION_FEATURE);
     }
+    if state_has_model_change(state) {
+        needed.push(MODEL_CHANGE_FEATURE);
+    }
     if state.owner.opening_agent_id.is_some() {
         needed.push(OPENING_AGENT_ID_FEATURE);
     }
     needed
+}
+
+pub(super) fn state_has_model_change(state: &Operations) -> bool {
+    state.last_send_settings_seq.is_some()
+        || state
+            .run
+            .as_ref()
+            .is_some_and(|run| run.model_change().is_some() || run.model_placement().is_some())
 }
 
 pub(super) fn mark_required(head: &mut Head, required: &str) {
@@ -438,14 +456,19 @@ pub(super) fn record_has_hooked_held_result(record: &Record) -> bool {
     matches!(record, Record::HarnessHeldResult(saved) if saved.hooked.is_some())
 }
 
-fn state_has_hooked_held_result(state: &Operations) -> bool {
+pub(super) fn record_has_saved_held_media(record: &Record) -> bool {
+    matches!(record, Record::HarnessHeldResult(saved) if !saved.media.is_empty())
+}
+
+pub(super) fn saved_held_results(
+    state: &Operations,
+) -> impl Iterator<Item = &crate::record::HarnessHeldResult> {
     state
         .run
         .iter()
         .flat_map(|run| run.open_batch.iter())
         .flat_map(|batch| batch.calls.iter())
-        .filter_map(|call| call.saved_held_result.as_ref())
-        .any(|saved| saved.hooked.is_some())
+        .filter_map(|call| call.saved_held_result.as_deref())
 }
 
 pub(super) fn record_promotes(record: &Record) -> bool {
@@ -639,8 +662,9 @@ impl<B: SessionBackend> Session<B> {
     pub(super) async fn fence_session_hold_records(
         &mut self,
         needed: bool,
+        records: &[Record],
     ) -> Result<(), SessionError> {
-        if needed {
+        if needed || records.iter().any(record_has_saved_held_media) {
             self.require_record_feature(SESSION_HOLD_FEATURE).await?;
         }
         Ok(())
@@ -1268,6 +1292,9 @@ impl<B: SessionBackend> Session<B> {
         if segment.model_choice && !needed.contains(&MODEL_CHOICE_FEATURE) {
             needed.push(MODEL_CHOICE_FEATURE);
         }
+        if segment.model_change && !needed.contains(&MODEL_CHANGE_FEATURE) {
+            needed.push(MODEL_CHANGE_FEATURE);
+        }
         if segment.selected_turn && !needed.contains(&SELECTED_TURN_FEATURE) {
             needed.push(SELECTED_TURN_FEATURE);
         }
@@ -1280,7 +1307,7 @@ impl<B: SessionBackend> Session<B> {
         let all: Vec<&str> = named.chain(needed.iter().copied()).collect();
         self.backend.require_features(&all)?;
         // A checkpoint can have come from a head that did not name the hold format. Publish
-        // that name in the current head before writing another checkpoint with the hold.
+        // that name in the current head before writing another checkpoint that needs it.
         if needed.contains(&SESSION_HOLD_FEATURE) && !self.head.names(SESSION_HOLD_FEATURE) {
             self.require_record_feature(SESSION_HOLD_FEATURE).await?;
         }
@@ -1314,6 +1341,9 @@ impl<B: SessionBackend> Session<B> {
         {
             self.require_record_feature(STEP_SPEND_QUESTION_FEATURE)
                 .await?;
+        }
+        if needed.contains(&MODEL_CHANGE_FEATURE) && !self.head.names(MODEL_CHANGE_FEATURE) {
+            self.require_record_feature(MODEL_CHANGE_FEATURE).await?;
         }
         for name in needed {
             mark_required(&mut self.head, name);

@@ -415,6 +415,7 @@ async fn ending(cut: Cut, cause: Cause) {
                 &[Record::CancelRequest(CancelRequest {
                     run_id: RUN.into(),
                     at,
+                    reason: None,
                 })],
             )
             .await;
@@ -532,6 +533,7 @@ async fn marked_ending_ignores_a_cancel_for_another_run() {
         &[Record::CancelRequest(CancelRequest {
             run_id: "old-run".into(),
             at: CancelPoint::Now,
+            reason: None,
         })],
     )
     .await;

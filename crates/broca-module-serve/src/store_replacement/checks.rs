@@ -15,11 +15,14 @@ use cortexkit_restore::answer::codes;
 use super::evidence::return_record::refuse_pending_return;
 use super::{
     check_format, check_restore_run, CheckError, CheckResult, KeyRequirements, StateRootLock,
-    ADDRESS_IN_USE,
 };
 
 mod matches;
+mod since;
+pub(super) use matches::checked_set;
+#[cfg(test)]
 pub use matches::{inspect_chat_matches, ChatMatch, ChatMatchInspection};
+pub(crate) use since::here_since;
 
 /// Select which on-disk state permits reading the index.
 #[derive(Clone, Copy, Debug)]
@@ -38,48 +41,7 @@ pub fn check_locked_typed(
     format: Option<u64>,
     scope: IndexScope<'_>,
 ) -> CheckResult<Vec<SessionAddr>> {
-    checked_set(lock, entry, format, scope).map(|set| set.addresses)
-}
-
-pub(super) fn checked_set(
-    lock: &StateRootLock,
-    entry: &Path,
-    format: Option<u64>,
-    scope: IndexScope<'_>,
-) -> CheckResult<super::CheckedSet> {
-    let state = checked_state(lock, format, scope)?;
-    let mut keys = super::KeyRequirements::default();
-    let incoming: Vec<_> = incoming_heads(
-        entry,
-        &mut keys,
-        CheckError::Refused(codes::FOLDER_UNREADABLE),
-        |_| Ok(()),
-    )?
-    .published
-    .into_iter()
-    .map(|chat| {
-        let bind = chat.bind();
-        (chat.addr, bind)
-    })
-    .collect();
-    let mut references = BTreeSet::new();
-    let mut addresses = Vec::new();
-    if occupied_addresses(state, &incoming)? {
-        return Err(CheckError::Refused(ADDRESS_IN_USE));
-    }
-    for (addr, bind) in incoming {
-        if !references.insert(broca_core::agent_session_ref(&bind))
-            || occupied(state, &addr, &bind)?
-        {
-            return Err(CheckError::Refused(ADDRESS_IN_USE));
-        }
-        addresses.push(addr);
-    }
-    if local_names(state, &references, scope)? {
-        return Err(CheckError::Refused(ADDRESS_IN_USE));
-    }
-    addresses.sort();
-    Ok(super::CheckedSet { addresses, keys })
+    checked_set(lock, entry, format, scope, None).map(|set| set.addresses)
 }
 
 fn checked_state<'a>(
@@ -98,6 +60,7 @@ fn checked_state<'a>(
 pub(super) struct IncomingHead {
     pub addr: SessionAddr,
     pub triple: SessionTriple,
+    pub key_absent: bool,
 }
 
 impl IncomingHead {
@@ -113,6 +76,7 @@ fn triple_bind(triple: &SessionTriple) -> BindIdentity {
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct IncomingHeads {
     pub published: Vec<IncomingHead>,
+    pub marked_without_head: Vec<SessionAddr>,
     /// `None` is a missing `heads` directory, not an empty one.
     pub headless: Option<Vec<SessionAddr>>,
 }
@@ -121,18 +85,43 @@ pub(super) fn incoming_heads(
     entry: &Path,
     keys: &mut KeyRequirements,
     unreadable: CheckError,
+    allow_marked: bool,
     check_path: impl FnMut(&Path) -> CheckResult<()>,
 ) -> CheckResult<IncomingHeads> {
+    let backend = LocalBackend::new(entry);
     let walked = walk_stopped_heads(entry, unreadable, check_path, |addr, preview| {
-        record_keys(keys, preview.cipher, preview.deployment_ids);
-        IncomingHead {
+        let key_absent = allow_marked && backend.restore_key_absent(&addr)?;
+        if key_absent {
+            if preview.cipher != Cipher::XChaCha20Poly1305 {
+                return Err(unreadable);
+            }
+        } else {
+            record_keys(keys, preview.cipher, preview.deployment_ids);
+        }
+        Ok(IncomingHead {
             addr,
             triple: preview.triple,
-        }
+            key_absent,
+        })
     })?;
+    let mut headless = walked.headless;
+    let mut marked_without_head = Vec::new();
+    if let Some(headless) = headless.as_mut().filter(|_| allow_marked) {
+        let mut unaccounted = Vec::new();
+        for addr in std::mem::take(headless) {
+            if backend.restore_key_absent(&addr)? {
+                marked_without_head.push(addr);
+            } else {
+                unaccounted.push(addr);
+            }
+        }
+        *headless = unaccounted;
+        marked_without_head.sort_unstable();
+    }
     Ok(IncomingHeads {
-        published: walked.published,
-        headless: walked.headless,
+        published: walked.published.into_iter().collect::<CheckResult<_>>()?,
+        marked_without_head,
+        headless,
     })
 }
 
@@ -299,19 +288,6 @@ pub(super) fn check_lock_path(state: &Path) -> CheckResult<()> {
     Ok(())
 }
 
-fn occupied_addresses(state: &Path, incoming: &[(SessionAddr, BindIdentity)]) -> CheckResult<bool> {
-    // A folder without a head may be in the middle of deletion or publication. Any kind
-    // of entry there conflicts; an unreadable location is not proof of absence either.
-    for (parent, _, _) in storage_parents(state, &["heads", "logs", "objects"])? {
-        for (addr, _) in incoming {
-            if metadata(&parent.join(&addr.0))?.is_some() {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 fn storage_parents<'a>(
     state: &Path,
     names: &[&'a str],
@@ -338,16 +314,13 @@ fn move_read_error(error: io::Error) -> CheckError {
     }
 }
 
-pub(super) fn occupied(
+pub(super) fn move_pending(
     state: &Path,
     address: &SessionAddr,
     bind: &BindIdentity,
 ) -> CheckResult<bool> {
-    let fence = state.join("session-store-moves/fences").join(&address.0);
-    for kind in ["moving", "moved"] {
-        if metadata(&fence.with_extension(kind))?.is_some() {
-            return Ok(true);
-        }
+    if metadata(&move_fence::moving_path(state, &address.0))?.is_some() {
+        return Ok(true);
     }
     let names = broca_module::store_open::names_in_moves(bind);
     for name in &names {
@@ -379,23 +352,6 @@ fn index_error(error: IndexError) -> CheckError {
     }
 }
 
-fn local_names(
-    state: &Path,
-    references: &BTreeSet<String>,
-    scope: IndexScope<'_>,
-) -> CheckResult<bool> {
-    if let Some(index) = open_index(state, scope)? {
-        if index
-            .holds_any_ref(references.iter().map(String::as_str))
-            .map_err(index_error)?
-        {
-            return Ok(true);
-        }
-    }
-    // An older index can say it is complete while a newer local chat owns the name.
-    stored_names(state, references)
-}
-
 fn open_index(
     state: &Path,
     scope: IndexScope<'_>,
@@ -407,17 +363,17 @@ fn open_index(
     .map_err(index_error)
 }
 
-fn stored_names(state: &Path, references: &BTreeSet<String>) -> CheckResult<bool> {
-    scan_names(state, references, StorageClass::ALL)
-}
-
 /// A stopped or running runner can answer what a restore would remove. It
 /// never deletes a chat, but it must distinguish a missing store from damage.
 pub(super) fn check_here(state: &Path) -> CheckResult<()> {
-    check_lock_path(state)?;
-    refuse_pending_return(state)?;
+    check_here_access(state)?;
     scan_names(state, &BTreeSet::new(), [StorageClass::Durable])?;
     Ok(())
+}
+
+fn check_here_access(state: &Path) -> CheckResult<()> {
+    check_lock_path(state)?;
+    refuse_pending_return(state)
 }
 
 fn scan_names(

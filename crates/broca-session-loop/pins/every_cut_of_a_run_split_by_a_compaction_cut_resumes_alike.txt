@@ -17,7 +17,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 4 of 56: records
 sha256:256ee0b0b96d9a1a5920ca2666a3116ea7d09ad39b27c35c5d086b1cb7a3d528 (24320 bytes)
 == cut after record 4 of 56: tool calls
-sha256:91c8216726ce2fb64baafe22309f61eedccaedf40039450bc56751483d1cd94e (11944 bytes)
+sha256:4cacbf734633df93523a7d6e107ee9e27c1f0a8bc979c9e00ec2cc7a556ad484 (11607 bytes)
 == cut after record 5 of 56: request count
 6
 == cut after record 5 of 56: request 0
@@ -37,7 +37,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 5 of 56: records
 sha256:256ee0b0b96d9a1a5920ca2666a3116ea7d09ad39b27c35c5d086b1cb7a3d528 (24320 bytes)
 == cut after record 5 of 56: tool calls
-sha256:91c8216726ce2fb64baafe22309f61eedccaedf40039450bc56751483d1cd94e (11944 bytes)
+sha256:feff7c37ec0385745b327fa571289b08c40c8ac503b75403c1d68e9978c21ec9 (11584 bytes)
 == cut after record 8 of 56: request count
 5
 == cut after record 8 of 56: request 0
@@ -55,7 +55,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 8 of 56: records
 sha256:4651f2c6168c86e4385e895672be656a4befca43b8edb5c41efe1f8776cddbd9 (22708 bytes)
 == cut after record 8 of 56: tool calls
-sha256:403b1e7029cdea6521520962c527a9d91c4a8392ed2bb7a960833232e752669f (9855 bytes)
+sha256:9356a905e42b60d977110e0d2303a35d2bad32d74f70543747dbefd402df140c (9578 bytes)
 == cut after record 10 of 56: request count
 0
 == cut after record 10 of 56: record count
@@ -87,7 +87,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 14 of 56: records
 sha256:4ee46d75a34aa4e4bb1c2f357309fa014b3a36ef4743bff0761f3357525c9fe6 (20921 bytes)
 == cut after record 14 of 56: tool calls
-sha256:6c14889aacdd2cb3c56b061ecca350e8e46a6a4aaeb2856a4f72dc6317c933fb (9650 bytes)
+sha256:f7c1973a1ec4d17e908d4490c33600fd5d7ad4eb2355483d1a960b4073393331 (9373 bytes)
 == cut after record 15 of 56: request count
 5
 == cut after record 15 of 56: request 0
@@ -105,7 +105,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 15 of 56: records
 sha256:5d4bda22e143b125ed25b094b092f4726a96657043c82585470e809e1860cd2a (20888 bytes)
 == cut after record 15 of 56: tool calls
-sha256:6c14889aacdd2cb3c56b061ecca350e8e46a6a4aaeb2856a4f72dc6317c933fb (9650 bytes)
+sha256:f7c1973a1ec4d17e908d4490c33600fd5d7ad4eb2355483d1a960b4073393331 (9373 bytes)
 == cut after record 16 of 56: request count
 5
 == cut after record 16 of 56: request 0
@@ -123,7 +123,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 16 of 56: records
 sha256:5d4bda22e143b125ed25b094b092f4726a96657043c82585470e809e1860cd2a (20888 bytes)
 == cut after record 16 of 56: tool calls
-sha256:6c14889aacdd2cb3c56b061ecca350e8e46a6a4aaeb2856a4f72dc6317c933fb (9650 bytes)
+sha256:ccc9061c41e96c27d4919f7438f92bfe10377febececcab5b0106d1f08b478bf (9350 bytes)
 == cut after record 19 of 56: request count
 4
 == cut after record 19 of 56: request 0
@@ -139,7 +139,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 19 of 56: records
 sha256:149eb1b19d491e92dd3ef8c5bd668eae178f25593e19b0fa2b1f4349762b6ab5 (19276 bytes)
 == cut after record 19 of 56: tool calls
-sha256:56606fe8857a5bdb1252e2cf0905d1128c55dec6bc4e395254d365e93e7b89ff (7560 bytes)
+sha256:2cf21c61457654143535a0f5a786967df05fa2e9894596c7c96c3cb229b49755 (7343 bytes)
 == cut after record 21 of 56: request count
 0
 == cut after record 21 of 56: record count
@@ -169,7 +169,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 25 of 56: records
 sha256:a53dc98d3199172e46317decb0f61c9fa69e40ad6a4cfa7ecce8ce2e54227031 (17489 bytes)
 == cut after record 25 of 56: tool calls
-sha256:885ba974bd5c705578be442860af0275ab2186bfa5b846375dfa25dd99f77f23 (7355 bytes)
+sha256:fd1b4094e14a23e4e0ac0403ab71a10e4f61089e759db773ced576720fcb3381 (7138 bytes)
 == cut after record 26 of 56: request count
 4
 == cut after record 26 of 56: request 0
@@ -185,7 +185,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 26 of 56: records
 sha256:74e0473394b30c571ff8a973d09382da1ad63bf50de75d2c8e0e8856497231df (17456 bytes)
 == cut after record 26 of 56: tool calls
-sha256:885ba974bd5c705578be442860af0275ab2186bfa5b846375dfa25dd99f77f23 (7355 bytes)
+sha256:fd1b4094e14a23e4e0ac0403ab71a10e4f61089e759db773ced576720fcb3381 (7138 bytes)
 == cut after record 27 of 56: request count
 4
 == cut after record 27 of 56: request 0
@@ -201,7 +201,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 27 of 56: records
 sha256:74e0473394b30c571ff8a973d09382da1ad63bf50de75d2c8e0e8856497231df (17456 bytes)
 == cut after record 27 of 56: tool calls
-sha256:885ba974bd5c705578be442860af0275ab2186bfa5b846375dfa25dd99f77f23 (7355 bytes)
+sha256:0b4b11244beaa77d83d6dfc25b172d4bacc4e299201972df53b7f8e21a92c628 (7115 bytes)
 == cut after record 30 of 56: request count
 2
 == cut after record 30 of 56: request 0
@@ -218,9 +218,9 @@ sha256:69efa310c916cd56995762a0da68cae3f8563ac95cdd1c0e5783c86bd377e4a6 (10383 b
     "\"register [\\\"c3 key#1 approved=false\\\"]\"",
     "\"dispatch_guarded c3 {} key#1 recorder=true\"",
     "\"batch_finished\"",
-    "compaction.setup {\"context_window\":1200,\"detects\":[\"chain_reset\",\"model_change\",\"effort_change\",\"tier_change\",\"account_change\",\"surface_change\",\"over_limit\"],\"limits\":{\"page\":{\"max_entries\":127}},\"model\":{\"model\":\"m\",\"provider\":\"stub\",\"service_tier\":\"standard\"},\"newest\":{\"digest\":\"<digest#0>\",\"mid\":\"<mid#1>\",\"ordinal\":7},\"now\":\"<time>\",\"output_reserve\":0,\"preset\":\"head\",\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"},\"view_anchor\":true}",
-    "compaction.ride {\"causes\":[\"over_limit\"],\"conditions\":{\"context_window\":1200,\"last_prompt_tokens\":100,\"model\":{\"model\":\"m\",\"provider\":\"stub\",\"service_tier\":\"standard\"},\"output_reserve\":0,\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"}},\"deadline_ms\":15000,\"request_tokens\":4785}",
-    "compaction.notice {\"conditions\":{\"context_window\":1200,\"last_prompt_tokens\":100,\"model\":{\"model\":\"m\",\"provider\":\"stub\",\"service_tier\":\"standard\"},\"output_reserve\":0,\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"},\"system_tokens\":{\"count\":7,\"exact\":false},\"tools_tokens\":{\"count\":37,\"exact\":false}},\"events\":[{\"event\":\"view_refused\",\"refusal\":{\"code\":\"stale_part\",\"mid\":\"<mid#2>\",\"part\":\"0\"},\"version\":1}],\"newest\":{\"digest\":\"<digest#0>\",\"mid\":\"<mid#1>\",\"ordinal\":7},\"seq\":1,\"token_family\":\"o200k/1+img:anthropic-2576-4784\",\"token_family_exact\":false}",
+    "compaction.setup {\"context_window\":1200,\"detects\":[\"chain_reset\",\"model_change\",\"effort_change\",\"tier_change\",\"account_change\",\"surface_change\",\"over_limit\"],\"limits\":{\"page\":{\"max_entries\":127}},\"model\":{\"model\":\"m\",\"provider\":\"stub\"},\"newest\":{\"digest\":\"<digest#0>\",\"mid\":\"<mid#1>\",\"ordinal\":7},\"now\":\"<time>\",\"output_reserve\":0,\"preset\":\"head\",\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"},\"view_anchor\":true,\"view_in_setup\":true}",
+    "compaction.ride {\"causes\":[\"over_limit\"],\"conditions\":{\"context_window\":1200,\"last_prompt_tokens\":100,\"model\":{\"model\":\"m\",\"provider\":\"stub\"},\"output_reserve\":0,\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"}},\"deadline_ms\":15000,\"request_tokens\":4785}",
+    "compaction.notice {\"conditions\":{\"context_window\":1200,\"last_prompt_tokens\":100,\"model\":{\"model\":\"m\",\"provider\":\"stub\"},\"output_reserve\":0,\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"},\"system_tokens\":{\"count\":7,\"exact\":false},\"tools_tokens\":{\"count\":37,\"exact\":false}},\"events\":[{\"event\":\"view_refused\",\"refusal\":{\"code\":\"stale_part\",\"mid\":\"<mid#2>\",\"part\":\"0\"},\"version\":1}],\"newest\":{\"digest\":\"<digest#0>\",\"mid\":\"<mid#1>\",\"ordinal\":7},\"seq\":1,\"token_family\":\"o200k/1+img:anthropic-2576-4784\",\"token_family_exact\":false}",
 ]
 == cut after record 32 of 56: request count
 0
@@ -249,7 +249,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 36 of 56: records
 sha256:e6d95dac2ef4b68425b479cf2707e3bcc9ab86e0062e7528ab2711ef8ce5bcc2 (6082 bytes)
 == cut after record 36 of 56: tool calls
-sha256:a278415e741b9a59b0c07e59fc71c12b7a0e620a574fae1fd7f6e0e4c0fadbab (5116 bytes)
+sha256:7282f6aa2c0e03a552729fed36f27e61df7c40e0ea5e10a917dfa9aecb4b946a (4959 bytes)
 == cut after record 37 of 56: request count
 3
 == cut after record 37 of 56: request 0
@@ -263,7 +263,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 37 of 56: records
 sha256:4dc80c4ad866210a53f1ebbdaf7a5fac327e00eeb544e15928c40696b37283c4 (6049 bytes)
 == cut after record 37 of 56: tool calls
-sha256:a278415e741b9a59b0c07e59fc71c12b7a0e620a574fae1fd7f6e0e4c0fadbab (5116 bytes)
+sha256:7282f6aa2c0e03a552729fed36f27e61df7c40e0ea5e10a917dfa9aecb4b946a (4959 bytes)
 == cut after record 38 of 56: request count
 3
 == cut after record 38 of 56: request 0
@@ -277,7 +277,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 38 of 56: records
 sha256:4dc80c4ad866210a53f1ebbdaf7a5fac327e00eeb544e15928c40696b37283c4 (6049 bytes)
 == cut after record 38 of 56: tool calls
-sha256:a278415e741b9a59b0c07e59fc71c12b7a0e620a574fae1fd7f6e0e4c0fadbab (5116 bytes)
+sha256:eca43e29c25897a5ef2ae59f914f6890ec97fcbef43c027793971d5d6c1ddf12 (4936 bytes)
 == cut after record 39 of 56: request count
 3
 == cut after record 39 of 56: request 0
@@ -291,7 +291,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 39 of 56: records
 sha256:f0fa7837b718b2ff7ca85f8ba6a40fe346ee041c8faaec77cfeff6567571fb30 (5657 bytes)
 == cut after record 39 of 56: tool calls
-sha256:a278415e741b9a59b0c07e59fc71c12b7a0e620a574fae1fd7f6e0e4c0fadbab (5116 bytes)
+sha256:eca43e29c25897a5ef2ae59f914f6890ec97fcbef43c027793971d5d6c1ddf12 (4936 bytes)
 == cut after record 40 of 56: request count
 2
 == cut after record 40 of 56: request 0
@@ -303,7 +303,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 40 of 56: records
 sha256:e0a0a5575369a0cea81c59615384a829b91f38bbd5ff229880cb542ab7a559de (5552 bytes)
 == cut after record 40 of 56: tool calls
-sha256:f85e48dd93f0ca88c7af20216194a7af7a0ea87f9285a1e64ee44cf867baf491 (4840 bytes)
+sha256:600f5ec84e93a971fb0db8acc473ff06294358215b0d6e7d3876dbdeb32f05ba (4690 bytes)
 == cut after record 41 of 56: request count
 2
 == cut after record 41 of 56: request 0
@@ -315,7 +315,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 41 of 56: records
 sha256:35e6f176ee4d8502c278a5992b92a0d707c02adf48a1a807862bcbbcdb6c58c8 (5403 bytes)
 == cut after record 41 of 56: tool calls
-sha256:f85e48dd93f0ca88c7af20216194a7af7a0ea87f9285a1e64ee44cf867baf491 (4840 bytes)
+sha256:600f5ec84e93a971fb0db8acc473ff06294358215b0d6e7d3876dbdeb32f05ba (4690 bytes)
 == cut after record 44 of 56: request count
 1
 == cut after record 44 of 56: request 0
@@ -325,7 +325,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 44 of 56: records
 sha256:66620c579c64189331e1d6bf1ac195d46ae9734b591e58b22b43d8e7cff6fd80 (3758 bytes)
 == cut after record 44 of 56: tool calls
-sha256:237826527085c6095de5c7252ac76d2d0eb38f32993d1776f5021c6b2314bfe0 (2504 bytes)
+sha256:1d85d95f239eeaffeb5edbd36a2d4d84558d0505560cb68b304cf35b5a645080 (2414 bytes)
 == cut after record 46 of 56: request count
 0
 == cut after record 46 of 56: record count
@@ -355,7 +355,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 {"EntryFacts":{"clean_reply":true,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":{"checksum":"checksum#8","version":1},"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#10","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":10,"reasoning_summaries":[],"render_tags":true,"rich_ui":null,"run_id":"r1","runner_tag_base":5,"send_id":null,"sender":null,"tag_base":5,"turn_end_word":"","usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":500,"output_tokens":100}}}
 == cut after record 50 of 56: tool calls
-sha256:9ae5979db444b18d9267fad32024563281d29812318685599cbca2179367350b (2299 bytes)
+sha256:045918fa38a348cfc7f3d541ee624f2a22c4b6f98ee093c22036597a6cf0d7c4 (2209 bytes)
 == cut after record 51 of 56: request count
 1
 == cut after record 51 of 56: request 0
@@ -370,7 +370,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 {"EntryFacts":{"clean_reply":true,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":{"checksum":"checksum#8","version":1},"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#10","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":10,"reasoning_summaries":[],"render_tags":true,"rich_ui":null,"run_id":"r1","runner_tag_base":5,"send_id":null,"sender":null,"tag_base":5,"turn_end_word":"","usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":500,"output_tokens":100}}}
 == cut after record 51 of 56: tool calls
-sha256:9ae5979db444b18d9267fad32024563281d29812318685599cbca2179367350b (2299 bytes)
+sha256:045918fa38a348cfc7f3d541ee624f2a22c4b6f98ee093c22036597a6cf0d7c4 (2209 bytes)
 == cut after record 52 of 56: request count
 1
 == cut after record 52 of 56: request 0
@@ -385,7 +385,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 {"EntryFacts":{"clean_reply":true,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":{"checksum":"checksum#8","version":1},"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#10","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":10,"reasoning_summaries":[],"render_tags":true,"rich_ui":null,"run_id":"r1","runner_tag_base":5,"send_id":null,"sender":null,"tag_base":5,"turn_end_word":"","usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":500,"output_tokens":100}}}
 == cut after record 52 of 56: tool calls
-sha256:9ae5979db444b18d9267fad32024563281d29812318685599cbca2179367350b (2299 bytes)
+sha256:045918fa38a348cfc7f3d541ee624f2a22c4b6f98ee093c22036597a6cf0d7c4 (2209 bytes)
 == cut after record 55 of 56: request count
 0
 == cut after record 55 of 56: record count
@@ -414,7 +414,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 4 of 56: records
 sha256:256ee0b0b96d9a1a5920ca2666a3116ea7d09ad39b27c35c5d086b1cb7a3d528 (24320 bytes)
 == cut after record 4 of 56: tool calls
-sha256:91c8216726ce2fb64baafe22309f61eedccaedf40039450bc56751483d1cd94e (11944 bytes)
+sha256:4cacbf734633df93523a7d6e107ee9e27c1f0a8bc979c9e00ec2cc7a556ad484 (11607 bytes)
 == cut after record 5 of 56: request count
 6
 == cut after record 5 of 56: request 0
@@ -434,7 +434,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 5 of 56: records
 sha256:256ee0b0b96d9a1a5920ca2666a3116ea7d09ad39b27c35c5d086b1cb7a3d528 (24320 bytes)
 == cut after record 5 of 56: tool calls
-sha256:91c8216726ce2fb64baafe22309f61eedccaedf40039450bc56751483d1cd94e (11944 bytes)
+sha256:feff7c37ec0385745b327fa571289b08c40c8ac503b75403c1d68e9978c21ec9 (11584 bytes)
 == cut after record 8 of 56: request count
 5
 == cut after record 8 of 56: request 0
@@ -452,7 +452,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 8 of 56: records
 sha256:4651f2c6168c86e4385e895672be656a4befca43b8edb5c41efe1f8776cddbd9 (22708 bytes)
 == cut after record 8 of 56: tool calls
-sha256:403b1e7029cdea6521520962c527a9d91c4a8392ed2bb7a960833232e752669f (9855 bytes)
+sha256:9356a905e42b60d977110e0d2303a35d2bad32d74f70543747dbefd402df140c (9578 bytes)
 == cut after record 10 of 56: request count
 0
 == cut after record 10 of 56: record count
@@ -484,7 +484,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 14 of 56: records
 sha256:4ee46d75a34aa4e4bb1c2f357309fa014b3a36ef4743bff0761f3357525c9fe6 (20921 bytes)
 == cut after record 14 of 56: tool calls
-sha256:6c14889aacdd2cb3c56b061ecca350e8e46a6a4aaeb2856a4f72dc6317c933fb (9650 bytes)
+sha256:f7c1973a1ec4d17e908d4490c33600fd5d7ad4eb2355483d1a960b4073393331 (9373 bytes)
 == cut after record 15 of 56: request count
 5
 == cut after record 15 of 56: request 0
@@ -502,7 +502,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 15 of 56: records
 sha256:5d4bda22e143b125ed25b094b092f4726a96657043c82585470e809e1860cd2a (20888 bytes)
 == cut after record 15 of 56: tool calls
-sha256:6c14889aacdd2cb3c56b061ecca350e8e46a6a4aaeb2856a4f72dc6317c933fb (9650 bytes)
+sha256:f7c1973a1ec4d17e908d4490c33600fd5d7ad4eb2355483d1a960b4073393331 (9373 bytes)
 == cut after record 16 of 56: request count
 5
 == cut after record 16 of 56: request 0
@@ -520,7 +520,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 16 of 56: records
 sha256:5d4bda22e143b125ed25b094b092f4726a96657043c82585470e809e1860cd2a (20888 bytes)
 == cut after record 16 of 56: tool calls
-sha256:6c14889aacdd2cb3c56b061ecca350e8e46a6a4aaeb2856a4f72dc6317c933fb (9650 bytes)
+sha256:ccc9061c41e96c27d4919f7438f92bfe10377febececcab5b0106d1f08b478bf (9350 bytes)
 == cut after record 19 of 56: request count
 4
 == cut after record 19 of 56: request 0
@@ -536,7 +536,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 19 of 56: records
 sha256:149eb1b19d491e92dd3ef8c5bd668eae178f25593e19b0fa2b1f4349762b6ab5 (19276 bytes)
 == cut after record 19 of 56: tool calls
-sha256:56606fe8857a5bdb1252e2cf0905d1128c55dec6bc4e395254d365e93e7b89ff (7560 bytes)
+sha256:2cf21c61457654143535a0f5a786967df05fa2e9894596c7c96c3cb229b49755 (7343 bytes)
 == cut after record 21 of 56: request count
 0
 == cut after record 21 of 56: record count
@@ -566,7 +566,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 25 of 56: records
 sha256:a53dc98d3199172e46317decb0f61c9fa69e40ad6a4cfa7ecce8ce2e54227031 (17489 bytes)
 == cut after record 25 of 56: tool calls
-sha256:885ba974bd5c705578be442860af0275ab2186bfa5b846375dfa25dd99f77f23 (7355 bytes)
+sha256:fd1b4094e14a23e4e0ac0403ab71a10e4f61089e759db773ced576720fcb3381 (7138 bytes)
 == cut after record 26 of 56: request count
 4
 == cut after record 26 of 56: request 0
@@ -582,7 +582,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 26 of 56: records
 sha256:74e0473394b30c571ff8a973d09382da1ad63bf50de75d2c8e0e8856497231df (17456 bytes)
 == cut after record 26 of 56: tool calls
-sha256:885ba974bd5c705578be442860af0275ab2186bfa5b846375dfa25dd99f77f23 (7355 bytes)
+sha256:fd1b4094e14a23e4e0ac0403ab71a10e4f61089e759db773ced576720fcb3381 (7138 bytes)
 == cut after record 27 of 56: request count
 4
 == cut after record 27 of 56: request 0
@@ -598,7 +598,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 27 of 56: records
 sha256:74e0473394b30c571ff8a973d09382da1ad63bf50de75d2c8e0e8856497231df (17456 bytes)
 == cut after record 27 of 56: tool calls
-sha256:885ba974bd5c705578be442860af0275ab2186bfa5b846375dfa25dd99f77f23 (7355 bytes)
+sha256:0b4b11244beaa77d83d6dfc25b172d4bacc4e299201972df53b7f8e21a92c628 (7115 bytes)
 == cut after record 30 of 56: request count
 2
 == cut after record 30 of 56: request 0
@@ -615,9 +615,9 @@ sha256:69efa310c916cd56995762a0da68cae3f8563ac95cdd1c0e5783c86bd377e4a6 (10383 b
     "\"register [\\\"c3 key#1 approved=false\\\"]\"",
     "\"dispatch_guarded c3 {} key#1 recorder=true\"",
     "\"batch_finished\"",
-    "compaction.setup {\"context_window\":1200,\"detects\":[\"chain_reset\",\"model_change\",\"effort_change\",\"tier_change\",\"account_change\",\"surface_change\",\"over_limit\"],\"limits\":{\"page\":{\"max_entries\":127}},\"model\":{\"model\":\"m\",\"provider\":\"stub\",\"service_tier\":\"standard\"},\"newest\":{\"digest\":\"<digest#0>\",\"mid\":\"<mid#1>\",\"ordinal\":7},\"now\":\"<time>\",\"output_reserve\":0,\"preset\":\"head\",\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"},\"view_anchor\":true}",
-    "compaction.ride {\"causes\":[\"over_limit\"],\"conditions\":{\"context_window\":1200,\"last_prompt_tokens\":100,\"model\":{\"model\":\"m\",\"provider\":\"stub\",\"service_tier\":\"standard\"},\"output_reserve\":0,\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"}},\"deadline_ms\":15000,\"request_tokens\":4785}",
-    "compaction.notice {\"conditions\":{\"context_window\":1200,\"last_prompt_tokens\":100,\"model\":{\"model\":\"m\",\"provider\":\"stub\",\"service_tier\":\"standard\"},\"output_reserve\":0,\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"},\"system_tokens\":{\"count\":7,\"exact\":false},\"tools_tokens\":{\"count\":37,\"exact\":false}},\"events\":[{\"event\":\"view_refused\",\"refusal\":{\"code\":\"stale_part\",\"mid\":\"<mid#2>\",\"part\":\"0\"},\"version\":1}],\"newest\":{\"digest\":\"<digest#0>\",\"mid\":\"<mid#1>\",\"ordinal\":7},\"seq\":1,\"token_family\":\"o200k/1+img:anthropic-2576-4784\",\"token_family_exact\":false}",
+    "compaction.setup {\"context_window\":1200,\"detects\":[\"chain_reset\",\"model_change\",\"effort_change\",\"tier_change\",\"account_change\",\"surface_change\",\"over_limit\"],\"limits\":{\"page\":{\"max_entries\":127}},\"model\":{\"model\":\"m\",\"provider\":\"stub\"},\"newest\":{\"digest\":\"<digest#0>\",\"mid\":\"<mid#1>\",\"ordinal\":7},\"now\":\"<time>\",\"output_reserve\":0,\"preset\":\"head\",\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"},\"view_anchor\":true,\"view_in_setup\":true}",
+    "compaction.ride {\"causes\":[\"over_limit\"],\"conditions\":{\"context_window\":1200,\"last_prompt_tokens\":100,\"model\":{\"model\":\"m\",\"provider\":\"stub\"},\"output_reserve\":0,\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"}},\"deadline_ms\":15000,\"request_tokens\":4785}",
+    "compaction.notice {\"conditions\":{\"context_window\":1200,\"last_prompt_tokens\":100,\"model\":{\"model\":\"m\",\"provider\":\"stub\"},\"output_reserve\":0,\"rules\":{\"history_edit_cost\":\"suffix\",\"signed_parts\":\"none\"},\"system_tokens\":{\"count\":7,\"exact\":false},\"tools_tokens\":{\"count\":37,\"exact\":false}},\"events\":[{\"event\":\"view_refused\",\"refusal\":{\"code\":\"stale_part\",\"mid\":\"<mid#2>\",\"part\":\"0\"},\"version\":1}],\"newest\":{\"digest\":\"<digest#0>\",\"mid\":\"<mid#1>\",\"ordinal\":7},\"seq\":1,\"token_family\":\"o200k/1+img:anthropic-2576-4784\",\"token_family_exact\":false}",
 ]
 == cut after record 32 of 56: request count
 0
@@ -646,7 +646,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 36 of 56: records
 sha256:e6d95dac2ef4b68425b479cf2707e3bcc9ab86e0062e7528ab2711ef8ce5bcc2 (6082 bytes)
 == cut after record 36 of 56: tool calls
-sha256:a278415e741b9a59b0c07e59fc71c12b7a0e620a574fae1fd7f6e0e4c0fadbab (5116 bytes)
+sha256:7282f6aa2c0e03a552729fed36f27e61df7c40e0ea5e10a917dfa9aecb4b946a (4959 bytes)
 == cut after record 37 of 56: request count
 3
 == cut after record 37 of 56: request 0
@@ -660,7 +660,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 37 of 56: records
 sha256:4dc80c4ad866210a53f1ebbdaf7a5fac327e00eeb544e15928c40696b37283c4 (6049 bytes)
 == cut after record 37 of 56: tool calls
-sha256:a278415e741b9a59b0c07e59fc71c12b7a0e620a574fae1fd7f6e0e4c0fadbab (5116 bytes)
+sha256:7282f6aa2c0e03a552729fed36f27e61df7c40e0ea5e10a917dfa9aecb4b946a (4959 bytes)
 == cut after record 38 of 56: request count
 3
 == cut after record 38 of 56: request 0
@@ -674,7 +674,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 38 of 56: records
 sha256:4dc80c4ad866210a53f1ebbdaf7a5fac327e00eeb544e15928c40696b37283c4 (6049 bytes)
 == cut after record 38 of 56: tool calls
-sha256:a278415e741b9a59b0c07e59fc71c12b7a0e620a574fae1fd7f6e0e4c0fadbab (5116 bytes)
+sha256:eca43e29c25897a5ef2ae59f914f6890ec97fcbef43c027793971d5d6c1ddf12 (4936 bytes)
 == cut after record 39 of 56: request count
 3
 == cut after record 39 of 56: request 0
@@ -688,7 +688,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 39 of 56: records
 sha256:f0fa7837b718b2ff7ca85f8ba6a40fe346ee041c8faaec77cfeff6567571fb30 (5657 bytes)
 == cut after record 39 of 56: tool calls
-sha256:a278415e741b9a59b0c07e59fc71c12b7a0e620a574fae1fd7f6e0e4c0fadbab (5116 bytes)
+sha256:eca43e29c25897a5ef2ae59f914f6890ec97fcbef43c027793971d5d6c1ddf12 (4936 bytes)
 == cut after record 40 of 56: request count
 2
 == cut after record 40 of 56: request 0
@@ -700,7 +700,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 40 of 56: records
 sha256:e0a0a5575369a0cea81c59615384a829b91f38bbd5ff229880cb542ab7a559de (5552 bytes)
 == cut after record 40 of 56: tool calls
-sha256:f85e48dd93f0ca88c7af20216194a7af7a0ea87f9285a1e64ee44cf867baf491 (4840 bytes)
+sha256:600f5ec84e93a971fb0db8acc473ff06294358215b0d6e7d3876dbdeb32f05ba (4690 bytes)
 == cut after record 41 of 56: request count
 2
 == cut after record 41 of 56: request 0
@@ -712,7 +712,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 41 of 56: records
 sha256:35e6f176ee4d8502c278a5992b92a0d707c02adf48a1a807862bcbbcdb6c58c8 (5403 bytes)
 == cut after record 41 of 56: tool calls
-sha256:f85e48dd93f0ca88c7af20216194a7af7a0ea87f9285a1e64ee44cf867baf491 (4840 bytes)
+sha256:600f5ec84e93a971fb0db8acc473ff06294358215b0d6e7d3876dbdeb32f05ba (4690 bytes)
 == cut after record 44 of 56: request count
 1
 == cut after record 44 of 56: request 0
@@ -722,7 +722,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 == cut after record 44 of 56: records
 sha256:66620c579c64189331e1d6bf1ac195d46ae9734b591e58b22b43d8e7cff6fd80 (3758 bytes)
 == cut after record 44 of 56: tool calls
-sha256:237826527085c6095de5c7252ac76d2d0eb38f32993d1776f5021c6b2314bfe0 (2504 bytes)
+sha256:1d85d95f239eeaffeb5edbd36a2d4d84558d0505560cb68b304cf35b5a645080 (2414 bytes)
 == cut after record 46 of 56: request count
 0
 == cut after record 46 of 56: record count
@@ -752,7 +752,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 {"EntryFacts":{"clean_reply":true,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":{"checksum":"checksum#8","version":1},"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#10","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":10,"reasoning_summaries":[],"render_tags":true,"rich_ui":null,"run_id":"r1","runner_tag_base":5,"send_id":null,"sender":null,"tag_base":5,"turn_end_word":"","usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":500,"output_tokens":100}}}
 == cut after record 50 of 56: tool calls
-sha256:9ae5979db444b18d9267fad32024563281d29812318685599cbca2179367350b (2299 bytes)
+sha256:045918fa38a348cfc7f3d541ee624f2a22c4b6f98ee093c22036597a6cf0d7c4 (2209 bytes)
 == cut after record 51 of 56: request count
 1
 == cut after record 51 of 56: request 0
@@ -767,7 +767,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 {"EntryFacts":{"clean_reply":true,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":{"checksum":"checksum#8","version":1},"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#10","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":10,"reasoning_summaries":[],"render_tags":true,"rich_ui":null,"run_id":"r1","runner_tag_base":5,"send_id":null,"sender":null,"tag_base":5,"turn_end_word":"","usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":500,"output_tokens":100}}}
 == cut after record 51 of 56: tool calls
-sha256:9ae5979db444b18d9267fad32024563281d29812318685599cbca2179367350b (2299 bytes)
+sha256:045918fa38a348cfc7f3d541ee624f2a22c4b6f98ee093c22036597a6cf0d7c4 (2209 bytes)
 == cut after record 52 of 56: request count
 1
 == cut after record 52 of 56: request 0
@@ -782,7 +782,7 @@ sha256:b651877352ebf9ff40214aa30502a481c3302b4411fc1b9411d1e12dcee48fb1 (8520 by
 {"EntryFacts":{"clean_reply":true,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":{"checksum":"checksum#8","version":1},"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#10","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":10,"reasoning_summaries":[],"render_tags":true,"rich_ui":null,"run_id":"r1","runner_tag_base":5,"send_id":null,"sender":null,"tag_base":5,"turn_end_word":"","usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":500,"output_tokens":100}}}
 == cut after record 52 of 56: tool calls
-sha256:9ae5979db444b18d9267fad32024563281d29812318685599cbca2179367350b (2299 bytes)
+sha256:045918fa38a348cfc7f3d541ee624f2a22c4b6f98ee093c22036597a6cf0d7c4 (2209 bytes)
 == cut after record 55 of 56: request count
 0
 == cut after record 55 of 56: record count

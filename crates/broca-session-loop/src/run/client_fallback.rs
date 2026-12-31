@@ -313,12 +313,22 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                     prompt_tokens: input,
                     credited: retry.credit.is_some(),
                 };
-                if !send
-                    .allowed(&*self.writer, self.seams, self.admission, self.opts)
-                    .await
+                match send
+                    .check(&mut *self.writer, self.seams, self.admission, self.opts)
+                    .await?
                 {
-                    tried.push(model.clone());
-                    continue;
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tried.push(model.clone());
+                        continue;
+                    }
+                    Err(error) => {
+                        if !recorded_refusal {
+                            self.record_refusal(&step, &category, prefill.is_some())
+                                .await?;
+                        }
+                        return Ok(Err(error.step_failure(self.seams, made.saturating_sub(1))));
+                    }
                 }
                 allowed = allowed.saturating_add(1);
                 if !recorded_refusal {
@@ -362,6 +372,12 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                     reset_live_display(super::display::Lanes::of(self.seams), live_display).await;
                 }
                 match outcome {
+                    Err(failure)
+                        if matches!(&failure, StepFailure::Error(error, _, _)
+                        if spend_limit::linked::is_payer_refusal(error)) =>
+                    {
+                        return Ok(Err(failure))
+                    }
                     // Only the provider's own answer that it never sent the retry, never a code a
                     // response carried, lets the next target be tried.
                     Err(StepFailure::NotSent) => continue,

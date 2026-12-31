@@ -520,6 +520,13 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
                 .into(),
         ),
     });
+    if crate::store_replacement::RESTORE_DECLARED {
+        operations.push(ManagementOperation {
+            name: cortexkit_restore::run::HereSinceRequest::METHOD.into(),
+            kind: ManagementOperationKind::Query,
+            description: Some("Count chats changed here after an earlier backup.".into()),
+        });
+    }
     operations
 }
 
@@ -753,7 +760,7 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
         // `bind-no-project/v1` promises that only scope supplies project attribution.
         // `call-modes/v1` promises that broca reads whether a route's calls come from the model,
         // a program or a flow, and refuses a tool call in a mode its catalog doesn't list.
-        provides: vec![
+        provides: crate::billing_owner::manifest_capabilities(vec![
             subc_protocol::session::ACCEPTING_DRAIN_CAPABILITY.to_string(),
             broca_wire::LLM_RUNNER_V1.to_string(),
             "compaction-runner/v1".to_string(),
@@ -772,7 +779,7 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
             subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.to_string(),
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
-        ],
+        ]),
         requires: Vec::new(),
         must_never_reach: Vec::new(),
     }))

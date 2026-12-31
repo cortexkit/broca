@@ -8,7 +8,9 @@ use broca_session_store::record::{
 use broca_session_store::session::Carry;
 
 use super::*;
-use PayerRefusal::{LocalFailure, OwnerChanged, ParentEnded, ParentPending, ScopeEnded};
+use PayerRefusal::{
+    LocalFailure, NoUsableAnswer, OwnerChanged, ParentEnded, ParentPending, ScopeEnded,
+};
 
 #[tokio::test]
 async fn arm_requires_a_healthy_bound_writer_but_accepts_a_lock() {
@@ -209,8 +211,8 @@ async fn handoff_uses_the_existing_payer_comparison_and_its_durable_lock() {
             Err(ScopeEnded),
             false,
         ),
-        (a(), Uncertain, Err(LocalFailure), false),
-        (a(), Unverified, Err(LocalFailure), false),
+        (a(), Uncertain, Err(NoUsableAnswer), false),
+        (a(), Unverified, Err(NoUsableAnswer), false),
     ];
     for (prior, observed, expected, locked) in cases {
         let store = MemoryBackend::default();
@@ -243,6 +245,7 @@ fn ineligible_records() -> [Record; 6] {
         Record::CancelRequest(CancelRequest {
             run_id: RUN.into(),
             at: CancelPoint::Now,
+            reason: None,
         }),
         Record::Pause(Pause {
             run_id: RUN.into(),

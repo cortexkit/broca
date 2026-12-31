@@ -3,7 +3,8 @@ use std::path::Path;
 use broca_store::{replacement_index, SqliteStore};
 
 use super::super::evidence::{
-    return_record::ReturnRecord, Evidence, ExchangeState, Receipt, UndoEvidence, UndoState,
+    return_record::ReturnRecord, Evidence, ExchangeState, Receipt, UndoDisposition, UndoEvidence,
+    UndoState,
 };
 use super::{require_sentinel, CheckError, CheckResult, DAMAGED};
 
@@ -57,7 +58,6 @@ pub(in crate::store_replacement) async fn reconcile_return(
         &mut dyn FnMut(u64) -> CheckResult<()>,
     ) -> CheckResult<()>,
 ) -> CheckResult<()> {
-    check_direction(&record.receipt, ProjectionDirection::Reverted)?;
     reconcile_checked(
         evidence,
         &record.receipt,
@@ -85,24 +85,25 @@ pub async fn reconcile(
     ) -> CheckResult<()>,
     worked: &mut dyn FnMut(u64) -> CheckResult<()>,
 ) -> CheckResult<()> {
-    check_direction(receipt, direction)?;
+    if !matches!(
+        (direction, &receipt.exchange, receipt.undo_state),
+        (
+            ProjectionDirection::Installed,
+            ExchangeState::Exchanging(_),
+            UndoState::None
+        ) | (
+            ProjectionDirection::Reverted,
+            ExchangeState::Exchanging(_),
+            UndoState::Undoing(UndoDisposition::Leave | UndoDisposition::ReturnPrevious),
+        )
+    ) {
+        return Err(DAMAGED);
+    }
     let undo = evidence.undo(&receipt.binding.undo)?;
     reconcile_checked(evidence, receipt, direction, project, worked, false, || {
         same_receipt(evidence, &undo, receipt)
     })
     .await
-}
-
-fn check_direction(receipt: &Receipt, direction: ProjectionDirection) -> CheckResult<()> {
-    match (direction, &receipt.exchange, receipt.undo_state) {
-        (ProjectionDirection::Installed, ExchangeState::Exchanging(_), UndoState::None)
-        | (
-            ProjectionDirection::Reverted,
-            ExchangeState::Exchanging(_) | ExchangeState::Complete(_),
-            UndoState::Undoing(_),
-        ) => Ok(()),
-        _ => Err(DAMAGED),
-    }
 }
 
 async fn reconcile_checked(

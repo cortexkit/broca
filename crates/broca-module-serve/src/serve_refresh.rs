@@ -1,5 +1,7 @@
 //! The request checks `session.refresh` makes before anything reaches the session.
 
+use broca_module::model_change::RefreshChoice;
+use broca_session_store::record::ModelMoment;
 use cortexkit_role_llm_runner::{
     capabilities,
     plan_notes::{self, PlanNotesRefreshRequest},
@@ -14,17 +16,81 @@ use std::collections::BTreeSet;
 pub(super) fn decode(
     params: &serde_json::Value,
     output_refs_advertised: bool,
-) -> Result<PlanNotesRefreshRequest, (Option<String>, String)> {
+) -> Result<(PlanNotesRefreshRequest, RefreshChoice), (Option<String>, String)> {
+    decode_with_model_choice(
+        params,
+        output_refs_advertised,
+        broca_module::model_change::changes_model_in_a_run(),
+    )
+}
+
+fn decode_with_model_choice(
+    params: &serde_json::Value,
+    output_refs_advertised: bool,
+    model_choice_enabled: bool,
+) -> Result<(PlanNotesRefreshRequest, RefreshChoice), (Option<String>, String)> {
+    if !model_choice_enabled {
+        for field in ["model_from", "model_basis"] {
+            if params.get(field).is_some() {
+                return Err((
+                    Some(field.into()),
+                    format!("{field} needs the mid_run_model group"),
+                ));
+            }
+        }
+    }
+    let mut params = params.clone();
+    let mut choice = RefreshChoice::default();
+    if model_choice_enabled {
+        if let Some(params) = params.as_object_mut() {
+            let invalid = |field: &str, message: &str| (Some(field.to_owned()), message.to_owned());
+            if let Some(from) = params.remove("model_from") {
+                choice.from = Some(match from.as_str() {
+                    Some("next_step") => ModelMoment::NextStep,
+                    Some("next_run") => ModelMoment::NextRun,
+                    _ => {
+                        return Err(invalid(
+                            "model_from",
+                            "model_from must be next_step or next_run",
+                        ))
+                    }
+                });
+                if params
+                    .get("plan")
+                    .and_then(|plan| plan.get("model"))
+                    .is_none()
+                {
+                    return Err(invalid("model_from", "model_from requires plan.model"));
+                }
+            }
+            if let Some(basis) = params.remove("model_basis") {
+                let basis = basis
+                    .as_str()
+                    .filter(|basis| !basis.is_empty() && basis.chars().nth(200).is_none());
+                match basis {
+                    Some(basis) if choice.from == Some(ModelMoment::NextStep) => {
+                        choice.basis = Some(basis.into())
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "model_basis",
+                            "model_basis must be 1 to 200 characters and requires next_step",
+                        ))
+                    }
+                }
+            }
+        }
+    }
     let request: PlanNotesRefreshRequest =
         serde_json::from_value(params.clone()).map_err(|error| {
             (
-                broca_wire::failing_field::<PlanNotesRefreshRequest>(params, &error),
+                broca_wire::failing_field::<PlanNotesRefreshRequest>(&params, &error),
                 error.to_string(),
             )
         })?;
     match params_refusal(&request, output_refs_advertised) {
         Some((field, message)) => Err((Some(field.into()), message)),
-        None => Ok(request),
+        None => Ok((request, choice)),
     }
 }
 
@@ -128,6 +194,51 @@ mod tests {
     use super::params_refusal;
     use cortexkit_role_llm_runner::plan_notes::PlanNotesRefreshRequest;
     use serde_json::json;
+
+    #[test]
+    fn model_choice_wire_members_are_strict_and_off_by_default() {
+        use super::{decode_with_model_choice, ModelMoment};
+        let body = json!({
+            "plan": {"model": {"provider": "stub", "model": "new"}},
+            "policy": "immediately", "generation": 1,
+        });
+        let with = |key: &str, value| {
+            let mut out = body.clone();
+            out[key] = value;
+            out
+        };
+        let next = with("model_from", json!("next_step"));
+        let decode = |body: &serde_json::Value| decode_with_model_choice(body, false, true);
+        let field = |body: &serde_json::Value| decode(body).expect_err("invalid params").0.unwrap();
+        for params in [&next, &with("model_basis", json!("opaque"))] {
+            let refusal = decode_with_model_choice(params, false, false).unwrap_err();
+            let field = if params.get("model_from").is_some() {
+                "model_from"
+            } else {
+                "model_basis"
+            };
+            assert_eq!(refusal.0.as_deref(), Some(field));
+        }
+        assert_eq!(decode(&next).unwrap().1.from, Some(ModelMoment::NextStep));
+        for from in [json!(null), json!(false), json!("soon")] {
+            assert_eq!(field(&with("model_from", from)), "model_from");
+        }
+        let mut no_model = next.clone();
+        no_model["plan"] = json!({});
+        assert_eq!(field(&no_model), "model_from");
+        assert_eq!(field(&with("model_basis", json!("opaque"))), "model_basis");
+        for basis in [json!(null), json!(0), json!(""), json!("é".repeat(201))] {
+            let mut invalid = next.clone();
+            invalid["model_basis"] = basis;
+            assert_eq!(field(&invalid), "model_basis");
+        }
+        let mut valid = next;
+        valid["model_basis"] = json!("é".repeat(200));
+        assert_eq!(
+            decode(&valid).unwrap().1.basis.as_deref(),
+            Some("é".repeat(200).as_str())
+        );
+    }
 
     fn request(extra: serde_json::Value) -> PlanNotesRefreshRequest {
         let mut body = json!({

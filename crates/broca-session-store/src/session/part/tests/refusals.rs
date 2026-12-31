@@ -19,6 +19,7 @@ cipher_tests!(
     a_changed_or_lost_file_is_damage,
     what_a_newer_writer_wrote_is_unsupported,
     a_part_opens_with_every_readable_format_and_no_other,
+    a_part_tells_the_number_of_the_format_it_needs,
     the_formats_of_a_part_come_from_its_head_alone,
     every_member_of_a_reference_is_compared,
     two_sessions_at_one_address_dont_open_each_others_part,
@@ -397,6 +398,29 @@ async fn sealed_archive(backend: &MemoryBackend, cipher: Cipher) -> PartRef {
     import(&mut session, 0, &[("key", Some(CARRIER))]).await;
     session.seal_import_end(1).await.unwrap();
     session.sealed_part().await.unwrap().unwrap()
+}
+
+/// The number follows from the names in the part's head, not from what this build can read.
+fn a_part_tells_the_number_of_the_format_it_needs(cipher: Cipher) {
+    use crate::session::format_number;
+    use broca_records::floor::{FORMAT_FEATURES, SEALED_IMPORT_FEATURE, SESSIONS_FORMAT};
+
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let part = sealed_archive(&backend, cipher).await;
+        let needs = SealedPart::features_of(&backend, &deployment(cipher), &part).await;
+        let mut needs = needs.unwrap();
+        assert_eq!(needs, [SEALED_IMPORT_FEATURE]);
+        // The number that the first released program with such parts gave them.
+        assert_eq!(format_number(&needs), Some(20));
+        needs.push(FORMAT_FEATURES[2].into());
+        assert_eq!(format_number(&needs), Some(20));
+        needs.push((*FORMAT_FEATURES.last().unwrap()).into());
+        assert_eq!(format_number(&needs), Some(SESSIONS_FORMAT));
+        needs.push("record-fields/v9999".into());
+        assert_eq!(format_number(&needs), None);
+        assert_eq!(format_number(&[]), Some(0));
+    });
 }
 
 fn a_part_opens_with_every_readable_format_and_no_other(cipher: Cipher) {

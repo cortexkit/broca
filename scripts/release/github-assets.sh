@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 source scripts/lib/exit-guard.sh
 trap 'broca_exit_guard :' EXIT
 helper=scripts/release/release.py
-docs_url=https://docs.cortexkit.io/broca/
+docs_url=https://docs.cortexkit.io/modules/broca/
 repo=${GITHUB_REPOSITORY:?missing Actions repository}
 tag=${TAG:?missing release tag}
 

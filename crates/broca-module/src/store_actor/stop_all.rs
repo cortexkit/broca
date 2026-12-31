@@ -168,7 +168,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.stop_alls.holds.push(hold);
         let answer = match run_id {
             None => self.stopped(None).await,
-            Some(run_id) => match self.cancel(&run_id, RunCancelAt::Now).await {
+            Some(run_id) => match self
+                .cancel_with_reason(
+                    &run_id,
+                    RunCancelAt::Now,
+                    Some(cortexkit_role_llm_runner::run::cancel_reason::PERSON_STOPPED.into()),
+                )
+                .await
+            {
                 CancelOutcome::Ack => {
                     self.stop_alls.waiting.push(Waiting { run_id, reply });
                     return self.answer_stop_alls().await;

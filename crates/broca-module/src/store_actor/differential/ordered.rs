@@ -41,6 +41,9 @@ cipher_tests!(
     string_sends_from_plan_named_senders_are_admitted_alike,
     an_interrupt_on_an_idle_session_starts_its_run_alike,
     an_interrupt_during_a_model_step_cancels_the_run_and_runs_first_alike,
+    an_interrupt_attributes_only_the_persons_own_stored_send,
+    a_cancel_can_fill_in_a_missing_reason_but_not_remove_it,
+    a_running_call_hears_whether_a_person_stopped_its_run,
     an_interrupt_during_a_tool_call_waits_for_it_then_runs_alike,
     a_crash_between_an_interrupt_and_its_run_is_recovered_alike,
     a_rides_marks_are_kept_alike,
@@ -1373,6 +1376,172 @@ async fn an_interrupt_during_a_model_step_cancels_the_run_and_runs_first_alike(c
             "start p1",
             "end completed"
         ]
+    );
+}
+
+async fn an_interrupt_attributes_only_the_persons_own_stored_send(cipher: Cipher) {
+    let mut manifest = (*plan()).clone();
+    manifest.plan = OpaqueJson::from_json_text(
+        json!({"senders": [
+            {"module": "gateway", "person": true, "interrupt": true},
+            {"module": "prefrontal-core", "person": true, "interrupt": true},
+            {"module": OCCI, "interrupt": true},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let manifest = Arc::new(manifest);
+    for (request, person) in [
+        (from(module("gateway"), "Stop"), true),
+        (
+            marked(from(module("gateway"), "Notice"), json!({"notice":true})),
+            false,
+        ),
+        (
+            marked(
+                scoped("Speaking for an agent"),
+                json!({"speaks_for":{"agent_id":"agent-1"}}),
+            ),
+            false,
+        ),
+        (from(module(OCCI), "Module interrupt"), false),
+    ] {
+        let pair = Pair::new(hello(), true, cipher).await;
+        let initial = pair
+            .send("r1", scoped("first"), None, Some(manifest.clone()), None)
+            .await;
+        assert!(matches!(initial, SendOutcome::Active { .. }), "{initial:?}");
+        let person_stop = person_stop_at_a_running_call(&pair);
+        let outcome = pair
+            .send_as("i1", request, Delivery::Interrupt, None, None, None)
+            .await;
+        assert!(
+            matches!(outcome, SendOutcome::Pending { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(person_stop(), person.then_some("person_stopped"));
+        pair.release_into("i1").await;
+        pair.idle().await;
+        drop(pair.commands);
+        let session = pair.served.await.unwrap();
+        let records = session.open_log_records().await.unwrap();
+        let reason = records.iter().find_map(|(_, record)| match record {
+            Record::CancelRequest(cancel) if cancel.run_id == "r1" => cancel.reason.as_deref(),
+            _ => None,
+        });
+        assert_eq!(reason, person.then_some("person_stopped"));
+        assert!(records.iter().any(|(_, record)| {
+            matches!(record, Record::RunEnd(end) if end.run_id == "r1" && end.reason == broca_protocol::RunFinishReason::Cancelled)
+        }));
+    }
+}
+
+/// What a tool call that the running run has sent reads about a person's Stop once it is cut: its
+/// provider closes an open approval card only for that reason.
+fn person_stop_at_a_running_call(pair: &Pair) -> impl Fn() -> Option<&'static str> {
+    let cut = tokio_util::sync::CancellationToken::new();
+    cut.cancel();
+    let signals = broca_core::tool_plane::ToolOpenGuard::new(Some(&cut), None)
+        .with_steer_yields(pair.store.steer_yields.lock().unwrap().clone())
+        .signals();
+    move || signals.person_stop()
+}
+
+async fn a_running_call_hears_whether_a_person_stopped_its_run(cipher: Cipher) {
+    use broca_records::record::RunCancelAt::{Now, StepBoundary};
+
+    let person = Some("person_stopped");
+    for (cancels, heard) in [
+        (vec![(Now, person)], person),
+        (vec![(Now, None)], None),
+        (vec![(Now, Some("future_reason"))], None),
+        // The step may still finish, so its calls aren't cut and hear nothing yet.
+        (vec![(StepBoundary, person)], None),
+        (vec![(StepBoundary, person), (Now, None)], person),
+    ] {
+        let pair = Pair::new(hello(), true, cipher).await;
+        let first = pair
+            .send("r1", from(core(), "first"), None, Some(plan()), None)
+            .await;
+        assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+        let person_stop = person_stop_at_a_running_call(&pair);
+        for (at, reason) in cancels.clone() {
+            let (reply, answer) = oneshot::channel();
+            pair.commands
+                .send(LineageCmd::CancelFrom {
+                    run_id: RunId("r1".into()),
+                    at,
+                    reason: reason.map(str::to_owned),
+                    principal: Some(core()),
+                    scope: broca_protocol::SendScope::DaemonWithoutScopes,
+                    reply,
+                })
+                .unwrap();
+            assert_eq!(answer.await.unwrap(), crate::actor::CancelOutcome::Ack);
+        }
+        assert_eq!(person_stop(), heard, "{cancels:?}");
+        pair.release();
+        pair.idle().await;
+    }
+}
+
+async fn a_cancel_can_fill_in_a_missing_reason_but_not_remove_it(cipher: Cipher) {
+    use broca_records::record::RunCancelAt::{Now, StepBoundary};
+    use broca_session_loop::Writer;
+    use broca_session_store::record::CancelPoint;
+
+    let pair = Pair::new(hello(), true, cipher).await;
+    let first = pair
+        .send("r1", from(core(), "first"), None, Some(plan()), None)
+        .await;
+    assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+    for (at, reason) in [
+        (StepBoundary, None),
+        (StepBoundary, Some("future_reason")),
+        (StepBoundary, None),
+        (Now, None),
+    ] {
+        let (reply, answer) = oneshot::channel();
+        pair.commands
+            .send(LineageCmd::CancelFrom {
+                run_id: RunId("r1".into()),
+                at,
+                reason: reason.map(str::to_owned),
+                principal: Some(core()),
+                scope: broca_protocol::SendScope::DaemonWithoutScopes,
+                reply,
+            })
+            .unwrap();
+        assert_eq!(answer.await.unwrap(), crate::actor::CancelOutcome::Ack);
+    }
+    pair.idle().await;
+    drop(pair.commands);
+    let session = pair.served.await.unwrap();
+    let records = session.open_log_records().await.unwrap();
+    let cancels: Vec<_> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::CancelRequest(cancel) => Some((cancel.at, cancel.reason.as_deref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cancels,
+        [
+            (CancelPoint::StepBoundary, None),
+            (CancelPoint::StepBoundary, Some("future_reason")),
+            (CancelPoint::Now, None)
+        ]
+    );
+    assert_eq!(
+        session
+            .operations()
+            .run
+            .as_ref()
+            .unwrap()
+            .cancel_reason
+            .as_deref(),
+        Some("future_reason")
     );
 }
 

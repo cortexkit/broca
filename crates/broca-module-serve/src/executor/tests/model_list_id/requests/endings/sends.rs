@@ -562,6 +562,43 @@ async fn a_saved_list_serves_sends_after_a_restart_only_while_it_is_the_one_in_f
     }
 }
 
+/// `BROCA_PROVIDER_BASE_URL` puts one test address in place of every provider, also for a model that
+/// no list knows. Such a turn takes no settings from the list, but it starts under the one in force
+/// and is refused under a withdrawn one, like any other.
+#[tokio::test]
+async fn an_unlisted_model_at_the_test_address_is_judged_by_the_list_in_force() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::an_unlisted_model_at_the_test_address_is_judged_by_the_list_in_force",
+    ) {
+        return;
+    }
+    let computer = Computer::new("send-test-address").await;
+    let mut model = Model::start().await;
+    let _saved = install_catalog(list(Some(A), 1111));
+    let lists = Lists::new();
+    let source = Source(lists.clone());
+    let url = model.url.clone();
+    let broca = computer.start_with(&url, verified(A), |mut executor, trust| {
+        assert!(lists.trust.set(trust.clone()).is_ok());
+        executor.provider_base_url = Some(url.clone());
+        executor.with_send_list(SendList::new(trust.reader.clone(), source))
+    });
+    let broca = broca.await;
+    let unlisted = ("mock", None);
+
+    let sent = ask_model(&broca, None, "one", "hello", QUEUE, unlisted).await;
+    assert!(is_active(&sent, "one"), "{sent:?}");
+    model.next().await.answering().await.finish().await;
+    assert_eq!(broca.ended("one").await["state"], "completed");
+    let recorded = journal(&broca.records().await, "one").trust_id.clone();
+    assert_eq!(recorded.as_deref(), Some(A));
+
+    turn(&broca.trust, Some(withdrawn()));
+    let sent = ask_model(&broca, None, "two", "hello", QUEUE, unlisted).await;
+    assert_eq!(refused(sent)["code"], "catalog_withdrawn");
+    broca.stop().await;
+}
+
 /// Not only sends read the list: the images a model takes, the model a plan names and the one a
 /// chat moves to are looked up in it too. They find no list until a check has permitted the one that was read from disk.
 #[tokio::test]

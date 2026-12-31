@@ -3,6 +3,35 @@
 use super::*;
 use cortexkit_role_llm_runner::service_tier::{parse_request, ServiceTier, TierProblem};
 
+fn valid_cancel_reason(reason: &str) -> bool {
+    reason
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_lowercase)
+        && reason.split('_').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+}
+
+#[cfg(test)]
+mod cancel_reason_tests {
+    #[test]
+    fn cancellation_reason_words_remain_open_but_use_snake_case() {
+        use super::valid_cancel_reason;
+        for reason in ["person_stopped", "future_reason_2", "future"] {
+            assert!(valid_cancel_reason(reason), "{reason}");
+        }
+        for reason in [
+            "", "_", "_hidden", "bad_", "a__b", "Bad", "é", "a b", "a.b", "5",
+        ] {
+            assert!(!valid_cancel_reason(reason), "{reason}");
+        }
+    }
+}
+
 fn take_service_tier(params: &mut serde_json::Value) -> Result<Option<ServiceTier>, TierProblem> {
     let level = parse_request(params.get("service_tier"))?;
     if let Some(params) = params.as_object_mut() {
@@ -13,6 +42,9 @@ fn take_service_tier(params: &mut serde_json::Value) -> Result<Option<ServiceTie
     Ok(level)
 }
 
+#[cfg(test)]
+#[path = "serve_route_request_selected_tests.rs"]
+mod selected_tests;
 #[cfg(test)]
 #[path = "serve_route_request_tier_tests.rs"]
 mod tier_tests;
@@ -215,6 +247,47 @@ where
             }
         }
         OP_SEND => {
+            let selected = match req
+                .params
+                .as_object()
+                .filter(|_| handler.selected_turn_enabled())
+            {
+                Some(params) => {
+                    match cortexkit_role_llm_runner::selected_turn::decode(params, true) {
+                        Ok(Some(request)) => Some(Box::new(request)),
+                        Ok(None)
+                            if params.contains_key(
+                                cortexkit_role_llm_runner::selected_turn::REPLACES_FIELD,
+                            ) && !params.get("delivery").is_some_and(|delivery| {
+                                delivery.as_array().is_some_and(|list| {
+                                    list.iter().any(|mode| mode == "selected_turn")
+                                })
+                            }) =>
+                        {
+                            return send_invalid_params(
+                                writer,
+                                ver,
+                                channel,
+                                epoch,
+                                corr,
+                                Some("replaces".into()),
+                                "replaces requires selected_turn delivery",
+                            )
+                            .await;
+                        }
+                        Ok(None) => None,
+                        Err(refusal) => {
+                            let mut body =
+                                ErrorBody::new(refusal.code(), "invalid selected turn request");
+                            if let Some(detail) = refusal.detail() {
+                                body = body.with_detail(detail);
+                            }
+                            return send_error_body(writer, ver, channel, epoch, corr, body).await;
+                        }
+                    }
+                }
+                None => None,
+            };
             if req
                 .params
                 .get("seed_from")
@@ -290,6 +363,15 @@ where
                 .await;
             }
             let mut send_params = req.params.clone();
+            if selected.is_some() {
+                let params = send_params
+                    .as_object_mut()
+                    .expect("validated selected params");
+                // Decode only the common send fields here. The selected request carries its own
+                // delivery and original identity all the way to the actor.
+                params.remove("delivery");
+                params.remove("replaces");
+            }
             if send_params.get("service_tier_level").is_some() {
                 return send_invalid_params(
                     writer,
@@ -796,8 +878,22 @@ where
             }
             let refusal_session_ref = send_req.session.session.clone();
             let refusal_send_id = send_req.send_id.clone();
-            let refusal_delivery_mode = send_req.delivery.as_str();
-            match handler.send(send_req).await {
+            let (response, refusal_delivery_mode) = match selected {
+                Some(selected) => (
+                    handler.send_selected(send_req, *selected).await,
+                    "selected_turn",
+                ),
+                None => {
+                    let mode = send_req.delivery.as_str();
+                    let response = if bind.billed_to_parent {
+                        handler.send_on_route(send_req, true).await
+                    } else {
+                        handler.send(send_req).await
+                    };
+                    (response, mode)
+                }
+            };
+            match response {
                 Ok(resp) => {
                     let (result, delivered, send_awaits) = match resp {
                         broca_module::SendResponse::Finished {
@@ -1360,21 +1456,38 @@ where
                 )
                 .await;
             }
-            let params: CancelParams = match serde_json::from_value(req.params) {
-                Ok(p) => p,
-                Err(e) => {
-                    return send_error(
-                        writer,
-                        ver,
-                        channel,
-                        epoch,
-                        corr,
-                        "invalid_params",
-                        &e.to_string(),
-                    )
-                    .await
-                }
-            };
+            if req
+                .params
+                .get("reason")
+                .is_some_and(|reason| !reason.as_str().is_some_and(valid_cancel_reason))
+            {
+                return send_invalid_params(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    Some("reason".into()),
+                    "run.cancel.reason must be a nonempty snake_case word",
+                )
+                .await;
+            }
+            let params: cortexkit_role_llm_runner::run::RunCancelRequest =
+                match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return send_error(
+                            writer,
+                            ver,
+                            channel,
+                            epoch,
+                            corr,
+                            "invalid_params",
+                            &e.to_string(),
+                        )
+                        .await
+                    }
+                };
             let at = match params.at.as_deref() {
                 None | Some("now") => broca_records::record::RunCancelAt::Now,
                 Some("step_boundary") => broca_records::record::RunCancelAt::StepBoundary,
@@ -1396,6 +1509,7 @@ where
                     session,
                     broca_protocol::RunId(params.run_id),
                     at,
+                    params.reason,
                     bind.principal.as_ref(),
                     &bind.scope,
                 )
@@ -1717,6 +1831,32 @@ where
             }
             sent
         }
+        broca_module::model_change::COSTS_METHOD
+            if broca_module::model_change::changes_model_in_a_run() =>
+        {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CostsParams {
+                model: cortexkit_role_llm_runner::head_selection::PlanModel,
+            }
+            let params = match serde_json::from_value::<CostsParams>(req.params.clone()) {
+                Ok(params) => params,
+                Err(error) => {
+                    let field = broca_wire::failing_field::<CostsParams>(&req.params, &error)
+                        .or_else(|| req.params.get("model").map(|_| "model".into()));
+                    let message = error.to_string();
+                    return send_invalid_params(writer, ver, channel, epoch, corr, field, &message)
+                        .await;
+                }
+            };
+            match handler
+                .model_change_costs(session, bind.principal.as_ref(), params.model)
+                .await
+            {
+                Ok(costs) => send_json_response(writer, ver, channel, epoch, corr, &costs).await,
+                Err(error) => send_serve_error(writer, ver, channel, epoch, corr, &error).await,
+            }
+        }
         OP_HEAD => {
             if let Err((field, message)) = decode_params::<broca_wire::HeadParams>(&req.params) {
                 return send_invalid_params(writer, ver, channel, epoch, corr, field, &message)
@@ -1826,7 +1966,7 @@ where
             let advertised = handler
                 .plan_admitter()
                 .is_some_and(|admitter| admitter.admits_output_refs());
-            let request = match serve_refresh::decode(&req.params, advertised) {
+            let (request, model_change) = match serve_refresh::decode(&req.params, advertised) {
                 Ok(request) => request,
                 Err((field, message)) => {
                     return send_invalid_params(writer, ver, channel, epoch, corr, field, &message)
@@ -1843,6 +1983,7 @@ where
                     request.generation,
                     request.refetch.unwrap_or_default(),
                     request.system_note,
+                    model_change,
                 )
                 .await
             {
@@ -2041,8 +2182,8 @@ where
             }
             let started = std::time::Instant::now();
             let (fork_id, ask_id) = (request.fork_id.clone(), request.ask_id.clone());
-            let result = handler
-                .fork_ask(session, bind.principal.as_ref(), request)
+            let result = super::request_terminal::spending_context()
+                .scope(handler.fork_ask(session, bind.principal.as_ref(), request))
                 .await;
             // How the answer finished and its length, never its text.
             let answered = result.as_ref().ok().map(|reply| {

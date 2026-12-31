@@ -443,7 +443,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         req.retention_policy = prepared.retention_policy;
         let step: broca_core::provider::LiveStepProgress = Arc::default();
         let (steer_yields, steer_yields_seen) = tokio::sync::watch::channel(Default::default());
-        let note_route = if prepared.applies_refresh.is_none()
+        let note_route = if (mode == StoreRunMode::Fresh
+            || !self.session.operations().model_wait_blocks_plan())
+            && prepared.applies_refresh.is_none()
             && self
                 .session
                 .operations()
@@ -563,6 +565,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some(Arc::clone(&tool_media) as Arc<dyn broca_core::tool_media::MediaCapture>),
         );
         let writer = writer
+            .with_payer_fence(self.payer_fence.clone())
             .with_spend_resume_marks(self.executor.spending_cards().is_some())
             .with_cache_evidence(self.cache_evidence.clone())
             .sharing_window(Arc::clone(&window))
@@ -570,6 +573,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .with_attempt_requests(self.step_attempt_requests.clone())
             .with_attempt_evidence(attempt_evidence)
             .with_request_shapes(self.request_shapes.clone())
+            .with_model_follow(prepared.model_follow)
+            .with_model_request_facts(crate::model_change::changes_model_in_a_run())
             .with_mid_run_apply(self.admit_mid_run_apply);
         let parts: Box<dyn Parts> = Box::new(self.parts.clone());
         let executor = Arc::clone(&self.executor);
@@ -588,6 +593,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 tokio::spawn(async move { while events.recv().await.is_some() {} });
             }
         }
+        let progress = self.registry.as_ref().and_then(|registry| {
+            let automation = req
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.flow_id.is_some() || scope.run_id.is_some());
+            registry.track_step(req.session_class.as_deref(), automation, &step)
+        });
         let job = StoreRunJob {
             spend_budget: self.budget_for(&run_id, mode),
             req,
@@ -629,15 +641,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let started = timing.start();
         self.terminal_spending.begin_dispatch();
         let done = tokio::spawn(broca_session_store::metrics::accounted(async move {
+            let _progress = progress;
             timing.finish("executor_dispatch", started);
             executor.execute_on_store(job, out).await
         }));
         let account_attempt = drained.as_ref().and_then(|drained| drained.account_attempt);
+        let selected_start = drained
+            .as_ref()
+            .and_then(|drained| drained.selected_model.clone())
+            .map(|model| crate::store_media::SelectedStart {
+                model,
+                changed: false,
+            });
         let submission = drained.map(|drained| drained.submission);
         let start_by = submission.as_ref().and_then(|id| {
             self.queued_start_limit(
                 id,
-                account_attempt.is_some() || prepared.list_wait.is_some(),
+                account_attempt.is_some()
+                    || prepared.list_wait.is_some()
+                    || selected_start.is_some(),
             )
         });
         self.run = Some(ActiveRun {
@@ -652,11 +674,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             writer_gone: false,
             cancel,
             admitting: reply,
+            deferred_spending: None,
             list_wait: prepared.list_wait,
             started: resume,
             history_reconcile: prepared.history_reconcile,
             submission,
             start_by,
+            selected_start,
             account_attempt,
             done,
             step,

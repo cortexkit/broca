@@ -223,6 +223,8 @@ fn rename(from: &Path, to: &Path, #[cfg(test)] step: &'static str) -> CheckResul
     if !dir(from)? || dir(to)? {
         return Err(DAMAGED);
     }
+    #[cfg(all(test, windows))]
+    super::super::super::transaction_tests::return_sync("before return rename", from)?;
     broca_owner_only::rename(from, to)?;
     #[cfg(test)]
     cut(step)?;

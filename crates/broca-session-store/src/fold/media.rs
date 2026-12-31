@@ -604,7 +604,7 @@ impl MediaFold {
                     }
                 }
             }
-            Record::StepSpendQuestion(_) => {}
+            Record::StepSpendQuestion(_) | Record::ModelChange(_) => {}
             _ => {}
         }
     }

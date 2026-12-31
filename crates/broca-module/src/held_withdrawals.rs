@@ -53,6 +53,15 @@ pub type Withdrawal = Result<(WithdrawVerdict, Value), Value>;
 #[async_trait]
 pub trait WithdrawTransport: Send + Sync {
     async fn withdraw(&self, call: &LateResultRegistration, session_identity: bool) -> Withdrawal;
+
+    async fn withdraw_with_reason(
+        &self,
+        call: &LateResultRegistration,
+        session_identity: bool,
+        _reason: Option<&str>,
+    ) -> Withdrawal {
+        self.withdraw(call, session_identity).await
+    }
 }
 
 /// The attempts in a row that never reached the provider.
@@ -74,12 +83,12 @@ pub struct HeldWithdrawals {
     transport: Arc<dyn WithdrawTransport>,
     /// The withdrawals being sent. A deletion that finds one here leaves it the identity it read
     /// before the session went.
-    active: Mutex<HashMap<(String, String), Option<bool>>>,
+    active: Mutex<HashMap<(String, String), Option<store::Identity>>>,
     /// Withdrawals waiting out a retry delay in their own task, which holds their identity.
     waiting: Mutex<HashSet<(String, String)>>,
     /// Withdrawals refused because the scope of their call has ended, which wait for their chat to
     /// run again, with how they name the session. The next start reads them from the outbox.
-    scope_ended: Mutex<HashMap<(String, String), (LateResultRegistration, bool)>>,
+    scope_ended: Mutex<HashMap<(String, String), (LateResultRegistration, store::Identity)>>,
     health: Mutex<Value>,
     stopping: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
     sweep: Mutex<SweepProgress>,
@@ -507,8 +516,22 @@ impl HeldWithdrawals {
         &self,
         call: LateResultRegistration,
         attempts: Option<u32>,
-        known: Option<Result<Option<bool>, String>>,
+        known: Option<Result<Option<store::Identity>, String>>,
         undelivered: Option<Undelivered>,
+    ) -> Result<u32, String> {
+        self.drive_telling(call, attempts, known, undelivered, None)
+            .await
+    }
+
+    /// [`Self::drive_with`], telling `person_stopped` before the provider is asked that a person
+    /// stopped the call.
+    async fn drive_telling(
+        &self,
+        call: LateResultRegistration,
+        attempts: Option<u32>,
+        known: Option<Result<Option<store::Identity>, String>>,
+        undelivered: Option<Undelivered>,
+        person_stopped: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<u32, String> {
         let stopping = self
             .stopping
@@ -581,9 +604,16 @@ impl HeldWithdrawals {
                 }
             }
         };
-        let Some(session_identity) = identity else {
+        let Some(identity) = identity else {
             return Ok(0);
         };
+        if identity.reason.as_deref()
+            == Some(cortexkit_role_llm_runner::run::cancel_reason::PERSON_STOPPED)
+        {
+            if let Some(tell) = person_stopped {
+                let _ = tell.send(());
+            }
+        }
         if stopping.is_cancelled() {
             return Ok(0);
         }
@@ -596,7 +626,7 @@ impl HeldWithdrawals {
         let reply = tokio::select! {
             biased;
             _ = stopping.cancelled() => return Ok(0),
-            reply = tokio::time::timeout(ATTEMPT_TIMEOUT, self.transport.withdraw(&call, session_identity)) => reply,
+            reply = tokio::time::timeout(ATTEMPT_TIMEOUT, self.transport.withdraw_with_reason(&call, identity.session_identity, identity.reason.as_deref())) => reply,
         };
         let (verdict, raw) = match reply {
             Ok(Ok(answered)) => answered,
@@ -622,7 +652,7 @@ impl HeldWithdrawals {
                     self.retry_later(
                         call,
                         attempts,
-                        session_identity,
+                        identity,
                         Some(undelivered),
                         delay,
                         stopping.clone(),
@@ -663,14 +693,7 @@ impl HeldWithdrawals {
                     backoff_ms(attempts),
                 ),
             );
-            self.retry_later(
-                call,
-                attempts,
-                session_identity,
-                None,
-                delay,
-                stopping.clone(),
-            );
+            self.retry_later(call, attempts, identity, None, delay, stopping.clone());
             return Ok(1);
         }
         if self.scope_may_return(&call, &verdict)? {
@@ -681,16 +704,17 @@ impl HeldWithdrawals {
             self.scope_ended
                 .lock()
                 .expect("withdrawals without a scope")
-                .insert(key, (call, session_identity));
+                .insert(key, (call, identity));
             self.refresh_health();
             return Ok(1);
         }
-        let failed = matches!(
-            verdict,
-            WithdrawVerdict::Terminal(_)
-                | WithdrawVerdict::Retry(_)
-                | WithdrawVerdict::Unclassified(_)
-        ) || raw.get("answer").and_then(Value::as_str) == Some("refused");
+        let failed = matches!(verdict, WithdrawVerdict::Retry(_))
+            || (identity.reason.as_deref()
+                != Some(cortexkit_role_llm_runner::run::cancel_reason::PERSON_STOPPED)
+                && (matches!(
+                    verdict,
+                    WithdrawVerdict::Terminal(_) | WithdrawVerdict::Unclassified(_)
+                ) || raw.get("answer").and_then(Value::as_str) == Some("refused")));
         let state = if failed { "failed" } else { "done" };
         self.store.record_withdrawal(&call, state, attempts, &raw)?;
         self.cancellation_memo.forget(&call);
@@ -725,7 +749,7 @@ impl HeldWithdrawals {
         &self,
         call: LateResultRegistration,
         attempts: u32,
-        session_identity: bool,
+        identity: store::Identity,
         undelivered: Option<Undelivered>,
         delay: Duration,
         stopping: tokio_util::sync::CancellationToken,
@@ -749,7 +773,7 @@ impl HeldWithdrawals {
                 .expect("withdrawal waiting")
                 .remove(&key);
             if !stopping.is_cancelled() {
-                let known = Some(Ok(Some(session_identity)));
+                let known = Some(Ok(Some(identity)));
                 let asked = this.drive_with(call, Some(attempts), known, undelivered);
                 if let Err(error) = asked.await {
                     this.health.lock().expect("withdrawal health")["error"] = json!(error);
@@ -773,7 +797,7 @@ impl HeldWithdrawals {
     async fn cancellation_identity(
         &self,
         call: &LateResultRegistration,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<Option<store::Identity>, String> {
         let Some(runtime) = self.store_runtime.get().and_then(std::sync::Weak::upgrade) else {
             return Ok(None);
         };
@@ -801,16 +825,33 @@ impl Drop for SweepGuard<'_> {
     }
 }
 
+impl HeldWithdrawals {
+    /// One live attempt to withdraw `call`. A failure goes into the health as well.
+    async fn withdraw_once(
+        &self,
+        call: LateResultRegistration,
+        person_stopped: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<(), String> {
+        let sent = self
+            .drive_telling(call, Some(0), None, None, person_stopped)
+            .await;
+        if let Err(error) = &sent {
+            self.health.lock().expect("withdrawal health")["error"] = json!(error);
+        }
+        sent.map(|_| ())
+    }
+}
+
 struct Active<'a> {
-    set: &'a Mutex<HashMap<(String, String), Option<bool>>>,
+    set: &'a Mutex<HashMap<(String, String), Option<store::Identity>>>,
     key: (String, String),
 }
 
 impl Active<'_> {
     /// The identity a deletion left for this attempt meanwhile.
-    fn given(&self) -> Option<bool> {
+    fn given(&self) -> Option<store::Identity> {
         let active = self.set.lock().expect("withdrawal active");
-        active.get(&self.key).copied().flatten()
+        active.get(&self.key).cloned().flatten()
     }
 }
 
@@ -843,7 +884,7 @@ impl crate::retention::WithdrawBeforeDelete for HeldWithdrawals {
                     return;
                 }
             };
-            let known = Some(Ok(Some(held.session_identity)));
+            let known = Some(Ok(Some(held.session_identity.into())));
             if let Err(error) = self.drive_with(call, None, known, None).await {
                 self.health.lock().expect("withdrawal health")["error"] = json!(error);
             }
@@ -871,14 +912,42 @@ impl HeldWithdrawal for HeldWithdrawals {
     }
 
     async fn withdraw(&self, reply: &ProviderHeldReply) -> Result<(), String> {
-        if let Some(call) = self.store.withdrawal_call(&reply.module, &reply.call_key)? {
-            let result = self.drive(call, Some(0)).await.map(|_| ());
-            if let Err(error) = &result {
-                self.health.lock().expect("withdrawal health")["error"] = json!(error);
-            }
-            return result;
+        let Some(call) = self.store.withdrawal_call(&reply.module, &reply.call_key)? else {
+            return Ok(());
+        };
+        let Some(this) = self.this.upgrade() else {
+            return self.withdraw_once(call, None).await;
+        };
+        // The answer to a person's Stop doesn't wait for the provider. The attempt itself reads
+        // from the chat who stopped the call, because a deletion of the chat meanwhile can only
+        // leave its identity to an attempt that is under way.
+        let (tell, person_stopped) = tokio::sync::oneshot::channel();
+        let attempt = tokio::spawn(async move { this.withdraw_once(call, Some(tell)).await });
+        tokio::select! {
+            biased;
+            Ok(()) = person_stopped => Ok(()),
+            result = attempt => result.unwrap_or_else(|error| Err(error.to_string())),
         }
-        Ok(())
+    }
+
+    async fn live_withdrawal_finished(&self, module: &str, call_key: &str, answer: Option<Value>) {
+        let result = async {
+            let Some(call) = self.store.withdrawal_call(module, call_key)? else {
+                return Ok::<(), String>(());
+            };
+            if let Some(answer) = answer {
+                self.store.record_withdrawal(&call, "done", 1, &answer)?;
+                self.cancellation_memo.forget(&call);
+                self.refresh_health();
+            } else {
+                self.drive(call, Some(0)).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            self.health.lock().expect("withdrawal health")["error"] = json!(error);
+        }
     }
 
     fn run_starts(&self, bind: &broca_protocol::BindIdentity) {
@@ -890,12 +959,12 @@ impl HeldWithdrawal for HeldWithdrawals {
             let of_chat = ended.values().filter(|(call, _)| call.bind == *bind);
             of_chat.cloned().collect()
         };
-        for (call, session_identity) in owed {
+        for (call, identity) in owed {
             let Some(this) = self.this.upgrade() else {
                 return;
             };
             tokio::spawn(async move {
-                let known = Some(Ok(Some(session_identity)));
+                let known = Some(Ok(Some(identity)));
                 if let Err(error) = this.drive_with(call, Some(0), known, None).await {
                     this.health.lock().expect("withdrawal health")["error"] = json!(error);
                 }

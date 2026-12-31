@@ -149,21 +149,23 @@ pub(super) fn real_activity_after(previous: Option<u64>, record: &Record) -> Opt
     }
 }
 
-/// Every medium `record` says where the bytes of are, by digest, with the object they are: a
-/// tool result's media parts, and an input message's, a queued send's or a steer's media. In
-/// record order; a digest the record names twice is listed twice.
+/// Objects that `record` names for the media index: media in tool replies, inputs, queued sends
+/// or [`Record::Steer`]. A saved held answer is not a reply. In record order; a digest the record
+/// names twice is listed twice.
 pub fn record_objects(record: &Record) -> Vec<(String, MediaObject)> {
     match record {
-        Record::ToolReply(reply) => reply
-            .media
-            .iter()
-            .filter_map(|object| {
-                media_part(&reply.result, object.part)
-                    .map(|media| (media.sha256.clone(), object.clone()))
-            })
-            .collect(),
+        Record::ToolReply(reply) => result_objects(&reply.result, &reply.media).collect(),
         _ => stored_media(record),
     }
+}
+
+pub(super) fn result_objects<'a>(
+    result: &'a ToolResult,
+    pointers: &'a [MediaObject],
+) -> impl Iterator<Item = (String, MediaObject)> + 'a {
+    pointers.iter().filter_map(|object| {
+        media_part(result, object.part).map(|media| (media.sha256.clone(), object.clone()))
+    })
 }
 
 /// The media whose bytes a record of messages stores: an input message's, or a queued send's or
@@ -279,6 +281,7 @@ fn check_tool_media<'a>(
         .get(record)
         .and_then(|record| match record {
             Record::ToolReply(reply) => media_part(&reply.result, part as u32),
+            Record::HarnessHeldResult(saved) => media_part(&saved.result, part as u32),
             _ => None,
         })
         .ok_or(SessionError::Media(MediaError::NotMedia { record, part }))?;
@@ -718,10 +721,11 @@ impl<B: SessionBackend> Session<B> {
     }
 
     /// Appends `records` as [`append`](Self::append) does, after storing the bytes of each media
-    /// part `media` names. Each part's bytes must match its reference. Bytes the open log already
-    /// names are pointed at; others are written as new objects, all durable before the batch is
-    /// appended. The batch's tool results record where each part's bytes are. Returns the seq
-    /// of the first record and the records as appended.
+    /// part `media` names. Each part's bytes must match its reference. Bytes already available to
+    /// the open log are pointed at; others are written as new objects, all durable before the
+    /// batch is appended. Tool replies and saved held results record where each part's bytes
+    /// are, but a saved answer does not publish its objects. Returns the seq of the first record
+    /// and the records as appended.
     pub async fn append_media(
         &mut self,
         records: &[Record],
@@ -752,7 +756,12 @@ impl<B: SessionBackend> Session<B> {
         let mut written = false;
         for new in media {
             let (record, part) = (new.record, new.part);
-            let reference = check_tool_media(&records, &new)?;
+            let reference = check_tool_media(&records, &new)?.clone();
+            let pointers = match &mut records[record] {
+                Record::ToolReply(reply) => &mut reply.media,
+                Record::HarnessHeldResult(saved) => &mut std::sync::Arc::make_mut(saved).media,
+                _ => return Err(SessionError::Media(MediaError::NotMedia { record, part })),
+            };
             let object = match self.window.media.get(&reference.sha256) {
                 Some(stored) => MediaObject {
                     part: part as u32,
@@ -774,10 +783,7 @@ impl<B: SessionBackend> Session<B> {
                     object
                 }
             };
-            let Some(Record::ToolReply(reply)) = records.get_mut(record) else {
-                unreachable!("checked above");
-            };
-            reply.media.push(object);
+            pointers.push(object);
         }
         if written {
             self.backend

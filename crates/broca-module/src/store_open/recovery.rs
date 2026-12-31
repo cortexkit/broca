@@ -107,6 +107,14 @@ pub(crate) fn recovery_owed(
     if billing && !operations.billing_owed.is_empty() {
         return Some("billing_owed");
     }
+    if operations
+        .run
+        .as_ref()
+        .and_then(|run| run.model_change())
+        .is_some_and(|change| change.phase == broca_session_store::record::ModelChangePhase::Asked)
+    {
+        return Some("model_admission_release");
+    }
     match dispatch(operations).marked_run() {
         Some(MarkedRun::Held) => {
             return crate::store_actor::pause_interrupt_waits(operations).then_some("run_cancel");

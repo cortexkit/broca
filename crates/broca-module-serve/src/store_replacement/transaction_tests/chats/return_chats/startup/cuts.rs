@@ -64,6 +64,49 @@ fn stop_at(Cut(boundary, occurrence): Cut) -> ScopedObserver {
     })
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn no_class_handles_are_open_at_the_stopped_handoff_or_startup_renames() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::rc::Rc;
+
+    let store = EditedStore::new(Cipher::None, true).await;
+    let rig = &store.rig;
+    let probes = Rc::new(Cell::new(0));
+    let checked = probes.clone();
+    let _observer = observe(move |at, source| {
+        if matches!(
+            at,
+            Boundary::Step("before original handoff" | "before return rename")
+        ) {
+            let mut paths = vec![source.expect("rename source").to_path_buf()];
+            while let Some(path) = paths.pop() {
+                if path.is_dir() {
+                    paths.extend(
+                        fs::read_dir(&path)
+                            .unwrap()
+                            .map(|item| item.unwrap().path()),
+                    );
+                }
+                // An outstanding class reader conflicts with this exclusive open.
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                    .open(path)
+                    .unwrap();
+            }
+            checked.set(checked.get() + 1);
+        }
+        Ok(())
+    });
+    assert_eq!(repeat(rig).await, Ok(UndoOutcome::Staged));
+    assert_eq!(probes.get(), 1);
+    rig.start_return(&Attempt::default(), AT + 1).await.unwrap();
+    assert_eq!(probes.get(), 4);
+    rig.acknowledged();
+}
+
 #[tokio::test]
 async fn every_return_boundary_resumes_without_losing_or_recollecting_committed_classes() {
     for (index, &cut) in CUTS.iter().enumerate() {
@@ -151,6 +194,35 @@ async fn every_return_boundary_resumes_without_losing_or_recollecting_committed_
             assert!(rig.private().read_dir().unwrap().next().is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn failed_return_projection_retries_without_renaming_either_class_again() {
+    let store = EditedStore::new(Cipher::None, true).await;
+    let rig = &store.rig;
+    let forward = pointer(rig);
+    assert_eq!(repeat(rig).await, Ok(UndoOutcome::Staged));
+    let run = Attempt {
+        project: Some(&|_| Err(STOP)),
+        ..Attempt::default()
+    };
+    assert_eq!(rig.start_return(&run, AT + 1).await, Err(STOP));
+    assert_eq!(run.counts(), (0, 1, 1));
+    assert!(rig.sentinel().is_file());
+    assert_eq!(pointer(rig), forward);
+    let installed = identity(&rig.live()).unwrap();
+    let _no_rename = observe(|at, _| {
+        assert!(!matches!(
+            at,
+            Boundary::Step("return live displaced" | "return settled installed")
+        ));
+        Ok(())
+    });
+    let retry = Attempt::default();
+    rig.start_return(&retry, AT + 2).await.unwrap();
+    assert_eq!(retry.counts(), (0, 0, 1));
+    assert_eq!(identity(&rig.live()).unwrap(), installed);
+    rig.acknowledged();
 }
 
 #[tokio::test]

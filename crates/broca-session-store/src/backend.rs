@@ -48,6 +48,12 @@ pub enum BackendError {
     Corrupt(&'static str),
 }
 
+impl BackendError {
+    pub(crate) fn restore_key_absent(&self) -> bool {
+        matches!(self, Self::Corrupt(RESTORE_KEY_ABSENT_ERROR))
+    }
+}
+
 impl From<io::Error> for BackendError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
@@ -960,6 +966,12 @@ const VERSION_LEN: usize = 8;
 const VERSIONS_DIR: &str = "v";
 /// What a deleted session's head is renamed to until the rest of its folders are removed.
 const DELETING: &str = "head.deleting";
+/// A durable chat restored without any of its keys must stay closed.
+/// Older Model Runner versions ignore this mark but still cannot open the chat without its key.
+/// Reopening would require both a downgrade and the lost key returning, so the mark does not
+/// raise the store's compatibility floor.
+pub const RESTORE_KEY_ABSENT: &str = "restore-key-absent";
+const RESTORE_KEY_ABSENT_ERROR: &str = "restored without a storage key";
 
 /// How long a head version is kept after the version after it was written: far longer than any
 /// backup's walk of the store, so the version that was current when a walk began is still there
@@ -1005,11 +1017,24 @@ impl LocalBackend {
         backend
     }
 
-    pub(crate) fn has_feature(&self, feature: &str) -> Result<bool, BackendError> {
-        let floor = self.feature_floor.as_deref().ok_or(BackendError::Corrupt(
+    fn floor_path(&self) -> Result<&Path, BackendError> {
+        self.feature_floor.as_deref().ok_or(BackendError::Corrupt(
             "class store has no state-root feature floor",
-        ))?;
-        Ok(broca_records::floor::read_floor(floor)?.contains(feature))
+        ))
+    }
+
+    pub(crate) fn floor_covers(&self, features: &[&str]) -> Result<bool, BackendError> {
+        if features.is_empty() {
+            return Ok(true);
+        }
+        Ok(broca_records::floor::covers_on_disk(
+            self.floor_path()?,
+            features,
+        )?)
+    }
+
+    pub(crate) fn has_feature(&self, feature: &str) -> Result<bool, BackendError> {
+        Ok(broca_records::floor::read_floor(self.floor_path()?)?.contains(feature))
     }
 
     /// Count actual file reads across handles belonging to one test runtime: in `reads` the reads
@@ -1069,11 +1094,44 @@ impl LocalBackend {
         self.root.join("heads").join(&s.0)
     }
 
+    /// Reads the permanent fence on a chat installed without any of its keys.
+    pub fn restore_key_absent(&self, session: &SessionAddr) -> io::Result<bool> {
+        let path = self.head_dir(session).join(RESTORE_KEY_ABSENT);
+        match std::fs::symlink_metadata(path) {
+            Ok(meta)
+                if meta.is_file() && !broca_owner_only::is_reparse(&meta) && meta.len() == 0 =>
+            {
+                Ok(true)
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid restore key fence",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes and syncs the fence in a detached restore candidate, before it can become live.
+    pub fn mark_restore_key_absent(&self, session: &SessionAddr) -> io::Result<()> {
+        if self.restore_key_absent(session)? {
+            return Ok(());
+        }
+        let parent = self.head_dir(session);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(parent.join(RESTORE_KEY_ABSENT))?;
+        crate::durable::sync(&file)?;
+        crate::durable::sync_dir(&parent)
+    }
+
     fn log_dir(&self, s: &SessionAddr) -> PathBuf {
         self.root.join("logs").join(&s.0)
     }
 
-    fn log_path(&self, s: &SessionAddr, log: &Id128) -> PathBuf {
+    /// Path of the log named by a stored head; callers inspecting files need not open the log.
+    pub fn log_path(&self, s: &SessionAddr, log: &Id128) -> PathBuf {
         self.log_dir(s).join(hex(&log.0))
     }
 
@@ -1715,9 +1773,7 @@ fn prune_versions(versions: &Path, now: std::time::SystemTime) -> io::Result<usi
 impl SessionBackend for LocalBackend {
     fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
         if !features.is_empty() {
-            let floor = self.feature_floor.as_deref().ok_or(BackendError::Corrupt(
-                "class store has no state-root feature floor",
-            ))?;
+            let floor = self.floor_path()?;
             step(Step::FeatureFloor, || {
                 broca_records::floor::raise_floor(floor, features)
             })?;
@@ -1728,6 +1784,9 @@ impl SessionBackend for LocalBackend {
         #[cfg(feature = "fs-override")]
         if let Some(reads) = &self.head_reads {
             reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.restore_key_absent(s)? {
+            return Err(BackendError::Corrupt(RESTORE_KEY_ABSENT_ERROR));
         }
         let head = self.read_head_file(s)?;
         if let Some((_, version)) = &head {
@@ -1760,6 +1819,9 @@ impl SessionBackend for LocalBackend {
                 // A session created where a deletion was cut short: what that session left goes
                 // first, so none of it is mistaken for the new session's.
                 probe.time("finish_deletion", || self.finish_deletion(s))?;
+            }
+            if self.restore_key_absent(s)? {
+                return Err(BackendError::Corrupt(RESTORE_KEY_ABSENT_ERROR));
             }
             let dir = self.head_dir(s);
             let versions = dir.join(VERSIONS_DIR);

@@ -34,6 +34,17 @@ impl PayerObservation {
         self.deadline
     }
 
+    /// A creating send may save its first payer only from an answer confirming a live link.
+    pub fn confirms_link(&self) -> bool {
+        matches!(
+            self.outcome,
+            PayerObservationKind::Live {
+                payer: ObservedPayer::Linked(_),
+                ..
+            }
+        ) && Instant::now() < self.deadline
+    }
+
     /// Take the answer by value for a single decision on the session's writer.
     pub fn into_parts(self) -> (SessionScope, Instant, PayerObservationKind) {
         (self.scope, self.deadline, self.outcome)
@@ -61,4 +72,60 @@ pub enum OrdinaryPayer {
     ParentPending,
     ParentEnded,
     BlankId,
+}
+
+/// A session-local refusal, distinct from a decision by Routing or the Spending Tracker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayerFailure {
+    Changed,
+    Pending,
+    Ended,
+}
+
+impl PayerFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Changed => "billing_owner_changed",
+            Self::Pending => "scope_parent_pending",
+            Self::Ended => cortexkit_role_llm_runner::errors::provider_codes::SCOPE_ENDED,
+        }
+    }
+
+    pub fn class(self) -> broca_protocol::ErrorClass {
+        match self {
+            Self::Pending => broca_protocol::ErrorClass::Transient,
+            Self::Changed | Self::Ended => broca_protocol::ErrorClass::Permanent,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Changed => "The session's billing owner changed. Start a new session.",
+            Self::Pending => "The session's billing owner could not be confirmed.",
+            Self::Ended => "The session's scope ended.",
+        }
+    }
+
+    pub fn provider_error(self) -> broca_protocol::ProviderError {
+        broca_protocol::ProviderError {
+            class: self.class(),
+            message: self.message().into(),
+            provider_code: Some(self.code().into()),
+            status: None,
+            retry_after_secs: None,
+            cause: None,
+            provider_subcode: None,
+            refusal: None,
+            resets_at_ms: None,
+            resets_at_source: None,
+            limit_window: None,
+            account_ref: None,
+            credential_id: None,
+            affordable_max_tokens: None,
+            provider_details: None,
+            account_continue: None,
+            pool_reset: None,
+            media_failure: None,
+        }
+    }
 }

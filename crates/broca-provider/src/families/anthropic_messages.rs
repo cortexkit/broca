@@ -523,18 +523,16 @@ impl WireFamily for AnthropicMessages {
         media: &[crate::media_render::InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Value {
-        let media = crate::media_render::MediaRender {
-            frozen,
-            payloads: media,
-        };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| body.to_value(),
-        )
+        crate::media_render::tracked(frozen, media, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| body.to_value(),
+            )
+        })
     }
 
     fn render_with_media(
@@ -553,18 +551,16 @@ impl WireFamily for AnthropicMessages {
         media: &[crate::media_render::InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Vec<u8> {
-        let media = crate::media_render::MediaRender {
-            frozen,
-            payloads: media,
-        };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| render_body(frozen, opts, body),
-        )
+        crate::media_render::tracked(frozen, media, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| render_body(frozen, opts, body),
+            )
+        })
     }
 
     /// A persona run's bytes are the persona's key order with the `cch` signature written in;
@@ -1699,6 +1695,9 @@ fn media_block<'a>(
                     ))
                 }
             };
+            if let Some(media) = media {
+                media.carried(reference, base64.len());
+            }
             return Node::object([
                 ("type", Node::str(kind)),
                 (

@@ -123,6 +123,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         request: &broca_protocol::request::SubmissionRequest,
         plan: Option<&crate::actor::SendPlan>,
     ) -> Result<(), crate::actor::SendOutcome> {
+        self.check_import_selection(
+            &request.model.provider_module_id,
+            &request.model.model_id,
+            request.variant.as_deref(),
+            plan.and_then(|plan| plan.manifest.as_deref()),
+        )
+        .await
+    }
+
+    /// Opening a plan without a message must respect the same sealed selection as a send.
+    pub(super) async fn check_import_selection(
+        &self,
+        provider: &str,
+        model_id: &str,
+        variant: Option<&str>,
+        manifest: Option<&broca_records::record::PlanManifest>,
+    ) -> Result<(), crate::actor::SendOutcome> {
         use crate::actor::SendOutcome;
         let receipt = self.session.import_receipt().await.map_err(|error| {
             super::warn_refusal(&self.key, None, "check the sealed move's first send", error);
@@ -135,21 +152,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(seal) = receipt.and_then(|receipt| receipt.sealed_move) else {
             return Ok(());
         };
-        let preset = plan
-            .and_then(|plan| plan.manifest.as_deref())
+        let preset = manifest
             .and_then(|manifest| broca_core::compaction::item(manifest).ok().flatten())
             .and_then(|(_, preset, ..)| preset);
-        let sent = &request.model;
-        if sent.provider_module_id == seal.provider
-            && sent.model_id == seal.model
-            && (any_variant || request.variant == seal.variant)
+        if provider == seal.provider
+            && model_id == seal.model
+            && (any_variant || variant == seal.variant.as_deref())
             && preset.as_deref() == Some(&seal.preset)
         {
             return Ok(());
         }
-        let model = (!sent.provider_module_id.is_empty() && !sent.model_id.is_empty()).then(|| {
-            serde_json::json!({"provider": sent.provider_module_id, "model": sent.model_id, "variant": request.variant})
-        });
+        let model = (!provider.is_empty() && !model_id.is_empty()).then(
+            || serde_json::json!({"provider": provider, "model": model_id, "variant": variant}),
+        );
         Err(SendOutcome::MoveModelMismatch(serde_json::json!({
             "sealed": {"preset": seal.preset, "model": {"provider": seal.provider, "model": seal.model, "variant": seal.variant}},
             "sent": {"preset": preset, "model": model},

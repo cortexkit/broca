@@ -2,11 +2,11 @@
 //! interrupt ends the paused run and starts after it, while a steer into a run paused for a
 //! restart waits for that run to resume.
 
-use broca_protocol::{Delivery, ErrorClass, PauseReason, RunId};
+use broca_protocol::{BindPrincipal, Delivery, ErrorClass, PauseReason, RunId};
 use broca_session_loop::queue;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{Resolution, Run};
-use broca_session_store::record::Record;
+use broca_session_store::record::{CancelPoint, CancelRequest, Record};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -63,8 +63,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.run.is_none()
             && self.interrupt_waits_on_pause()
             && (self.interrupt_for_pending(&outcome).await
-                || (self.explicit_spending_terminal_interrupt()
-                    && self.verified_ordinary_pending(&outcome).await))
+                || self.spending_interrupt_for_pending(&outcome).await)
         {
             if self.terminal_waits_for_retry() {
                 self.try_retained_terminal().await;
@@ -73,6 +72,47 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         outcome
+    }
+
+    async fn spending_interrupt_for_pending(&mut self, outcome: &SendOutcome) -> bool {
+        if !self.explicit_spending_terminal_interrupt()
+            || !self.verified_ordinary_pending(outcome).await
+        {
+            return false;
+        }
+        let SendOutcome::Pending { submission_id, .. } = outcome else {
+            return false;
+        };
+        let person = self
+            .pending(submission_id)
+            .is_some_and(|pending| self.person_in_pending(pending));
+        self.record_person_pause_stop(person).await
+    }
+
+    fn person_in_pending(&self, pending: &broca_session_store::fold::operations::Pending) -> bool {
+        let sender = pending
+            .sender
+            .as_ref()
+            .map(|module_id| BindPrincipal::Reserved {
+                module_id: module_id.clone(),
+            });
+        self.is_person_queued_sender(sender.as_ref(), pending.message_marks.as_ref())
+    }
+
+    async fn record_person_pause_stop(&mut self, person: bool) -> bool {
+        let Some(run) = self
+            .unfinished_run()
+            .filter(|run| person && !run.is_marked() && run.cancel_reason.is_none())
+        else {
+            return true;
+        };
+        self.append_own(Record::CancelRequest(CancelRequest {
+            run_id: run.run_id.clone(),
+            at: CancelPoint::Now,
+            reason: Some(cortexkit_role_llm_runner::run::cancel_reason::PERSON_STOPPED.into()),
+        }))
+        .await
+        .is_ok()
     }
 
     /// An explicit interrupt can request an end after a permanent refusal or while a spending
@@ -142,6 +182,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             match self.pending_original(pending).await {
                 original if original.allows_action() => {
+                    let person = self.person_in_pending(pending);
+                    if !self.record_person_pause_stop(person).await {
+                        return false;
+                    }
                     self.verified_pause_interrupt = true;
                     self.clear_original_retry();
                     return true;

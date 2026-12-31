@@ -90,12 +90,14 @@ pub(super) async fn reserve(
         format!("warm-{}", id.as_str()),
         credential,
         estimate(owner.as_ref(), job, family),
+        true,
     )
     .await
     .map(Some)
     .map_err(|reason| match reason {
         Blocked::Limit => WarmError::Unsupported("spend_limit_reached".into()),
         Blocked::Unavailable => WarmError::Unavailable("spending check unavailable".into()),
+        Blocked::Check(error) => WarmError::SpendingCheckSkipped(error.message),
     })
 }
 

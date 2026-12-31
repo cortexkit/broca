@@ -323,6 +323,9 @@ fn place_refuses_both_sides_of_the_first_receipt_rename_and_sync() {
             undo: rig.undo.clone(),
             resolved_undo: place.paths.undo.clone(),
             addresses: vec![],
+            kept: Vec::new(),
+            replaced: Vec::new(),
+            reserved: Vec::new(),
             original_present: false,
         },
         handoff_folder: rig.folder.clone(),
@@ -437,6 +440,8 @@ async fn place_refuses_later_exchange_and_undo_states_without_writes() {
                 candidate: "candidate".into(),
                 candidate_digest: "a".repeat(64),
                 old_digest: None,
+                closed_at_place: Vec::new(),
+                moved_at_place: Vec::new(),
                 send_checkpoint: crate::store_replacement::evidence::SendCheckpointSeal::fixture(),
                 floors: RecordedFloors::default(),
             });

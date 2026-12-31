@@ -1,0 +1,23 @@
+{
+  "reply": {
+    "result": {
+      "decision": "allow",
+      "hold_expires_at_ms": 1767227400015,
+      "hold_id": "example-hold"
+    }
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "agent_id": "example-agent",
+      "credential_id": "apikey:example",
+      "est_cost_nanos": 120000000,
+      "hold_id": "example-hold",
+      "kind": "model",
+      "project_id": "example-project",
+      "request_id": "example-run:step-2",
+      "run_id": "example-run"
+    }
+  },
+  "spender_principal": "broca"
+}

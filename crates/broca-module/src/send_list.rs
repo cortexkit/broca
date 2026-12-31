@@ -34,6 +34,11 @@ use crate::serve::{ServeError, ServeHandler as _, StoppingAt, RUN_ADMISSION_RETR
 /// those of the sends before it in line.
 pub const SEND_LIST_LIMIT: Duration = Duration::from_secs(3);
 
+/// How often a send may be decided again. A list replaced at the wrong moment, or hooks that
+/// outlast a check, take one or two rounds. Each round is short and hardly counts toward the time
+/// limit, so two checks that disagree for good would send it round without end.
+const MAX_ROUNDS: u32 = 10;
+
 /// How long a queued send whose turn has come may wait for its model list altogether. Nobody waits
 /// for its answer, so it gets the whole ten seconds that a refresh may take, and the second of a
 /// check before and after that.
@@ -189,6 +194,8 @@ struct WaitState {
     list: Option<String>,
     /// The list may no longer be used for the send, so it has to be decided again.
     undecided: bool,
+    /// How often the send was given back to be decided again.
+    rounds: u32,
     account_time: AccountTime,
     input: Option<KeptInput>,
 }
@@ -247,6 +254,17 @@ impl SendListWait {
         let refusal = state.refusal.take();
         if let Some(refusal) = refusal.filter(|_| needs_list) {
             return Turn::Refused(refusal);
+        }
+        if needs_list && state.rounds > MAX_ROUNDS {
+            tracing::warn!(
+                rounds = state.rounds,
+                decided_under = ?state.list,
+                installed = ?check.list_id(),
+                "the checks of the model list keep contradicting each other; the send is refused",
+            );
+            return Turn::Refused(RunError::WaitingCantHelp(
+                "the checks of the model list keep contradicting each other".into(),
+            ));
         }
         let place = state.place.as_ref().map(|place| place.number);
         if self.line().is_next(place) && (!needs_list || check.permitted_for().is_some()) {
@@ -314,6 +332,7 @@ impl SendListWait {
         let mut state = self.0.state.lock().unwrap();
         state.needs_list = true;
         state.undecided = true;
+        state.rounds += 1;
     }
 
     /// A send that didn't have to wait has no place, and nobody was before it.

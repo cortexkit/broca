@@ -54,6 +54,7 @@ const VAULT_ROUTE_OPEN_MAX_INTERVAL: std::time::Duration = std::time::Duration::
 
 /// Refresh may contact an upstream OAuth endpoint; it is not a ten-second local control RPC.
 const VAULT_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const OWN_RECORD_STATE_CAPABILITY: &str = "own-record-state/v1";
 
 /// Slack on top of the backstop in `resolve_route`, past the readiness deadline plus one
 /// [`ROUTE_OPEN_ATTEMPT_TIMEOUT`]. The retry loop can start its last attempt AT the readiness
@@ -799,6 +800,44 @@ fn decode_list_scoped_reply(body: &serde_json::Value) -> Result<ScopedList, Vaul
     }
 }
 
+/// A vault's answer about a record owned by the requesting module, without exposing its value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnRecordState {
+    Absent,
+    Available,
+    NoPermission,
+    Retired,
+    Unreadable,
+}
+
+fn decode_own_record_state(body: serde_json::Value) -> Result<OwnRecordState, VaultError> {
+    #[derive(Deserialize)]
+    struct Response {
+        result: Outcome,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Outcome {
+        AppError { error: ReadError },
+        State { state: String },
+    }
+
+    let response: Response = serde_json::from_value(body).map_err(|_| {
+        VaultError::Protocol("invalid credential.own_record_state result".to_owned())
+    })?;
+    match response.result {
+        Outcome::AppError { error } => Err(error.into_error()),
+        Outcome::State { state } => Ok(match state.as_str() {
+            "absent" => OwnRecordState::Absent,
+            "available" => OwnRecordState::Available,
+            "retired" => OwnRecordState::Retired,
+            "unreadable" => OwnRecordState::Unreadable,
+            _ => OwnRecordState::NoPermission,
+        }),
+    }
+}
+
 /// A consumer of the credential vault over a subc management route. Holds a route handle
 /// bound to the credentials module's management surface; `get` issues `credential.get` on
 /// it. Cheap to keep alive for the process — credentials are HANDLE-keyed, not
@@ -817,6 +856,10 @@ trait VaultConnection: Send + Sync {
         None
     }
     async fn catalog_contains(&self, module_id: &str) -> Result<bool, ConnError>;
+
+    async fn catalog_provides(&self, _module_id: &str, _capability: &str) -> bool {
+        false
+    }
 
     /// Open the vault's management route, retrying a temporary refusal until `retry` runs out.
     async fn route_open_management(
@@ -871,6 +914,12 @@ impl VaultConnection for SubcConnection {
             .map(|modules| modules.iter().any(|module| module.module_id == module_id))
     }
 
+    async fn catalog_provides(&self, module_id: &str, capability: &str) -> bool {
+        self.catalog_list()
+            .await
+            .is_ok_and(|modules| catalog_advertises(&modules, module_id, capability))
+    }
+
     async fn route_open_management(
         &self,
         module_id: &str,
@@ -915,6 +964,17 @@ impl VaultConnection for SubcConnection {
     ) -> Result<crate::connection::SubscribeStream, ConnError> {
         SubcConnection::subscribe(self, route, body).await
     }
+}
+
+fn catalog_advertises(
+    modules: &[subc_control::CatalogEntry],
+    module_id: &str,
+    capability: &str,
+) -> bool {
+    modules.iter().any(|module| {
+        module.module_id == module_id
+            && crate::provider_catalog::catalog_entry_provides(module, capability)
+    })
 }
 
 /// How often [`VaultClient::unlocked`] looks whether its route has ended.
@@ -1388,6 +1448,30 @@ impl VaultClient {
         decode_list_scoped_reply(&decode_reply_json(&reply)?)
     }
 
+    /// Ask about one owned credential. Call only when the vault advertises `own-record-state/v1`.
+    pub async fn own_record_state(
+        &self,
+        credential_id: &str,
+    ) -> Result<OwnRecordState, VaultError> {
+        self.require_consumer_identity(credential_id)?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "method": "credential.own_record_state",
+            "params": {"credential_id": credential_id},
+        }))
+        .map_err(|_| VaultError::Protocol("could not encode credential.own_record_state".into()))?;
+        let reply = self
+            .route_request_with_effect(body, VaultRequestEffect::ReadOnly)
+            .await?;
+        decode_own_record_state(decode_reply_json(&reply)?)
+    }
+
+    /// Old vaults do not advertise authoritative absence; neither does a failed catalog lookup.
+    pub async fn supports_own_record_state(&self) -> bool {
+        self.conn
+            .catalog_provides(&self.module_id, OWN_RECORD_STATE_CAPABILITY)
+            .await
+    }
+
     /// Resolves when a vault that answered [`VaultError::VaultLocked`] may be open. A locked vault
     /// keeps the route it refuses requests on, and closes every route the moment it opens, so this
     /// waits for the end of the cached route. The notice can get lost, so a caller keeps a timer
@@ -1503,7 +1587,9 @@ fn map_conn_err(e: ConnError) -> VaultError {
         }
         ConnError::Transport(m) => VaultError::Transport(m),
         ConnError::Protocol(m) => VaultError::Protocol(m),
-        error @ ConnError::StreamLagged { .. } => VaultError::Transport(error.to_string()),
+        error @ (ConnError::StreamLagged { .. } | ConnError::ToolCallCancelled) => {
+            VaultError::Transport(error.to_string())
+        }
         ConnError::StaleRouteHandle(handle) => VaultError::Transport(format!(
             "vault route handle became stale (channel {}, epoch {})",
             handle.channel, handle.epoch
@@ -4254,6 +4340,92 @@ mod tests {
             Err(VaultError::NoConsumerIdentity { .. })
         ));
         assert_eq!(anonymous_conn.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn own_record_state_replays_recorded_requests_and_replies() {
+        use OwnRecordState::*;
+        let expected = [
+            ("absent", Ok(Absent)),
+            ("retired", Ok(Retired)),
+            ("unreadable", Ok(Unreadable)),
+            ("no_permission", Ok(NoPermission)),
+            ("available", Ok(Available)),
+            ("foreign_name", Err(VaultError::NotFound)),
+        ];
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/own-record-state-v1/samples.json"
+        ))
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), expected.len());
+        let conn = status_connection(cases.iter().map(|case| Ok(case["reply"].clone())).collect());
+        let client = supervised_client(conn.clone());
+        for (case, (name, expected)) in cases.iter().zip(expected) {
+            assert_eq!(case["name"], name);
+            let id = case["request"]["params"]["credential_id"].as_str().unwrap();
+            assert_eq!(client.own_record_state(id).await, expected, "{name}");
+        }
+        assert_eq!(
+            sent_bodies(&conn),
+            cases
+                .iter()
+                .map(|case| case["request"].clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn own_record_state_capability_comes_from_the_vault_catalog_entry() {
+        let mut entry: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/own-record-state-v1/catalog-entry.json"
+        ))
+        .unwrap();
+        // The recording includes only the fields used for capability discovery.
+        entry["roles"] = json!([]);
+        entry["control_ops"] = json!([]);
+        let modules = [serde_json::from_value(entry.clone()).unwrap()];
+        let advertises = |modules, id| catalog_advertises(modules, id, OWN_RECORD_STATE_CAPABILITY);
+        assert!(advertises(&modules, "claustrum"));
+        assert!(!advertises(&modules, "some-other-vault"));
+        entry["capabilities"]["provides"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|provided| provided != OWN_RECORD_STATE_CAPABILITY);
+        assert!(!advertises(
+            &[serde_json::from_value(entry).unwrap()],
+            "claustrum"
+        ));
+    }
+
+    #[test]
+    fn own_record_state_never_treats_unknown_states_or_transient_errors_as_absent() {
+        assert_eq!(
+            decode_own_record_state(json!({"result":{"state":"unfamiliar"}})),
+            Ok(OwnRecordState::NoPermission)
+        );
+        for (code, expected) in [
+            (
+                "store_error",
+                VaultError::Unavailable {
+                    code: "store_error".into(),
+                },
+            ),
+            (
+                "grant_revocations_pending",
+                VaultError::Unavailable {
+                    code: "grant_revocations_pending".into(),
+                },
+            ),
+            ("vault_locked", VaultError::VaultLocked),
+        ] {
+            assert_eq!(
+                decode_own_record_state(
+                    json!({"result":{"error":{"class":"transient","code":code}}})
+                ),
+                Err(expected)
+            );
+        }
     }
 
     /// The request body serializes to the exact wire shape, omitting absent optionals.

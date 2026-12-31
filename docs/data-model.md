@@ -78,6 +78,11 @@ builds that don't know `record-fields/v21`, and `ck upgrade --undo` refuses rele
 and reads the format, so rollback to it stays allowed. The SQLite databases have no floor here, because
 `ck` copies them before an upgrade that changes their schema number.
 
+If Undo would replace the active chats, the stopped command stages the return and answers
+`undone` with `pending_start: true`. The active chats remain in place until the next registered
+start saves their accepted sends and finishes the exchange. If no active chats have to leave,
+Undo can finish while stopped and omits `pending_start`.
+
 A store replacement (Place or Undo) raises `restore-sends/v1` before committing the exchange.
 It is a root-wide requirement, even if the installed store is empty. The pointer in
 `restore-sends.json` dates the exchange with `exchanged_at_ms`. Under the state lock, before opening

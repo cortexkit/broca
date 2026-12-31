@@ -330,6 +330,7 @@ async fn hooks_that_changed_while_a_send_waits_are_asked_about_it() {
                 manifest: Box::new(next.clone()),
                 refetch: Vec::new(),
                 system_note: None,
+                model_change: Default::default(),
                 reply,
             };
             assert!(pair.commands.send(refresh).is_ok());

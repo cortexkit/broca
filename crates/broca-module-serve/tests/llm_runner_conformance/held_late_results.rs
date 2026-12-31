@@ -52,7 +52,10 @@ pub(super) struct FeedState {
     yield_sequence: u64,
     staged_steers: HashMap<(String, String), u64>,
     yield_answers: HashMap<String, u64>,
-    withdrawals: Vec<Value>,
+    /// Withdrawals paired with the session on their actual provider bind.
+    withdrawals: Vec<(String, Value)>,
+    withdrawal_received: Arc<Notify>,
+    withdraw_without_reason_sessions: BTreeSet<String>,
     /// The catalog declares `late_results` and `tool-result/v1`, and calls in `hold` are held.
     enabled: bool,
     /// Arguments (as JSON text) of the calls the provider holds.
@@ -245,10 +248,12 @@ pub(super) async fn answer_waiting_yield(
         }
         let block_answer = *feed.yield_arguments.get(arguments)?;
         let blocked = block_answer.then(|| gate.clone().expect("blocked yield has a release gate"));
-        let key = request["call_key"]
-            .as_str()
-            .expect("yieldable call is keyed")
-            .to_owned();
+        let Some(key) = request["call_key"].as_str().map(str::to_owned) else {
+            return Some(subc_client_rs::HandlerOutcome::Error {
+                code: "fixture_call_key_missing".into(),
+                message: "the scripted yield fixture received an unkeyed call".into(),
+            });
+        };
         feed.held_keys.insert(arguments.to_owned(), key.clone());
         let (sender, requested) = tokio::sync::oneshot::channel();
         assert!(feed
@@ -473,9 +478,58 @@ pub(super) fn cut_wire_reply(shared: &Shared, arguments: &str) -> bool {
         .contains(arguments)
 }
 
-/// Serve `late_results` and `late_results.ack`; `None` for any other request.
+pub(super) fn reject_withdraw_reason(shared: &Shared, session: &str) {
+    shared
+        .held_feed
+        .lock()
+        .unwrap()
+        .withdraw_without_reason_sessions
+        .insert(session.into());
+}
+
+/// Stop seals the run without waiting for the provider. For a cancelled held fixture, wait
+/// for a request on the bound session before reading the evidence. The conformance test still
+/// checks the withdrawal's key, reason and count.
+pub(super) async fn await_cancelled_hold_withdrawal(
+    shared: &Shared,
+    session: &str,
+    arguments: &Value,
+) -> Result<(), HarnessError> {
+    let received = {
+        let feed = shared.held_feed.lock().unwrap();
+        if !feed.hold.contains(&arguments.to_string()) {
+            return Ok(());
+        }
+        feed.withdrawal_received.clone()
+    };
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        loop {
+            let arrival = received.notified();
+            if shared
+                .held_feed
+                .lock()
+                .unwrap()
+                .withdrawals
+                .iter()
+                .any(|(bound_session, _)| bound_session == session)
+            {
+                break;
+            }
+            arrival.await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        HarnessError::new(format!(
+            "no tool.withdraw reached the provider for {session}"
+        ))
+    })
+}
+
+/// Serve the late-results feed and withdrawal operations; `None` for other requests.
 pub(super) async fn serve_feed(
     shared: &Shared,
+    session: &str,
     request: &Value,
 ) -> Option<subc_client_rs::HandlerOutcome> {
     match request["name"].as_str()? {
@@ -484,12 +538,24 @@ pub(super) async fn serve_feed(
                 request.get("call_key").is_none(),
                 "withdraw has no key of its own"
             );
-            shared
-                .held_feed
-                .lock()
-                .unwrap()
-                .withdrawals
-                .push(request.clone());
+            let mut feed = shared.held_feed.lock().unwrap();
+            feed.withdrawals.push((session.to_owned(), request.clone()));
+            feed.withdrawal_received.notify_waiters();
+            if feed.withdraw_without_reason_sessions.contains(session)
+                && request["arguments"].get("reason").is_some()
+            {
+                let refusal = cortexkit_role_tool_provider::errors::invalid_request(
+                    "arguments.reason",
+                    "this provider does not accept a withdrawal reason",
+                );
+                return Some(subc_client_rs::HandlerOutcome::ErrorWithDetail {
+                    code: refusal.code,
+                    message: refusal.message,
+                    detail: refusal
+                        .detail
+                        .expect("invalid_request names the refused field"),
+                });
+            }
             Some(subc_client_rs::HandlerOutcome::Response(
                 br#"{"answer":"withdrawn"}"#.to_vec(),
             ))
@@ -544,6 +610,42 @@ pub(super) async fn serve_feed(
         }
         _ => None,
     }
+}
+
+#[tokio::test]
+async fn withdraw_observer_keeps_every_request_on_the_bound_session() {
+    use subc_client_rs::HandlerOutcome::{ErrorWithDetail, Response};
+
+    let shared = Shared::default();
+    let arguments = json!({"nonce":"call"});
+    let reasoned = json!({"name":"tool.withdraw", "arguments": {
+        "call_key":"lineage:6", "reason":"person_stopped"
+    }});
+    let retry = json!({"name":"tool.withdraw", "arguments":{"call_key":"lineage:6"}});
+    let other_key = json!({"name":"tool.withdraw", "arguments":{"call_key":"lineage:7"}});
+    install_held_reply(&shared, "old-provider", &arguments, "running");
+    reject_withdraw_reason(&shared, "old-provider");
+    let receipt = await_cancelled_hold_withdrawal(&shared, "old-provider", &arguments);
+    tokio::pin!(receipt);
+    assert!(futures::poll!(receipt.as_mut()).is_pending());
+    assert!(matches!(
+        serve_feed(&shared, "old-provider", &reasoned).await,
+        Some(ErrorWithDetail { code, detail, .. })
+            if code == "invalid_request" && detail["field"] == "arguments.reason"
+    ));
+    for (session, request) in [
+        ("old-provider", &retry),
+        ("old-provider", &other_key),
+        ("new-provider", &reasoned),
+    ] {
+        assert!(matches!(
+            serve_feed(&shared, session, request).await,
+            Some(Response(body)) if body == br#"{"answer":"withdrawn"}"#
+        ));
+    }
+    receipt.await.unwrap();
+    let observed = yields_seen(&shared, "old-provider", &arguments, "send");
+    assert_eq!(observed.withdraw_requests, [reasoned, retry, other_key]);
 }
 
 /// Whether the real-daemon prerequisites are here; a missing one fails under
@@ -742,6 +844,10 @@ impl HeldCase {
     /// content. With `completes`, the run also finished the turn: the result precedes its batch's
     /// commit and the model's next request carries it.
     async fn assert_delivered_once(&self, live: &Live, completes: bool) {
+        self.assert_terminal_once(live, completes, true).await;
+    }
+
+    async fn assert_terminal_once(&self, live: &Live, completes: bool, accepted: bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let acks = self.subject.shared.held_feed.lock().unwrap().acks.clone();
@@ -808,12 +914,17 @@ impl HeldCase {
                 _ => None,
             })
             .expect("the late result is stored");
-        assert!(
-            serde_json::to_string(result)
-                .unwrap()
-                .contains(&self.late_text()),
-            "the terminal is the late result: {result:?}"
-        );
+        let terminal = serde_json::to_value(result).unwrap();
+        assert_eq!(terminal.to_string().contains(&self.late_text()), accepted);
+        if !accepted {
+            assert_eq!(
+                outcome.outcome,
+                broca_session_store::record::CallOutcome::Unknown
+            );
+            assert_eq!(outcome.reason.as_deref(), Some("outcome_unknown"));
+            assert_eq!(terminal["output"]["code"], "outcome_unknown", "{terminal}");
+            assert!(terminal.to_string().contains("may have run"));
+        }
         assert_eq!(
             self.subject.tool_invocations(&self.call.arguments).await,
             1,
@@ -842,7 +953,10 @@ impl HeldCase {
                 .expect("the held batch commits");
             assert!(at < committed_at, "the result precedes its batch's commit");
             assert_eq!(requests.len(), 2, "one request before the hold, one after");
-            assert!(text.contains(&self.late_text()), "{text}");
+            assert_eq!(text.contains(&self.late_text()), accepted, "{text}");
+            if !accepted {
+                assert!(text.contains("may have run"), "{text}");
+            }
         }
     }
 
@@ -1143,6 +1257,95 @@ async fn a_kill_between_the_pause_and_the_pull_still_delivers_once() {
     case.finish();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_sent_under_a_newer_scope_takes_its_own_reply_after_a_restart() {
+    restored_reply("held-newer", false, 3, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_reply_rebuilt_from_the_run_accepts_the_intermediate_epoch() {
+    restored_reply("held-rebuild", true, 3, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_reply_wrong_epoch_finishes_unknown_without_the_payload() {
+    restored_reply("held-mismatch", false, 5, false).await;
+}
+
+async fn restored_reply(name: &'static str, rebuild: bool, reply_epoch: u64, accepted: bool) {
+    if !rig_ready() {
+        return;
+    }
+    let case = HeldCase::new(name).await;
+    let subject = &case.subject;
+    let mut live = subject.spawn(&case.root).await.unwrap();
+    let (_, owner) = scope_fixture_stamps(PLAIN_SCOPE_REF);
+    let route = subject
+        .session_route(&live, case.session, &owner)
+        .await
+        .unwrap();
+    subject.hold_next_model_step(case.session).await.unwrap();
+    case.send_on(&route).await;
+    subject.await_model_step(case.session).await.unwrap();
+    let records = subject.records(&live, case.session).await;
+    let start = records
+        .iter()
+        .find_map(|r| match r {
+            Record::RunStart(s) => s.scope.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(start["scope_epoch"], 1);
+    let mut scopes = scope_fixture_records();
+    scopes[0]["scope_epoch"] = json!(3);
+    publish_scope_round(
+        &case.root.join("owner-scopes.json"),
+        &case.root.join("owner-scope-events.jsonl"),
+        &scopes,
+        2,
+    )
+    .await
+    .unwrap();
+    subject.release_model_step(case.session).await.unwrap();
+    let key = case.await_pause(&live).await;
+    let db = live.state_root.join("late-results.db");
+    drop(route);
+    assert!(live.kill_all());
+    drop(live);
+    {
+        let rows = broca_module::late_results_store::LateResultsStore::open(&db).unwrap();
+        let call = rows.registration(TOOL_MODULE, &key).unwrap().unwrap().call;
+        let scope = call.scope.unwrap();
+        assert_eq!(scope.owner.as_owner_string(), owner.principal);
+        assert_eq!(scope.scope_ref, PLAIN_SCOPE_REF);
+        assert_eq!(scope.scope_epoch, 3);
+        eprintln!("killed with run epoch 1, durable command epoch 3");
+    }
+    if rebuild {
+        std::fs::remove_file(db).unwrap();
+    }
+    std::fs::write(case.root.join("at-epoch-five"), b"5").unwrap();
+    let live = subject.restart(&case.root).await.unwrap();
+    let entry = LateEntry::new(
+        kinds::RESULT,
+        owner.principal,
+        PLAIN_SCOPE_REF,
+        reply_epoch,
+        "reserved:broca",
+        key,
+        "event-1",
+        1_761_220_000_000,
+    )
+    .with_result(json!({"content":[{"type":"text","text":case.late_text()}]}));
+    subject.shared.held_feed.lock().unwrap().publish(entry);
+    case.assert_terminal_once(&live, true, accepted).await;
+    eprintln!(
+        "restarted at epoch 5: one tool invocation, one terminal, one follow-up model request"
+    );
+    drop(live);
+    case.finish();
+}
+
 /// Killed after the late result was written as the call's terminal and before the provider saw
 /// the ack: the restarted daemon re-reads the entry, finds the call already answered, acks it as
 /// a no-op, and the result is never written twice.
@@ -1251,7 +1454,10 @@ async fn held_cancel_sends_one_real_withdraw_and_restart_does_not_repeat_it() {
     .expect("cancel reaches tool.withdraw");
     assert_eq!(
         case.subject.shared.held_feed.lock().unwrap().withdrawals,
-        [json!({"name": "tool.withdraw", "arguments": {"call_key": key}})]
+        [(
+            case.session.into(),
+            json!({"name": "tool.withdraw", "arguments": {"call_key": key}})
+        )]
     );
     // Receipt at the provider is not a durable reply at broca. Restart only after the
     // outbox committed completion; a lost reply is explicitly safe to withdraw again.
@@ -1402,7 +1608,8 @@ async fn named_sender_cancel_survives_real_kill_and_withdraws_without_redispatch
         .unwrap()
         .withdrawals
         .iter()
-        .all(|request| request == &json!({"name":"tool.withdraw","arguments":{"call_key":key}})));
+        .all(|(session, request)| session == case.session
+            && request == &json!({"name":"tool.withdraw","arguments":{"call_key":key}})));
     assert_eq!(case.subject.tool_invocations(&case.call.arguments).await, 1);
     assert_eq!(case.model_requests(), 1);
     assert_eq!(
@@ -1562,17 +1769,25 @@ async fn graceful_restart_yields_running_tool_and_resumes_same_run_once() {
         &case.call.arguments,
         false,
     );
+    // The call keeps running until the restart asks it to yield. The case's own held reply would
+    // answer it at once.
+    case.subject
+        .shared
+        .held_feed
+        .lock()
+        .unwrap()
+        .hold
+        .remove(&case.call.arguments.to_string());
     let live = case.subject.spawn(&case.root).await.unwrap();
     let route = case.send(&live).await;
     let key = await_held_reply(&case.subject.shared, &case.call.arguments)
         .await
         .unwrap();
-    assert!(!case
-        .subject
-        .records(&live, case.session)
-        .await
+    let early = case.subject.records(&live, case.session).await;
+    let early = early
         .iter()
-        .any(|record| matches!(record, Record::ToolHeld(_) | Record::RunEnd(_))));
+        .find(|record| matches!(record, Record::ToolHeld(_) | Record::RunEnd(_)));
+    assert!(early.is_none(), "the call still runs: {early:?}");
     let old_pid = supervised_broca_pid(&case.root).expect("broca child before restart");
     let cli = sibling_bin("ck-subc", "SUBC_CORE_BIN")
         .with_file_name(format!("ck{}", std::env::consts::EXE_SUFFIX));
@@ -1732,7 +1947,12 @@ pub(super) fn yields_seen(
     };
     let mut observation = cortexkit_role_llm_runner_conformance::CallYieldObservation::default();
     observation.yield_requests = of_call(&feed.yield_requests);
-    observation.withdraw_requests = of_call(&feed.withdrawals);
+    observation.withdraw_requests = feed
+        .withdrawals
+        .iter()
+        .filter(|(bound_session, _)| bound_session == session)
+        .map(|(_, request)| request.clone())
+        .collect();
     observation.steer_stored_sequence = feed
         .staged_steers
         .get(&(session.into(), send_id.into()))

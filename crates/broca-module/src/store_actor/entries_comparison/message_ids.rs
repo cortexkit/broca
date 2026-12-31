@@ -577,6 +577,7 @@ async fn streaming_side(shutdown: Option<Arc<Notify>>) -> (Side, Inbox, u64) {
             format!("synthetic-{label}"),
         ),
         dir,
+        keep_storage: false,
         registry: LineageRegistry::new(Arc::new(opener)),
         gate: None,
         provider,

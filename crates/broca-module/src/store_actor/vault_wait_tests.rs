@@ -14,6 +14,9 @@ use super::saved_reset_wait_tests::{
 use super::tests::{deployment, request, send_as, send_with, texts, triple, ADDR};
 use super::*;
 
+#[cfg(debug_assertions)]
+mod selected_turn;
+
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 /// When the wait ends of a send that the vault first refused at `START`.
@@ -65,11 +68,19 @@ async fn read(
 
 /// `session.send_status` of `run`'s send, as the wire answers it.
 async fn send_status(serving: &Serving, run: &str) -> Value {
+    send_status_as(serving, run, None).await
+}
+
+async fn send_status_as(
+    serving: &Serving,
+    run: &str,
+    principal: Option<broca_protocol::BindPrincipal>,
+) -> Value {
     use crate::store_reads::{StoreReadReply, StoreReadRequest};
     let request = StoreReadRequest::SendStatus {
         assigned: Some(RunId(run.into())),
         send_id: format!("key-{run}"),
-        principal: None,
+        principal,
         include_replaced: false,
         recheck_access: false,
     };
@@ -79,13 +90,16 @@ async fn send_status(serving: &Serving, run: &str) -> Value {
             submission_id,
             outcome,
             reason,
-        })) => serde_json::to_value(broca_wire::ordered_send_ended_reply(
+            cause,
+        })) => serde_json::to_value(broca_wire::ordered_send_ended_reply_with_cause(
             &submission_id,
             outcome,
             reason,
+            cause,
         ))
         .unwrap(),
-        _ => panic!("no status of {run}"),
+        StoreReadReply::SendStatus(Err(error)) => panic!("no status of {run}: {error}"),
+        _ => panic!("the receipt query returned another kind of reply"),
     }
 }
 
@@ -966,6 +980,7 @@ async fn a_start_whose_sync_comes_back_late_has_happened() {
         start_by: Some(crate::store_media::StartBy {
             bind: &BindIdentity::new("fixture-project", "fixture-harness", "fixture-session"),
             queued_start: None,
+            selected: None,
             submission: "sub-m1",
             latest_ms: DEADLINE,
             now_ms: &now,

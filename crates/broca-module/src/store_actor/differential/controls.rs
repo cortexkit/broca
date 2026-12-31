@@ -24,7 +24,10 @@ use super::super::tests::{self as store, LoopExecutor, Planes};
 use crate::actor::{LineageCmd, SendKey, SendOutcome, SendPlan};
 use crate::executor::RunKind;
 
+#[cfg(feature = "test-clock")]
+mod immediate_spending_tests;
 mod list_recheck;
+mod priority_replay;
 mod send_scopes;
 mod slow_hooks;
 mod stop_while_prepared;
@@ -1120,6 +1123,9 @@ async fn token_count_pages_and_notices_are_alike(cipher: broca_session_store::ke
         assert!(notice["token_family"].is_string());
         assert!(notice["conditions"]["system_tokens"].is_object());
         assert!(notice["conditions"]["tools_tokens"].is_object());
+        let model = &notice["conditions"]["model"];
+        assert_eq!(model["model"], "m");
+        assert!(model.get("service_tier").is_none());
     }
     if cipher == broca_session_store::keys::Cipher::None {
         if let Some(dir) = std::env::var_os("BROCA_TOKEN_SAMPLE_DIR") {

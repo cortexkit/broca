@@ -17,8 +17,10 @@ use super::super::super::evidence::{
     TransactionBinding, TreeKind, PREVIOUS_NAME, PRIVATE_PREFIX, RECEIPT_NAME, SENTINEL_NAME,
     TAKEN_BACK_NAME,
 };
-use super::super::super::handoff::{preflight_typed, Placement, ENTRY};
+use super::super::super::handoff::{Placement, ENTRY};
 use super::*;
+use crate::store_replacement::exchange::CheckedWriter;
+use crate::store_replacement::transaction_tests::receive_undo;
 
 pub(super) const RUN: &str = "fixture_undo";
 pub(super) const STOPPED: CheckError = CheckError::NotFinished;
@@ -45,8 +47,6 @@ pub(super) enum Forward {
 #[derive(Default)]
 pub(super) struct Run {
     pub answers: Cell<usize>,
-    pub callbacks: Cell<usize>,
-    pub callback_error: bool,
 }
 
 pub(super) struct Rig {
@@ -109,6 +109,9 @@ impl Rig {
             undo: self.undo.clone(),
             resolved_undo: self.undo.canonicalize().unwrap(),
             addresses: Vec::new(),
+            kept: Vec::new(),
+            replaced: Vec::new(),
+            reserved: Vec::new(),
             original_present: self.original != Original::Absent,
         };
         let mut journal = Journal {
@@ -154,6 +157,8 @@ impl Rig {
                 .sha256
         };
         let intent = ExchangeIntent {
+            closed_at_place: Vec::new(),
+            moved_at_place: Vec::new(),
             candidate: "candidate-1234".into(),
             candidate_digest: digest(&self.candidate()),
             old_digest: receipt
@@ -220,43 +225,20 @@ impl Rig {
         answer: CheckResult<RestoreRunReply>,
         hook: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
     ) -> CheckResult<()> {
-        self.attempt_mode(Mode::Immediate, run, call, answer, hook)
-            .await
-            .map(drop)
+        self.outcome(run, call, answer, hook).await.map(drop)
     }
 
-    pub async fn attempt_mode(
+    pub async fn outcome(
         &self,
-        mode: Mode,
         run: &Run,
         call: &Call,
         answer: CheckResult<RestoreRunReply>,
         hook: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
     ) -> CheckResult<UndoOutcome> {
-        with_answer(
-            mode,
-            call,
-            async |root: &Path,
-                   writer: CheckedWriter<'_>,
-                   direction,
-                   worked: &mut dyn FnMut(u64) -> CheckResult<()>| {
-                run.callbacks.set(run.callbacks.get() + 1);
-                assert_eq!(root, self.state);
-                assert_eq!(direction, ProjectionDirection::Reverted);
-                assert!(self.sentinel().is_file());
-                assert!(writer.open().unwrap().is_none());
-                assert!(!self.previous().exists());
-                if run.callback_error {
-                    return Err(UNKNOWN);
-                }
-                worked(1)
-            },
-            hook,
-            async || {
-                run.answers.set(run.answers.get() + 1);
-                answer
-            },
-        )
+        receive_undo(call, hook, async || {
+            run.answers.set(run.answers.get() + 1);
+            answer
+        })
         .await
     }
 
@@ -281,22 +263,6 @@ impl Rig {
             &mut |_| panic!("Undo must not permit a Start progress write"),
         )
         .await
-    }
-
-    pub fn place_again(&self, document: String) -> CheckResult<()> {
-        let mut reply = self.answer();
-        let step = reply.step.as_mut().unwrap();
-        step.phase = Phase::Place;
-        step.folder = Some(self.backup.clone());
-        step.document_sha256 = Some(document);
-        let call = Call {
-            kind: CallKind::TakeOver {
-                folder: self.backup.clone(),
-                replace: false,
-            },
-            ..self.call()
-        };
-        preflight_typed(&call, &reply).map(drop)
     }
 
     pub fn answer(&self) -> RestoreRunReply {

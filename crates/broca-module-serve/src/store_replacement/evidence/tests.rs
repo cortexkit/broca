@@ -73,6 +73,9 @@ impl Rig {
             undo: self.undo.clone(),
             resolved_undo: fs::canonicalize(&self.undo).unwrap(),
             addresses: vec![SessionAddr("ab".repeat(8))],
+            kept: Vec::new(),
+            replaced: Vec::new(),
+            reserved: Vec::new(),
             original_present,
         };
         let placement = serde_json::from_value(json!({
@@ -112,6 +115,8 @@ fn intent(original_present: bool) -> ExchangeIntent {
         candidate: "candidate".into(),
         candidate_digest: "c".repeat(64),
         old_digest: original_present.then(|| "d".repeat(64)),
+        closed_at_place: Vec::new(),
+        moved_at_place: Vec::new(),
         send_checkpoint: SendCheckpointSeal::fixture(),
         floors: RecordedFloors {
             features: ["test-feature".into()].into(),

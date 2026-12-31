@@ -1,3 +1,4 @@
+use super::super::fence_folder as folder;
 use super::*;
 use std::{cell::RefCell, rc::Rc};
 

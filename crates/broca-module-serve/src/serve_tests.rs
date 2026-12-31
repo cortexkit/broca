@@ -97,6 +97,7 @@ fn request_logs_for_filter(filter: &str) -> Vec<CapturedRequestLog> {
     use tracing_subscriber::prelude::*;
 
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(filter))
         .with(RequestLogCapture(events.clone()));
@@ -136,6 +137,7 @@ fn refused_session_send_logs_identity_code_and_class_without_error_text() {
     use tracing_subscriber::prelude::*;
 
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("info,session.send=info"))
         .with(RequestLogCapture(events.clone()));
@@ -225,6 +227,7 @@ fn refused_session_send_names_the_refused_field_without_the_message() {
     use tracing_subscriber::prelude::*;
 
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("info,session.send=info"))
         .with(RequestLogCapture(events.clone()));
@@ -382,6 +385,7 @@ async fn import_log_request(
     let handler = Arc::new(ImportLogHandler);
     let (writer, mut frames) = broca_diagnostics::channel(4, Arc::default());
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(
             "info,session.import=info",
@@ -633,6 +637,7 @@ async fn management_request_logs_refusal_code() {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("requests=debug"))
         .with(RequestLogCapture(events.clone()));
@@ -661,6 +666,7 @@ async fn slow_management_request_warns_at_default_level() {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("info"))
         .with(RequestLogCapture(events.clone()));
@@ -689,6 +695,7 @@ async fn slow_media_request_logs_phase_timings_without_parameters() {
     use tracing_subscriber::prelude::*;
 
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("info"))
         .with(RequestLogCapture(events.clone()));
@@ -722,6 +729,7 @@ async fn panicked_management_request_logs_the_wire_refusal_code() {
         panic!("private handler state");
     }
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("requests=debug"))
         .with(RequestLogCapture(events.clone()));
@@ -754,6 +762,7 @@ async fn panicked_management_request_logs_the_wire_refusal_code() {
 fn management_request_over_two_seconds_warns_with_the_fixed_message_and_fields() {
     use tracing_subscriber::prelude::*;
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("requests=debug"))
         .with(RequestLogCapture(events.clone()));
@@ -783,6 +792,7 @@ fn management_request_over_two_seconds_warns_with_the_fixed_message_and_fields()
 fn management_request_at_two_seconds_remains_debug() {
     use tracing_subscriber::prelude::*;
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("requests=debug"))
         .with(RequestLogCapture(events.clone()));
@@ -802,6 +812,7 @@ async fn cancelled_subscription_logs(
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
     let events = Arc::new(Mutex::new(Vec::new()));
+    broca_test_support::keep_log_interest();
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new(filter))
         .with(RequestLogCapture(events.clone()));
@@ -1696,6 +1707,7 @@ async fn ended_ordered_send_retries_are_successful_terminal_replies() {
                 submission_id: "sub-note".into(),
                 outcome,
                 reason: None,
+                cause: None,
             },
         )
         .await
@@ -2542,6 +2554,55 @@ async fn unfinished_restore_reports_health_and_refuses_before_address_lookup() {
     }
 }
 
+/// A withdrawn list can't be renewed either, so without its own reason the person would read that
+/// chats go on with the last one.
+#[tokio::test]
+async fn health_says_that_a_withdrawn_model_list_stops_the_chats() {
+    struct NoModels;
+    impl crate::system_one::BatchCatalog for NoModels {
+        fn row(&self, _: &str) -> Option<broca_catalog::ModelBatchRow> {
+            None
+        }
+    }
+
+    let dir = broca_test_support::scratch_root().join(format!(
+        "health-withdrawn-model-list-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let trust = crate::catalog_trust::CatalogTrustReader::with_test_source(&dir, || {
+        panic!("a health answer asks nobody")
+    });
+    let system = crate::system_one::SystemOne::new(
+        None,
+        "health",
+        Arc::new(NoModels),
+        vec![],
+        crate::system_one::Config::default(),
+        Arc::default(),
+    )
+    .with_catalog_trust(trust.clone());
+    let (mut ingress, _store, _release) = held_bind_registry();
+    ingress.routes.system_one = Some(Arc::new(system));
+    for withdrawn in [false, true] {
+        if withdrawn {
+            trust.note_withdrawal();
+        }
+        let body = serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap();
+        ingress
+            .frame(Frame::build(FrameType::Request, control_flags(), 0, 0, 20, body).unwrap())
+            .await;
+        let reply = next_written(&mut ingress.written).await;
+        let health: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        let shown = health["summary"] == health_reasons::MODEL_LIST_WITHDRAWN;
+        assert_eq!(shown, withdrawn, "{health}");
+        let noted = health["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("model catalog withdrawn"));
+        assert_eq!(noted, withdrawn, "{health}");
+    }
+}
+
 #[tokio::test]
 async fn pending_generation_goodbye_preserves_published_route_and_stream() {
     let (mut ingress, store, release) = held_bind_registry();
@@ -3222,6 +3283,8 @@ async fn pending_bind_goodbye_cannot_publish_a_late_ack() {
                 principal: None,
                 reader_principal: None,
                 scope: broca_protocol::SendScope::Unstamped,
+                ended_link: None,
+                billed_to_parent: false,
                 stamped_project: None,
                 consumer_format: Default::default(),
                 call_mode: None,
@@ -3811,6 +3874,9 @@ mod media_turn {
 
 #[path = "serve_harness_freeze_tests.rs"]
 mod harness_freeze;
+
+#[path = "serve_spending_wait_tests.rs"]
+mod spending_wait;
 
 struct RetractPrincipalProbe;
 

@@ -25,6 +25,8 @@ use broca_records::floor::{
 use std::any::TypeId;
 use std::collections::BTreeSet;
 
+const V39: &str = broca_records::floor::MODEL_CHANGE_FEATURE;
+
 mod selected_turn;
 
 use broca_records::floor::PREPAID_REFUSAL_FEATURE as V30;
@@ -88,7 +90,7 @@ const MESSAGES: &[MessageCoverage] = &[
     message::<record::Pause>(&[(6, "spend_limit", V6), (7, "routing_admission", V13)]),
     message::<record::Resumed>(&[(8, "terminal_batch", V37)]),
     message::<record::ConfigRefrozen>(&[(5, "context_limit", V11)]),
-    message::<record::HarnessHeldResult>(&[(8, "hooked", V19)]),
+    message::<record::HarnessHeldResult>(&[(8, "hooked", V19), (9, "media", V24)]),
     message::<record::HarnessExported>(&[(2, "receipt", V18)]),
     message::<crate::fold::operations::HarnessFreeze>(&[(3, "exports", V18)]),
     message::<record::View>(&[
@@ -164,6 +166,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (38, "harness_freeze", V17),
         (39, "native_run", SEALED_IMPORT_FEATURE),
         (40, "hold", V24),
+        (41, "last_send_settings_seq", V39),
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
     message::<Owner>(&[(9, "billing_binding", V31), (10, "opening_agent_id", V34)]),
@@ -176,6 +179,8 @@ const MESSAGES: &[MessageCoverage] = &[
             "step_spend_question",
             broca_records::floor::STEP_SPEND_QUESTION_FEATURE,
         ),
+        (45, "model_transition", V39),
+        (46, "model_placement", V39),
     ]),
     message::<crate::fold::operations::Call>(&[
         (9, "wake_at_ms", V8),
@@ -186,6 +191,8 @@ const MESSAGES: &[MessageCoverage] = &[
         (17, "persistent_notes", V8),
         (18, "latest_deadline", V8),
         (19, "high_marks", SEALED_IMPORT_FEATURE),
+        (20, "episode_switch", V39),
+        (21, "copied_model_boundaries", V39),
     ]),
 ];
 
@@ -274,6 +281,7 @@ const KINDS: &[FloorRow] = &[
         "StepSpendQuestion",
         broca_records::floor::STEP_SPEND_QUESTION_FEATURE,
     ),
+    (124, "ModelChange", V39),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup

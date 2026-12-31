@@ -2167,11 +2167,16 @@ impl Rig {
     /// Every request routing received after its first `mark` other than `route.account_for`, as
     /// `(method, kind)`, once an unexpected report has had as long to arrive as `reports` waits
     /// for one. A run whose decision holds no routing admission must leave this empty.
+    /// What routing was told since `mark`. Asking what routing can do and which account to take
+    /// isn't telling it anything.
     async fn reported_since(&self, mark: usize) -> Vec<(String, String)> {
         tokio::time::sleep(Duration::from_millis(300)).await;
         self.routing.requests.lock().unwrap()[mark..]
             .iter()
-            .filter(|request| request["method"] != "route.account_for")
+            .filter(|request| {
+                !["route.account_for", "role.describe"]
+                    .contains(&request["method"].as_str().unwrap())
+            })
             .map(|request| {
                 (
                     request["method"].as_str().unwrap_or_default().to_string(),
@@ -3501,6 +3506,7 @@ async fn routing_hold_forms_preserve_end_times_without_writing() {
             .iter()
             .skip(asked_before)
             .map(|request| request["method"].as_str().unwrap().to_owned())
+            .filter(|method| method != "role.describe")
             .collect();
         assert_eq!(methods, ["route.account_for"]);
         assert!(rig.vault.scoped_reads().is_empty());

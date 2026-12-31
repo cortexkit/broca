@@ -3,8 +3,13 @@
 use super::*;
 use crate::held_slots::{HeldIntake, HeldIntakeDecision};
 use broca_core::clock::{sleep_until, SleepAwareInstant};
-use broca_session_store::fold::operations::{Resolution, Run};
+use broca_core::tool_plane::LateResultRegistration;
+use broca_protocol::ToolCallId;
+use broca_session_store::fold::operations::{Call, Resolution, Run};
+use broca_session_store::record::ToolHeld;
 use tokio_util::sync::CancellationToken;
+
+pub(super) mod saving;
 
 pub(super) fn has_saved_held_result(run: &Run) -> bool {
     run.open_batch.as_ref().is_some_and(|batch| {
@@ -35,14 +40,14 @@ impl SavedHeldWake {
         }
     }
 
-    /// How many saved answers the parked run should be resumed for now. Thaw, fresh readiness or
-    /// an expired retry delay can take a saved answer without a provider wake. Before the first
-    /// readiness signal, admission stays parked.
+    /// How many saved answers the parked run should be resumed for now. Lifting a hold or freeze,
+    /// fresh readiness or an expired retry delay can take a saved answer without a provider wake.
+    /// Before the first readiness signal, admission stays parked.
     pub(super) fn due<B: SessionBackend + Send + Sync + 'static>(
         &mut self,
         actor: &StoreActor<B>,
     ) -> Option<usize> {
-        if actor.freeze_keeps_run() {
+        if actor.session_hold_on() || actor.freeze_keeps_run() {
             self.attempted = 0;
             self.clear_retry();
             return None;
@@ -153,6 +158,13 @@ impl SavedHeldWake {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    pub(super) fn session_hold_on(&self) -> bool {
+        self.session
+            .operations()
+            .session_hold()
+            .is_some_and(|hold| hold.on)
+    }
+
     pub(super) async fn accept_held_result(
         &mut self,
         entry: HeldIntake,
@@ -168,22 +180,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if registration.bind != self.key || self.session.poisoned() {
             return Err("the session actor cannot confirm the held call".into());
         }
-        let call = self.unfinished_run().and_then(|run| {
-            let batch = run.open_batch.as_ref()?;
-            let call = batch.calls.iter().find(|call| {
-                call.id == tool_call_id
-                    && call.intent
-                    && call.terminal.is_none()
-                    && call.key.as_deref() == Some(&registration.call_key)
-            })?;
-            let held = call.held_reply.as_ref().filter(|held| {
-                held.batch_id == batch.batch_id
-                    && held.tool_call_id == tool_call_id
-                    && held.call_key == registration.call_key
-                    && broca_protocol::same_module(&held.module, &registration.module)
-            })?;
-            Some((run, call, held))
-        });
+        let call = self.matching_held_call(&registration, &tool_call_id);
         let Some((run, call, held)) = call else {
             return crate::late_results_puller::confirmed_held_result(
                 &self.session,
@@ -222,62 +219,39 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let result = result
             .filter(|result| *result.tool_call_id() == tool_call_id)
             .ok_or("the feed entry did not map to the registered held call")?;
-        if kept {
-            if self.run.is_some() || !self.waiting_on_hold() {
-                return Err("the frozen held batch has not parked".into());
+        let sleeping = self.session_hold_on();
+        if (sleeping && self.run.is_none()) || (kept && !sleeping) {
+            if self.run.is_some()
+                || !super::recovery_decision::waits_on_hold(run, kept)
+                || (!sleeping && !self.waiting_on_hold())
+            {
+                return Err(if sleeping {
+                    "the held batch is not eligible to save an answer"
+                } else {
+                    "the frozen held batch has not parked"
+                }
+                .into());
             }
-            if result.has_files() {
+            if !sleeping && result.has_files() {
                 return Err(crate::held_slots::HELD_UNTIL_THAW.into());
             }
-            // Nothing is written before the hooks have answered: the record may leave with the chat
-            // for another harness, and what a hook takes out must not leave with it.
-            let run_id = run.run_id.clone();
-            let (batch_id, module) = (held.batch_id.clone(), held.module.clone());
-            let hooks = self.late_hooks(&registration.call_key).await?;
-            // A result of the runner's own needs no hook, but is marked all the same: nothing in it
-            // tells the thaw that no provider wrote it. An unknown outcome names itself.
-            let hooked = hooks.subscribed() && !result.is_outcome_unknown();
-            let unanswered = !result.answered_by_provider();
-            let settled = self
-                .while_serving_run(hooks.settle(result), mailbox, &mut Default::default())
-                .await?;
-            // A stop while the hooks were asked closes the call. The provider still has the entry.
-            if self.run.is_some() || !self.waiting_on_hold() {
-                return Err("the held call was closed while its hooks were asked".into());
+            let offer = saving::ParkedOffer {
+                slots,
+                registration,
+                tool_call_id,
+                event_id,
+                run_id: run.run_id.clone(),
+                batch_id: held.batch_id.clone(),
+                module: held.module.clone(),
+            };
+            if !self.waiting_on_hold() {
+                self.park_held().await;
             }
-            let record = Record::HarnessHeldResult(Arc::new(
-                broca_session_store::record::HarnessHeldResult {
-                    run_id,
-                    batch_id,
-                    tool_call_id: tool_call_id.clone(),
-                    module,
-                    call_key: registration.call_key.clone(),
-                    event_id,
-                    result: settled.result,
-                    hooked: hooked.then(|| broca_session_store::record::HookedHeldResult {
-                        reason: settled.reason,
-                        hooks: settled.hooks.map(|hooks| {
-                            serde_json::to_value(hooks)
-                                .expect("hook metadata serializes")
-                                .into()
-                        }),
-                        unanswered: unanswered.then_some(true),
-                    }),
-                },
-            ));
-            self.session
-                .require_saved_held_result()
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-            let saved = self.append_own(record).await;
-            if saved.is_ok() || self.session.poisoned() {
-                // Even if a failed sync is later recovered, an older live deposit must never
-                // take that record's place when the parked batch thaws.
-                slots.discard_deposit(&registration, &tool_call_id);
+            if self.session.poisoned() || !self.waiting_on_hold() {
+                return Err("the held batch has not parked durably".into());
             }
-            saved?;
-            slots.close_call_release(&registration.module, &registration.call_key);
-            return Ok(HeldIntakeDecision::Saved);
+            let answer = self.settle_parked_offer(&offer, result, mailbox).await?;
+            return self.save_parked_answer(offer, answer).await;
         }
         if self.run.is_none() && !matches!(run.resolution(), Resolution::ProviderHeld(_)) {
             return Err("the held batch is not eligible to resume".into());
@@ -292,6 +266,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.resume_held().await?;
         let cancel = self.run.as_ref().map(|active| active.cancel.clone());
         Ok(HeldIntakeDecision::WaitForTerminal { synced, cancel })
+    }
+
+    fn matching_held_call(
+        &self,
+        registration: &LateResultRegistration,
+        tool_call_id: &ToolCallId,
+    ) -> Option<(&Run, &Call, &ToolHeld)> {
+        let run = self.unfinished_run()?;
+        let batch = run.open_batch.as_ref()?;
+        let call = batch.calls.iter().find(|call| {
+            call.id == *tool_call_id
+                && call.intent
+                && call.terminal.is_none()
+                && call.key.as_deref() == Some(&registration.call_key)
+        })?;
+        let held = call.held_reply.as_ref().filter(|held| {
+            held.batch_id == batch.batch_id
+                && held.tool_call_id == *tool_call_id
+                && held.call_key == registration.call_key
+                && broca_protocol::same_module(&held.module, &registration.module)
+        })?;
+        Some((run, call, held))
     }
 
     /// Make the held pause durable before serving commands or attempting saved-result admission.
@@ -361,8 +357,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 })
     }
 
-    /// A saved result is its own wake once thawed. Neither a feed deposit nor a pending hold on
-    /// a sibling should decide whether we try this continuation.
+    /// A saved result is its own wake once the session hold and freeze are lifted. Neither a feed
+    /// deposit nor a provider-held sibling should decide whether we try this continuation.
     pub(super) fn saved_held_ready(&self) -> bool {
         self.ready_saved_held_count().is_some()
     }
@@ -371,6 +367,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.inert_run()
             || self.terminal_held()
             || self.run.is_some()
+            || self.session_hold_on()
             || self.freeze_keeps_run()
             || self.session.poisoned()
         {
@@ -426,7 +423,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(());
         }
         self.settle_ended_calls();
-        if self.freeze_keeps_run() && (self.run.is_none() || self.paused().is_some()) {
+        if self.freeze_keeps_run()
+            && (self.run.is_none() || (!self.session_hold_on() && self.paused().is_some()))
+        {
             // The held batch cannot sync the deposit until thaw. Leave the provider's entry
             // unacknowledged, without delaying other deliveries for this provider's feed.
             return Err("session_moving: the held run is frozen".into());
@@ -456,6 +455,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }) else {
             return Ok(());
         };
+        if self.session_hold_on() && !broca_session_loop::run::only_ends(run) {
+            // The live task did not take the deposit. Leave it unacknowledged so the feed can
+            // offer it again to the parked run, without resuming the run under the session hold.
+            return Ok(());
+        }
         let start = self.recovery_start(run)?;
         self.resume_run(start).await.map_err(String::from)
     }

@@ -12,6 +12,7 @@
 //! A registered module's readiness can change without a new generation, so a held reply's
 //! `ready` members may be old. Nothing broca reads from the catalog depends on them.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -20,7 +21,7 @@ use subc_control::{
     CatalogEntry, CatalogListReply, CatalogWatchRequest, CatalogWatchResponse, ClientControlRequest,
 };
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority, FLAG_SUBSCRIPTION};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{
     catalog_entry_is_present, control_flags, ConnError, ConnResult, ConnToken, PendingRegistration,
@@ -32,6 +33,13 @@ use crate::provider_catalog::ProviderCatalog;
 const WATCH_RETRY_FIRST: Duration = Duration::from_millis(500);
 /// The longest wait between attempts, reached when the daemon keeps refusing the watch.
 const WATCH_RETRY_MAX: Duration = Duration::from_secs(60);
+
+pub struct CatalogInstallation {
+    pub entries: Vec<CatalogEntry>,
+    pub installed: bool,
+    pub complete: Option<bool>,
+    pub instances: BTreeMap<String, String>,
+}
 
 /// A catalog generation on one authenticated socket. Two equal values name the same catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +68,7 @@ pub(super) struct CatalogMemo {
     /// One `catalog.list` read at a time, so callers that find the reply stale together share
     /// the next read instead of each sending one.
     read: tokio::sync::Mutex<()>,
+    changes: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -94,7 +103,10 @@ impl CatalogMemo {
     }
 
     fn pushed(&self, on: ConnToken, generation: u64) {
-        self.state.lock().unwrap().pushed = Some((on, generation));
+        let mut state = self.state.lock().unwrap();
+        if state.pushed.replace((on, generation)) != Some((on, generation)) {
+            self.changes.send_replace(());
+        }
     }
 
     /// The watch on `on` ended: its pushes say nothing about the catalog any more.
@@ -107,6 +119,11 @@ impl CatalogMemo {
 }
 
 impl SubcConnection {
+    /// Notifications are hints to refresh a listing, not installation evidence themselves.
+    pub fn catalog_changes(&self) -> watch::Receiver<()> {
+        self.shared.catalog.changes.subscribe()
+    }
+
     /// `catalog.list`: registered providers and their tools. On a connection that follows the
     /// catalog, the last reply while its generation is still current, shared rather than
     /// copied; otherwise read now.
@@ -135,9 +152,33 @@ impl SubcConnection {
         &self,
         capability: &str,
     ) -> ConnResult<(Vec<CatalogEntry>, bool, Option<bool>)> {
+        let roster = self.installation(capability, false).await?;
+        Ok((roster.entries, roster.installed, roster.complete))
+    }
+
+    /// Also keep process identities from the unfiltered listing, before catalog history can
+    /// supply declarations from a previous start. The catalog crate does not expose `instance`.
+    pub async fn catalog_installation_with_instances(
+        &self,
+        capability: &str,
+    ) -> ConnResult<CatalogInstallation> {
+        self.installation(capability, true).await
+    }
+
+    async fn installation(
+        &self,
+        capability: &str,
+        with_instances: bool,
+    ) -> ConnResult<CatalogInstallation> {
         let deadline = tokio::time::Instant::now() + super::RESPONSE_TIMEOUT;
         self.read_during_upgrade(deadline, "catalog.list", || async {
-            let (on, mut reply) = self.read_catalog_frame().await?;
+            let (on, frame) = self.request_catalog_frame().await?;
+            let mut reply = decode_listing(&frame.body)?;
+            let instances = if with_instances {
+                listed_instances(&frame.body)
+            } else {
+                BTreeMap::new()
+            };
             let mut unknown = false;
             let installed = reply.modules.iter().any(|entry| {
                 if entry.configured_enabled == Some(false) {
@@ -153,7 +194,12 @@ impl SubcConnection {
                 .catalog_complete
                 .map(|all| all && (installed || !unknown));
             self.observe_roster(on, &mut reply, true)?;
-            Ok((reply.modules, installed, complete))
+            Ok(CatalogInstallation {
+                entries: reply.modules,
+                installed,
+                complete,
+                instances,
+            })
         })
         .await
     }
@@ -326,6 +372,11 @@ impl SubcConnection {
     }
 
     async fn read_catalog_frame(&self) -> ConnResult<(ConnToken, CatalogListReply)> {
+        let (on, frame) = self.request_catalog_frame().await?;
+        Ok((on, decode_listing(&frame.body)?))
+    }
+
+    async fn request_catalog_frame(&self) -> ConnResult<(ConnToken, Frame)> {
         let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
             .map_err(|e| ConnError::Transport(e.to_string()))?;
         let corr = self.next_corr();
@@ -341,9 +392,7 @@ impl SubcConnection {
                 super::RESPONSE_TIMEOUT,
             )
             .await?;
-        let reply = serde_json::from_slice::<CatalogListReply>(&frame.body)
-            .map_err(|error| ConnError::Protocol(format!("decode catalog.list: {error}")))?;
-        Ok((runtime.conn, reply))
+        Ok((runtime.conn, frame))
     }
 
     /// The newest catalog read on the socket new requests go to now.
@@ -371,6 +420,52 @@ impl SubcConnection {
                 generation: generation.max(observed.generation),
             })
     }
+}
+
+fn decode_listing(bytes: &[u8]) -> ConnResult<CatalogListReply> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| ConnError::Protocol(format!("decode catalog.list: {error}")))
+}
+
+fn listed_instances(bytes: &[u8]) -> BTreeMap<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Roster {
+        modules: Vec<Module>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Module {
+        module_id: String,
+        instance: Option<serde_json::Value>,
+    }
+    let Ok(roster) = serde_json::from_slice::<Roster>(bytes) else {
+        return BTreeMap::new();
+    };
+    roster
+        .modules
+        .into_iter()
+        .filter_map(|row| {
+            let instance = row.instance?;
+            match instance {
+                serde_json::Value::String(ref id) if !id.is_empty() => {}
+                serde_json::Value::Number(_) => {}
+                _ => return None,
+            }
+            Some((row.module_id, instance.to_string()))
+        })
+        .collect()
+}
+
+#[test]
+fn spend_check_damaged_instance_identity_comes_from_the_current_raw_listing() {
+    let raw = br#"{"modules":[{"module_id":"tracker","instance":"one"},{"module_id":"missing"},{"module_id":"nonsense","instance":{}},{"module_id":"reuse","instance":12}]}"#;
+    assert_eq!(
+        listed_instances(raw),
+        BTreeMap::from([
+            ("tracker".into(), "\"one\"".into()),
+            ("reuse".into(), "12".into()),
+        ])
+    );
+    assert!(listed_instances(br#"{"modules":[{"module_id":"tracker"}]}"#).is_empty());
 }
 
 #[cfg(test)]

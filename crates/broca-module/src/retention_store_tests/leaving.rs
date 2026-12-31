@@ -570,6 +570,7 @@ async fn a_queued_note_without_a_run_of_its_own_does_not_hold_the_leave() {
                         submission_id,
                         outcome: "not_delivered",
                         reason: Some("session_moved"),
+                        ..
                     }) if submission_id == "sub-r2"
                 ),
                 "{ended:?}"

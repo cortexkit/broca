@@ -12,6 +12,8 @@
 //! by name. Restore is the operator's repair, run on one session while nothing else holds it:
 //! - **Kept.** When the session's head and everything it names are present and pass their
 //!   checks, nothing is written.
+//! - **Format protection.** The state root must list the formats in the recovered head
+//!   and its version number must cover them. Repairing just those files leaves the chat intact.
 //! - **A version.** Otherwise it checks the head, then every kept head version (see
 //!   `backend::HEAD_VERSION_KEEP_MS`) newest first, for the files the version's changes wrote:
 //!   its open log and checkpoint, its directory pages and sealed segments, its id index pages,
@@ -40,8 +42,8 @@ use std::{
 };
 
 use broca_records::floor::{
-    BILLING_BINDING_FEATURE, PREPAID_REFUSAL_FEATURE, ROUTING_ADMISSION_FEATURE,
-    STEP_SPEND_QUESTION_FEATURE,
+    BILLING_BINDING_FEATURE, KNOWN_FEATURES, MODEL_CHANGE_FEATURE, PREPAID_REFUSAL_FEATURE,
+    ROUTING_ADMISSION_FEATURE, SPEND_RESUME_FEATURE, STEP_SPEND_QUESTION_FEATURE,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -49,7 +51,7 @@ use super::{
     chain_base, log_bind, media,
     store_features::{
         record_has_routing_admission, record_has_step_spend_question, record_needs_prepaid_refusal,
-        state_has_step_spend_question, state_needs_prepaid_refusal,
+        state_has_model_change, state_has_step_spend_question, state_needs_prepaid_refusal,
     },
     Position, Session, SessionError,
 };
@@ -118,6 +120,9 @@ pub enum RestoreError {
     Backend(BackendError),
     /// The session is encrypted and the deployment key hasn't loaded.
     KeyUnavailable,
+    /// A kept head version was written by a newer program. It may be complete, and an older one
+    /// would lose the messages after it.
+    UnsupportedFormat,
     /// Restore wrote, and the session's head still isn't complete: what it lacks.
     StillLacking(String),
 }
@@ -369,6 +374,7 @@ fn named_by(record: &Record) -> Vec<Named> {
         Record::CompactionEnrolled(enrolled) => {
             named.push(Named::Enrollment(enrolled.overlay.clone()))
         }
+        Record::HarnessHeldResult(saved) => named.extend(named_by_saved_result(saved)),
         _ => {}
     }
     named
@@ -386,7 +392,16 @@ fn named_by_sealed(record: &Record, archive: bool) -> Vec<Named> {
     named
 }
 
-/// The files the operational state names: an import's and an enrollment's objects.
+// Restoring or moving the session requires these bytes even before a tool reply makes them
+// readable by digest.
+fn named_by_saved_result(
+    saved: &crate::record::HarnessHeldResult,
+) -> impl Iterator<Item = Named> + '_ {
+    media::result_objects(&saved.result, &saved.media)
+        .map(|(sha256, object)| Named::Medium { sha256, object })
+}
+
+/// The files named by the operational state, including answers still waiting to be placed.
 fn named_by_state(operations: &Operations) -> Vec<Named> {
     let mut named: Vec<Named> = operations
         .imported_ids
@@ -403,6 +418,12 @@ fn named_by_state(operations: &Operations) -> Vec<Named> {
     if let Some(opened) = &operations.owner.opened_plan {
         named.extend(opened.parts.iter().cloned().map(Named::Setup));
     }
+    if let Some(run) = &operations.run {
+        named.extend(run.replaced_setup().iter().cloned().map(Named::Setup));
+    }
+    named.extend(
+        super::store_features::saved_held_results(operations).flat_map(named_by_saved_result),
+    );
     named
 }
 
@@ -411,6 +432,13 @@ fn named_by_state(operations: &Operations) -> Vec<Named> {
 /// an import's id map.
 fn named_by_checkpoint(checkpoint: &Checkpoint) -> Vec<Named> {
     let mut named = named_by_state(&checkpoint.operational);
+    named.extend(
+        checkpoint
+            .conversation
+            .copied_model_boundaries
+            .iter()
+            .filter_map(|boundary| boundary.render_config.clone().map(Named::Setup)),
+    );
     named.extend(
         checkpoint
             .media
@@ -569,7 +597,8 @@ impl<B: SessionBackend> Objects<'_, B> {
 struct Complete {
     head: Head,
     key: DataKey,
-    retained_spending_formats: BTreeSet<&'static str>,
+    /// Formats that the kept records need and the head doesn't name.
+    missing_formats: BTreeSet<&'static str>,
     /// Its open log, as read: `None` for a head still creating its session, which names no log
     /// that must exist.
     log: Option<OpenLogRead>,
@@ -592,42 +621,57 @@ impl Complete {
             .map(|(_, what)| what.as_str())
     }
 
-    fn missing_spending_formats(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.retained_spending_formats
-            .iter()
-            .copied()
-            .filter(|name| !self.head.names(name))
-    }
-
-    fn requires_spending_formats(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [ROUTING_ADMISSION_FEATURE, STEP_SPEND_QUESTION_FEATURE]
-            .into_iter()
-            .filter(|name| self.retained_spending_formats.contains(name) || self.head.names(name))
-    }
-
-    fn add_formats(&mut self, names: &[&'static str]) {
+    /// The formats that the state root must list before this version is the chat's head. A
+    /// replacement protects the formats of all its chats together when it exchanges the stores, so
+    /// there only those of the spending records are checked for each chat.
+    fn required_formats(&self, mode: RestoreMode) -> Vec<&str> {
         self.head
             .features
-            .extend(names.iter().map(|name| (*name).to_owned()));
+            .iter()
+            .map(String::as_str)
+            .chain(self.missing_formats.iter().copied())
+            .filter(|name| mode == RestoreMode::Ordinary || RECORDED_FORMATS.contains(name))
+            .collect()
+    }
+
+    fn name_missing_formats(&mut self) {
+        let missing = self.missing_formats.iter().copied().map(str::to_owned);
+        self.head.features.extend(missing);
         self.head.features.sort_unstable();
     }
 
-    fn needs_spending_root_fence(&self, store: &LocalBackend) -> Result<bool, BackendError> {
-        for name in self.requires_spending_formats() {
-            if !store.has_feature(name)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    fn needs_format_repair(
+        &self,
+        store: &LocalBackend,
+        mode: RestoreMode,
+    ) -> Result<bool, BackendError> {
+        Ok(
+            !self.missing_formats.is_empty()
+                || !store.floor_covers(&self.required_formats(mode))?,
+        )
     }
 }
 
-fn note_spending_format(formats: &mut BTreeSet<&'static str>, record: &Record) {
+/// The formats that a backup can lack in a head although the log beside it has their records: it
+/// may have copied the head first.
+pub const RECORDED_FORMATS: [&str; 4] = [
+    MODEL_CHANGE_FEATURE,
+    ROUTING_ADMISSION_FEATURE,
+    SPEND_RESUME_FEATURE,
+    STEP_SPEND_QUESTION_FEATURE,
+];
+
+fn recorded_format(record: &Record) -> Option<&'static str> {
     if record_has_routing_admission(record) {
-        formats.insert(ROUTING_ADMISSION_FEATURE);
-    }
-    if record_has_step_spend_question(record) {
-        formats.insert(STEP_SPEND_QUESTION_FEATURE);
+        Some(ROUTING_ADMISSION_FEATURE)
+    } else if record_has_step_spend_question(record) {
+        Some(STEP_SPEND_QUESTION_FEATURE)
+    } else if matches!(record, Record::Resumed(resume) if resume.terminal_batch.is_some()) {
+        Some(SPEND_RESUME_FEATURE)
+    } else if matches!(record, Record::ModelChange(_)) {
+        Some(MODEL_CHANGE_FEATURE)
+    } else {
+        None
     }
 }
 
@@ -652,6 +696,16 @@ async fn check_version<B: SessionBackend>(
         }
         Err(error) => return Err(refused(format!("its head doesn't open: {error:?}"))),
     };
+    if head
+        .features
+        .iter()
+        .any(|name| !KNOWN_FEATURES.contains(&name.as_str()))
+    {
+        if !current {
+            return Err(Stop::Error(RestoreError::UnsupportedFormat));
+        }
+        return Err(refused("the backup needs an unsupported session format"));
+    }
     match head.residence {
         Residence::Local(()) => {}
         // A head still creating its session names a log its load creates, so nothing it names
@@ -660,7 +714,7 @@ async fn check_version<B: SessionBackend>(
             return Ok(Complete {
                 head,
                 key,
-                retained_spending_formats: BTreeSet::new(),
+                missing_formats: BTreeSet::new(),
                 log: None,
             })
         }
@@ -750,10 +804,21 @@ async fn check_version<B: SessionBackend>(
         key: &frame_key,
         fanout: FANOUT,
     };
-    let mut retained_spending_formats = BTreeSet::new();
-    if state_has_step_spend_question(&checkpoint.operational) {
-        retained_spending_formats.insert(STEP_SPEND_QUESTION_FEATURE);
-    }
+    // The backup may have copied the head before the log. Recover format names only
+    // from records the selected head keeps, never from a batch about to be discarded.
+    let mut missing_formats = BTreeSet::new();
+    let mut check_format = |format: Option<&'static str>| {
+        missing_formats.extend(format.filter(|name| !head.names(name)));
+    };
+    check_format(
+        state_has_step_spend_question(&checkpoint.operational)
+            .then_some(STEP_SPEND_QUESTION_FEATURE),
+    );
+    check_format(
+        (state_has_model_change(&checkpoint.operational)
+            || !checkpoint.conversation.copied_model_boundaries.is_empty())
+        .then_some(MODEL_CHANGE_FEATURE),
+    );
     for root in [&head.transcript_dir, &head.ledger_dir] {
         let entries = pages
             .entries_from(root.as_ref(), 0)
@@ -773,7 +838,7 @@ async fn check_version<B: SessionBackend>(
                     if prepaid_refusal_unfenced && record_needs_prepaid_refusal(record) {
                         return Err(unfenced_prepaid_refusal());
                     }
-                    note_spending_format(&mut retained_spending_formats, record);
+                    check_format(recorded_format(record));
                     let named = named_by_sealed(record, head.start.is_some());
                     if let Some(what) = objects.first_lacking(named).await? {
                         return Err(lacks(what));
@@ -825,12 +890,12 @@ async fn check_version<B: SessionBackend>(
         if prepaid_refusal_unfenced && record_needs_prepaid_refusal(record) {
             return Err(unfenced_prepaid_refusal());
         }
-        note_spending_format(&mut retained_spending_formats, record);
+        check_format(recorded_format(record));
     }
     Ok(Complete {
         head,
         key,
-        retained_spending_formats,
+        missing_formats,
         log: Some(OpenLogRead {
             id: open.change,
             end,
@@ -885,23 +950,23 @@ async fn check_local(
     staged: bool,
     mode: RestoreMode,
 ) -> Result<Option<Finding>, RestoreError> {
+    if store.restore_key_absent(addr).map_err(BackendError::from)? {
+        return Err(RestoreError::KeyUnavailable);
+    }
     let Some((bytes, version)) = store.read_stored_head(addr)? else {
         return Ok(Some(Finding::Refused("the session has no head".into())));
     };
     match check_version(store, addr, deployment, &bytes, (version, true), None, mode).await {
         Ok(complete) => {
-            if staged && complete.missing_spending_formats().next().is_some() {
+            if staged && !complete.missing_formats.is_empty() {
                 return Ok(Some(unfenced_export()));
             }
             if let Some(what) = complete.lacking() {
                 return Ok(Some(Finding::Lacks(what.into())));
             }
-            if !staged
-                && (complete.missing_spending_formats().next().is_some()
-                    || complete.needs_spending_root_fence(store)?)
-            {
+            if !staged && complete.needs_format_repair(store, mode)? {
                 return Ok(Some(Finding::Lacks(
-                    "format protection for a saved spending request".into(),
+                    "format protection for the restored chat".into(),
                 )));
             }
             Ok(None)
@@ -912,7 +977,7 @@ async fn check_local(
 }
 
 fn unfenced_export() -> Finding {
-    Finding::Refused("the pinned head lacks format protection for a saved spending request".into())
+    Finding::Refused("the pinned head lacks format protection for a spending record".into())
 }
 
 /// Captures stored bytes while the restore checker walks a pinned head's complete graph.
@@ -940,9 +1005,7 @@ pub(super) async fn reachable<B: SessionBackend>(
     )
     .await
     {
-        Ok(complete) if complete.missing_spending_formats().next().is_some() => {
-            Some(unfenced_export())
-        }
+        Ok(complete) if !complete.missing_formats.is_empty() => Some(unfenced_export()),
         Ok(complete) => complete.lacking().map(|what| Finding::Lacks(what.into())),
         Err(Stop::Found(finding)) => Some(finding),
         Err(Stop::Error(error)) => return Err(error),
@@ -1096,6 +1159,18 @@ async fn repair_floors(
     Ok((next_seq, history_version, could_lose_binding))
 }
 
+/// Makes the state root list `formats`. Updating the format floor can use a cached result from
+/// before the restore, so both of its files are read back before the protection counts.
+fn protect_formats(store: &LocalBackend, formats: &[&str]) -> Result<(), BackendError> {
+    store.require_features(formats)?;
+    if !store.floor_covers(formats)? {
+        return Err(BackendError::Corrupt(
+            "the restored chat's format protection was not installed",
+        ));
+    }
+    Ok(())
+}
+
 /// [`restore`], cutting a version's open log only with `cut_logs`. Without it a version whose
 /// open log names a file the backup lacks isn't complete: how restore would judge a backup if it
 /// could only choose a version, which the tests compare against.
@@ -1108,6 +1183,9 @@ async fn restore_with(
     mode: RestoreMode,
 ) -> Result<(Restored, Option<ReplacementEvidence>), RestoreError> {
     let replacement = mode == RestoreMode::Replacement;
+    if store.restore_key_absent(addr).map_err(BackendError::from)? {
+        return Err(RestoreError::KeyUnavailable);
+    }
     let Some((current_bytes, current)) = store.read_stored_head(addr)? else {
         return Ok((
             Restored::Refused {
@@ -1132,8 +1210,7 @@ async fn restore_with(
     .await
     {
         Ok(complete) if complete.lacking().is_none() => {
-            let needs_fence = complete.missing_spending_formats().next().is_some()
-                || complete.needs_spending_root_fence(store)?;
+            let needs_fence = complete.needs_format_repair(store, mode)?;
             if replacement {
                 // A backup can hold a version file newer than its published head. Look only at
                 // the numbers here: a healthy current head does not need any kept head's data.
@@ -1201,8 +1278,7 @@ async fn restore_with(
         return Ok((Restored::Unrecoverable { lacking }, None));
     };
     let (version, bytes, mut complete) = chosen;
-    let missing: Vec<_> = complete.missing_spending_formats().collect();
-    let reseal = !missing.is_empty();
+    let reseal = !complete.missing_formats.is_empty();
     let prefix = match &complete.log {
         Some(OpenLogRead {
             id,
@@ -1302,10 +1378,7 @@ async fn restore_with(
         if could_lose_binding {
             // Even a pre-binding head can be the newest complete one. Publish
             // the restriction in the same head that makes the old prefix live.
-            store.require_features(&[BILLING_BINDING_FEATURE])?;
-            if !store.has_feature(BILLING_BINDING_FEATURE)? {
-                return Err(BackendError::Corrupt("missing billing recovery format marker").into());
-            }
+            protect_formats(store, &[BILLING_BINDING_FEATURE])?;
             if !complete.head.names(BILLING_BINDING_FEATURE) {
                 complete
                     .head
@@ -1317,20 +1390,10 @@ async fn restore_with(
         }
         complete.head.history_identity = None;
     }
-    for name in complete.requires_spending_formats() {
-        // A readable marker may have been renamed without a successful directory sync.
-        store.require_features(&[name])?;
-        // A prior successful floor write may be cached, but restore must verify that
-        // the state root now contains the marker before publishing a repaired head.
-        if !store.has_feature(name)? {
-            return Err(BackendError::Corrupt(
-                "the saved spending request format marker was not installed",
-            )
-            .into());
-        }
-    }
+    // Before the head is replaced or history is cut.
+    protect_formats(store, &complete.required_formats(mode))?;
     if reseal {
-        complete.add_formats(&missing);
+        complete.name_missing_formats();
     }
     let written = if publish {
         // Commit the floor before truncating, so a failed restore cannot erase the only upper

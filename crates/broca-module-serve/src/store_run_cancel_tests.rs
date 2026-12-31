@@ -1,8 +1,8 @@
 /// Cancelling a parked sign-in pause releases its routing admission without renewing credentials.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parked_store_cancel_reports_the_routed_end_without_credentials_or_provider() {
-    use broca_module_serve::account_routing::RoutingClient;
     use broca_core::provider::StubProvider;
+    use broca_module_serve::account_routing::RoutingClient;
     use broca_session_loop::writer::Writer as _;
     use broca_session_store::record::{CancelPoint, CancelRequest, Record};
     use tokio_util::sync::CancellationToken;
@@ -18,7 +18,10 @@ async fn a_parked_store_cancel_reports_the_routed_end_without_credentials_or_pro
     let executor = executor_with_capturing_vault(&root, &daemon)
         .await
         .with_provider_overrides(runtime_overrides(&server.url))
-        .with_routing(Arc::new(RoutingClient::new(routing.clone(), Default::default())));
+        .with_routing(Arc::new(RoutingClient::new(
+            routing.clone(),
+            Default::default(),
+        )));
     assert!(executor
         .decide_auth("deepseek", None, true, Some(AuthMethod::ApiKey), None)
         .await
@@ -58,11 +61,14 @@ async fn a_parked_store_cancel_reports_the_routed_end_without_credentials_or_pro
     )]]);
     let control = broca_core::run::RunControl {
         admitted_context_limit: req.context_limit,
-        auth_selection: Some(serde_json::from_value(serde_json::json!({
-            "auth_method": "apikey",
-            "credential_id": "apikey:deepseek:main",
-            "account_decision": {"path": "routed", "admission_id": "parked-admission"},
-        })).unwrap()),
+        auth_selection: Some(
+            serde_json::from_value(serde_json::json!({
+                "auth_method": "apikey",
+                "credential_id": "apikey:deepseek:main",
+                "account_decision": {"path": "routed", "admission_id": "parked-admission"},
+            }))
+            .unwrap(),
+        ),
         ..Default::default()
     };
     let admission = broca_session_loop::admit::admission(
@@ -101,6 +107,7 @@ async fn a_parked_store_cancel_reports_the_routed_end_without_credentials_or_pro
             &[Record::CancelRequest(CancelRequest {
                 run_id: req.run_id.0.clone(),
                 at: CancelPoint::Now,
+                reason: None,
             })],
             true,
         )
@@ -162,7 +169,11 @@ async fn a_parked_store_cancel_reports_the_routed_end_without_credentials_or_pro
     })
     .await;
     let reports = routing.reports.lock().unwrap();
-    assert_eq!(reports.len(), 1, "expected one routing release: {reports:?}");
+    assert_eq!(
+        reports.len(),
+        1,
+        "expected one routing release: {reports:?}"
+    );
     assert_eq!(reports[0]["kind"], "run_finished");
     assert_eq!(reports[0]["admission_id"], "parked-admission");
     assert_eq!(reports[0]["run_id"], req.run_id.0);

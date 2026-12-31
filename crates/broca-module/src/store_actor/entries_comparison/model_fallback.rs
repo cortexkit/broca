@@ -45,6 +45,7 @@ pub(super) async fn session_falling_back(
         registry: LineageRegistry::new(Arc::new(opener)),
         key: BindIdentity::new(dir.join("project"), "model-fallback", "s1"),
         dir,
+        keep_storage: false,
         gate: None,
         provider,
         caller: Default::default(),

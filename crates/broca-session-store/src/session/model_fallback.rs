@@ -61,6 +61,22 @@ struct ScheduleReason {
 }
 
 impl ReplyFallbacks {
+    /// The operational fold is already at this step's settings, not the
+    /// original model recorded at the run's first step.
+    pub(super) fn note_in_fold(&mut self, seq: u64, record: &Record, operations: &Operations) {
+        if let Record::StepEnd(step) = record {
+            if let Some(start) = operations
+                .run
+                .as_ref()
+                .filter(|run| run.run_id == step.run_id && run.model_placement().is_some())
+                .and_then(|run| run.start.as_ref())
+            {
+                self.run = Some((start.run_id.clone(), start.model.clone()));
+            }
+        }
+        self.note(seq, record);
+    }
+
     pub(super) fn from_operations(operations: &Operations) -> Self {
         Self {
             run: operations

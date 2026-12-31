@@ -185,6 +185,16 @@ pub trait ProviderHeldLifecycle: Send + Sync {
         Ok(())
     }
 
+    /// Record a live withdrawal's final answer independently of the original request. Only a
+    /// final answer settles the withdrawal in the outbox; otherwise it can be attempted again.
+    async fn live_withdrawal_finished(
+        &self,
+        _module: &str,
+        _call_key: &str,
+        _answer: Option<serde_json::Value>,
+    ) {
+    }
+
     /// The batch has synced the end of a held call that it closed because the run's scope ended.
     /// Keep that its provider is to stop, and ask it to without waiting for its reply. The run's
     /// records don't show that a withdrawal is owed, as they do after a cancel, so only what is
@@ -432,7 +442,7 @@ pub struct DispatchSignals {
     /// ends with it (see [`ToolOpenGuard`]). It never makes an enqueued call count as unsent.
     deadline: Option<tokio::time::Instant>,
     steer_yields: Option<SteerYields>,
-    dispatched_at: Option<std::sync::Arc<std::sync::OnceLock<u64>>>,
+    observation: Option<std::sync::Arc<DispatchObservation>>,
     release_baseline: Option<u64>,
     call_step: Option<CallStepSource>,
 }
@@ -440,7 +450,33 @@ pub struct DispatchSignals {
 type CallStepSource =
     std::sync::Arc<dyn Fn() -> cortexkit_role_tool_provider::call::CallStep + Send + Sync>;
 
+#[derive(Clone, Default)]
+struct DispatchObservation {
+    dispatched_at: std::sync::OnceLock<u64>,
+    live_withdrawal: Option<LiveWithdrawalReport>,
+}
+
+#[derive(Clone)]
+pub struct LiveWithdrawalReport {
+    pub lifecycle: std::sync::Arc<dyn ProviderHeldLifecycle>,
+    pub module: String,
+    pub federated: bool,
+}
+
 impl DispatchSignals {
+    /// The reason for this run's immediate cancellation, if it is due to a person's Stop.
+    pub fn person_stop(&self) -> Option<&'static str> {
+        use cortexkit_role_tool_provider::withdraw::withdraw_reasons::PERSON_STOPPED;
+        (self
+            .cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            && self.steer_yields.as_ref().is_some_and(|state| {
+                state.0.borrow().cancel_reason.as_deref() == Some(PERSON_STOPPED)
+            }))
+        .then_some(PERSON_STOPPED)
+    }
+
     pub fn new(
         cancel: Option<&tokio_util::sync::CancellationToken>,
         stop: Option<&tokio_util::sync::CancellationToken>,
@@ -451,10 +487,22 @@ impl DispatchSignals {
             accepting_drain: None,
             deadline: None,
             steer_yields: None,
-            dispatched_at: None,
+            observation: None,
             release_baseline: None,
             call_step: None,
         }
+    }
+
+    pub fn with_live_withdrawal(mut self, report: Option<LiveWithdrawalReport>) -> Self {
+        if let Some(report) = report {
+            let observation = self.observation.get_or_insert_with(Default::default);
+            std::sync::Arc::make_mut(observation).live_withdrawal = Some(report);
+        }
+        self
+    }
+
+    pub fn live_withdrawal(&self) -> Option<LiveWithdrawalReport> {
+        self.observation.as_ref()?.live_withdrawal.clone()
     }
 
     /// Read the model position and its latest durable sibling results at enqueue.
@@ -471,7 +519,9 @@ impl DispatchSignals {
 
     /// A fresh observation for one attempt, rather than one shared by a batch's calls.
     pub fn observing_dispatch(mut self) -> Self {
-        self.dispatched_at = self.steer_yields.as_ref().map(|_| Default::default());
+        let report = self.live_withdrawal();
+        self.observation = self.steer_yields.as_ref().map(|_| Default::default());
+        self = self.with_live_withdrawal(report);
         self
     }
 
@@ -490,8 +540,8 @@ impl DispatchSignals {
         };
         let state = steers.0.borrow();
         let seen = state.count();
-        if let Some(at) = &self.dispatched_at {
-            let _ = at.set(seen);
+        if let Some(observation) = &self.observation {
+            let _ = observation.dispatched_at.set(seen);
         }
         (Some(seen), log.map(|log| state.live_waiters.register(log)))
     }
@@ -505,7 +555,7 @@ impl DispatchSignals {
 
     /// Recheck after the hold is durable, including steers during preparation and route open.
     pub fn steer_since_dispatch(&self) -> Option<SteerYield> {
-        let seen = self.dispatched_at.as_ref()?.get()?;
+        let seen = self.observation.as_ref()?.dispatched_at.get()?;
         let state = self.steer_yields.as_ref()?.0.borrow();
         (state.count() > self.yield_baseline(*seen)).then_some(state.reason)
     }
@@ -622,15 +672,24 @@ impl SteerYield {
     }
 }
 
-/// Per-run hand-back signal, advanced only after the triggering steer is durable.
+/// Per-run tool control facts. The hand-back count and cancel reason change only after the
+/// triggering steer or cancel is durable.
 #[derive(Clone, Debug, Default)]
 pub struct SteerYieldState {
     count: u64,
     reason: SteerYield,
+    cancel_reason: Option<String>,
     live_waiters: yield_log::LiveYieldWaiters,
 }
 
 impl SteerYieldState {
+    /// Publish the durable cancel reason before waking the run's pending tool requests.
+    pub fn note_cancel_reason(&mut self, reason: Option<String>) {
+        if self.cancel_reason.is_none() {
+            self.cancel_reason = reason;
+        }
+    }
+
     pub fn record(&mut self, reason: SteerYield) {
         self.count += 1;
         self.reason = reason;
@@ -823,7 +882,7 @@ impl ToolOpenGuard {
             accepting_drain: self.accepting_drain.clone(),
             deadline: self.deadline,
             steer_yields: self.steer_yields.clone(),
-            dispatched_at: None,
+            observation: None,
             release_baseline: self.release_baseline,
             call_step: self.call_step.clone(),
         }

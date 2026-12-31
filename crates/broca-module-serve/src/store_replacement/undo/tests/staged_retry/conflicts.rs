@@ -1,6 +1,5 @@
 use std::cell::Cell;
 
-use super::super::rig::Run;
 use super::*;
 
 #[tokio::test]
@@ -18,7 +17,7 @@ async fn staged_retry_treats_return_temp_only_as_scratch() {
         }
         let before = rig.snapshot();
         assert_eq!(
-            stage_undo_from_service(&rig.call(), &mut |_| Ok(()), async || Err(STOPPED)).await,
+            receive_undo(&rig.call(), &mut |_| Ok(()), async || Err(STOPPED)).await,
             Err(STOPPED)
         );
         assert_eq!(rig.snapshot(), before);
@@ -62,21 +61,40 @@ async fn staged_retry_rejects_lone_temp_unless_the_decision_is_fresh_and_takes_b
         rig.forward(Forward::Acknowledged);
         match state {
             UndoState::Undoing(_) => {
-                let _cut = super::super::observe(|event, _| {
-                    if event == Cut::Undoing {
-                        Err(STOPPED)
-                    } else {
-                        Ok(())
-                    }
-                });
-                assert_eq!(rig.undo(&Run::default()).await, Err(STOPPED));
+                assert_eq!(replay(&rig).await, Ok(UndoOutcome::Staged));
+                fs::remove_file(rig.private().join(RETURN_NAME)).unwrap();
             }
-            UndoState::Undone(_) => rig.undo(&Run::default()).await.unwrap(),
+            UndoState::Undone(_) => {
+                let path = rig.receipt_path();
+                let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                receipt["data"]["undo_state"] = json!(state);
+                fs::write(path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+                // A chat store is only taken back at a start, which leaves its own record. A
+                // receipt that claims it without one is refused with and without the scratch file.
+                refuses_unchanged(&rig, DAMAGED).await;
+            }
             UndoState::None => fs::remove_file(rig.receipt_path()).unwrap(),
         }
         fs::create_dir_all(rig.private()).unwrap();
         fs::write(rig.private().join(RETURN_TEMP), b"scratch").unwrap();
         refuses_unchanged(&rig, DAMAGED).await;
+    }
+}
+
+/// The chats never moved, so this undo takes nothing back. Its receipt is still refused when it names
+/// a file of the return as the backup's prepared copy.
+#[tokio::test]
+async fn an_undo_that_leaves_the_chats_refuses_a_copy_named_like_its_own_files() {
+    for name in [RETURN_NAME, RETURN_TEMP, RETURN_PREVIOUS] {
+        let rig = Rig::new(Original::Nonempty);
+        rig.forward(Forward::Unmoved);
+        let receipt = fs::read(rig.receipt_path()).unwrap();
+        edit_json(&rig.receipt_path(), |data| {
+            data["exchange"]["exchanging"]["candidate"] = json!(name)
+        });
+        refuses_unchanged(&rig, DAMAGED).await;
+        fs::write(rig.receipt_path(), receipt).unwrap();
+        assert_eq!(replay(&rig).await, Ok(UndoOutcome::Completed));
     }
 }
 
@@ -90,12 +108,6 @@ async fn staged_retry_preserves_no_op_and_refuses_a_lost_decision_with_sentinel(
         let temp = rig.undo.join(RECEIPT_TEMP);
         fs::write(&temp, b"uncommitted").unwrap();
         assert_eq!(replay(&rig).await, Ok(UndoOutcome::Completed));
-        assert!(!temp.exists());
-        fs::write(&temp, b"uncommitted").unwrap();
-        assert_eq!(
-            immediate(&rig).await.unwrap(),
-            UndoOutcome::Completed.into_answer()
-        );
         assert!(!temp.exists());
         assert_eq!(rig.state.exists(), folder_exists);
     }
@@ -118,20 +130,6 @@ async fn staged_retry_preserves_no_op_and_refuses_a_lost_decision_with_sentinel(
         }
         assert_eq!(rig.start_without_service().await, Err(DAMAGED));
         assert_eq!(rig.snapshot(), before);
-        if receipt_survives {
-            // Without the record, this matches the state just before synchronous
-            // Undo takes back the live class.
-            assert_eq!(
-                immediate(&rig).await.unwrap(),
-                UndoOutcome::Completed.into_answer()
-            );
-            rig.original_restored();
-            assert!(rig.taken_back().join("new").is_file());
-            assert!(!rig.sentinel().exists());
-        } else {
-            assert_eq!(immediate(&rig).await, Err(DAMAGED));
-            assert_eq!(rig.snapshot(), before);
-        }
     }
 }
 

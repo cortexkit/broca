@@ -527,6 +527,26 @@ async fn assert_nothing_stopped(fixture: &Fixture) {
     assert!(!fixture.actor.leaves_runs_for_later());
 }
 
+/// Only a person can stop everything, so the turn that it ends is recorded as stopped by a person.
+#[tokio::test]
+async fn stopping_everything_is_a_persons_stop() {
+    let mut fixture = Fixture::new(executor(Vec::new(), Some(Arc::new(Notify::new())))).await;
+    fixture.send("r1").await;
+    let requests = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    let (ask, _held) = stop_ask(&requests, reply);
+    fixture.actor.stop_all(ask).await;
+    let records = fixture.actor.session.open_log_records().await.unwrap();
+    let stops: Vec<_> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::CancelRequest(stop) => Some((stop.run_id.as_str(), stop.reason.as_deref())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops, [("r1", Some("person_stopped"))]);
+}
+
 /// The caller went away before the session's writer came to its request. Its end of the hold lives on
 /// here, so a writer that took it would keep the queue standing.
 #[tokio::test]

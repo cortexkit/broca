@@ -181,17 +181,15 @@ impl RunWait {
                     .as_ref()
                     .and_then(|selection| serde_json::from_value(selection.clone()).ok());
                 self.label = start.auth_selection.as_ref().and_then(account_label);
-                self.refuse_at_limit = start
-                    .run_choices
-                    .as_ref()
-                    .is_some_and(|choices| choices["config"]["on_spend_limit"] == "refuse");
+                self.refuse_at_limit =
+                    broca_session_loop::spend_limit::CheckWait::refuses_at_limit(start);
             }
             Record::AuthRefrozen(auth) => {
                 self.selection = serde_json::from_value(auth.auth_selection.clone()).ok();
                 self.label = account_label(&auth.auth_selection);
             }
             Record::StepStart(_) => self.resumed(),
-            Record::StepEnd(_) => self.finished_step = true,
+            Record::StepEnd(end) if end.stopped != Some(true) => self.finished_step = true,
             Record::Pause(pause) => {
                 let error = pause.error.as_ref().and_then(|error| {
                     serde_json::from_str::<broca_protocol::ProviderError>(error.text()).ok()

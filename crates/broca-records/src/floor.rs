@@ -226,6 +226,10 @@ pub const SPEND_RESUME_FEATURE: &str = "record-fields/v37";
 /// placement or distinguish it from a person's message.
 pub const ANSWER_CHECK_FEATURE: &str = "record-fields/v35";
 
+/// A turn may change models after its first request. Older readers cannot resume it
+/// with the right settings or render the messages on either side of the change.
+pub const MODEL_CHANGE_FEATURE: &str = "record-fields/v39";
+
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -271,6 +275,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     STEP_SPEND_QUESTION_FEATURE,
     REPLACED_HISTORY_FEATURE,
     OPENING_AGENT_ID_FEATURE,
+    MODEL_CHANGE_FEATURE,
 ];
 
 /// State-root-only floor for usage facts that omit the charge basis group.
@@ -349,6 +354,7 @@ pub const FORMAT_FEATURES: &[&str] = &[
     REPLACED_HISTORY_FEATURE,
     OPENING_AGENT_ID_FEATURE,
     RESTORE_SENDS_FEATURE,
+    MODEL_CHANGE_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.
@@ -475,6 +481,26 @@ fn read_format_floor(path: &Path) -> std::io::Result<FormatFloor> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(FormatFloor::default()),
         Err(error) => Err(error),
     }
+}
+
+/// A backup must list the required features and record a format number covering
+/// every known name. `ck upgrade --undo` checks the number, not the names.
+/// A restored directory may differ from the one this process remembers, so read both files.
+pub fn covers_on_disk(path: &Path, features: &[&str]) -> std::io::Result<bool> {
+    if features.is_empty() {
+        return Ok(true);
+    }
+    let names = read_floor(path)?;
+    let format = read_format_floor(&path.with_file_name(FORMAT_FLOOR_FILENAME))?;
+    Ok(features
+        .iter()
+        .all(|name| FORMAT_FEATURES.contains(name) && names.contains(*name))
+        && sessions_floor(&names).is_some_and(|required| {
+            format
+                .floors
+                .get(SESSIONS_FORMAT_NAME)
+                .is_some_and(|actual| actual.get() >= required)
+        }))
 }
 
 /// Make sure the format floor at `path` is at least `number` for `sessions`. The caller holds

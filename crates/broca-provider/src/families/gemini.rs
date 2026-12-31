@@ -115,15 +115,16 @@ impl WireFamily for Gemini {
         payloads: &[InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Value {
-        let media = MediaRender { frozen, payloads };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| body.into_node().to_value(),
-        )
+        crate::media_render::tracked(frozen, payloads, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| body.into_node().to_value(),
+            )
+        })
     }
 
     fn render_with_media_and_provenance(
@@ -133,15 +134,16 @@ impl WireFamily for Gemini {
         payloads: &[InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Vec<u8> {
-        let media = MediaRender { frozen, payloads };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| body.into_node().canonical_bytes(),
-        )
+        crate::media_render::tracked(frozen, payloads, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| body.into_node().canonical_bytes(),
+            )
+        })
     }
 
     fn endpoint(
@@ -822,7 +824,12 @@ fn media_part(reference: &MediaRef, tool: bool, media: Option<&MediaRender<'_>>)
             .and_then(|media| media.native(reference, tool))
     };
     match data {
-        Ok(data) => json!({"inlineData": {"mimeType": reference.mime, "data": data}}),
+        Ok(data) => {
+            if let Some(media) = media {
+                media.carried(reference, data.len());
+            }
+            json!({"inlineData": {"mimeType": reference.mime, "data": data}})
+        }
         Err(reason) => {
             json!({"text": broca_protocol::content::media_not_shown_marker(reference, reason)})
         }

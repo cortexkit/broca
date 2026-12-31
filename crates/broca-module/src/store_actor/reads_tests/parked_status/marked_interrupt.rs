@@ -157,6 +157,7 @@ async fn recorded_cancel_of_ordinary_pause_is_applied_by_the_served_status_read(
                 Record::CancelRequest(CancelRequest {
                     run_id: "r1".into(),
                     at: CancelPoint::Now,
+                    reason: None,
                 }),
             ],
             true,

@@ -67,7 +67,7 @@ use crate::manifest::{
     OP_SESSION_SEND_STATUS, OP_STATUS, OP_SUBSCRIBE, OP_TAG_MAP, OP_VAULT_AUDIT, OP_WARM,
 };
 use crate::wire::{
-    CancelParams, FromWireExt, ImportParams, ImportResult, RetractParams, RouteRequest, SendParams,
+    FromWireExt, ImportParams, ImportResult, RetractParams, RouteRequest, SendParams,
     SendParamsExt, SendResult, StatusParams, SubscribeParams,
 };
 
@@ -457,13 +457,16 @@ mod bind_payer;
 #[path = "serve/block_order.rs"]
 mod block_order;
 mod dispatch_lane;
+mod ended_link;
 #[path = "serve_hello.rs"]
 mod hello;
 mod request_access;
 mod request_log;
 mod request_terminal;
+mod restore_here;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
+mod spawn_request;
 use request_access::{
     authorize_route_request, check_access, is_session_read, only_reads, promotes, stops_everything,
 };
@@ -488,6 +491,7 @@ use request_terminal::{
     claim_terminal, commit_request, terminal_handed_off, PeerCancel, RequestTerminal,
     REQUEST_TERMINAL,
 };
+use spawn_request::spawn_route_request;
 
 /// What a `route.bind` said about its caller beyond the session address.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -508,6 +512,9 @@ struct BindObservation {
     /// The daemon's scope stamp on the bind, or why there is none. Every send over the route
     /// carries it to admission, which decides the owner check and the scope to freeze.
     scope: broca_protocol::SendScope,
+    ended_link: Option<ended_link::Access>,
+    /// Only the registered receiver's authenticated stamp can request first-payer evidence.
+    billed_to_parent: bool,
     /// Proof for replacement receipt lookup only. It never becomes frozen scope or payer data.
     opening_agent_id: Option<broca_session_store::OpeningAgentId>,
     /// The session folder and project id on the bind's scope stamp, `None` on an unstamped
@@ -547,6 +554,7 @@ struct Routes {
     pending_binds: std::collections::HashMap<u16, (u32, CancellationToken)>,
     bind_tasks: JoinSet<BindCompletion>,
     bind_payer: bind_payer::Registration,
+    scope_describer: Option<Arc<broca_subc::ModuleScopeDescriber>>,
     subscribe_cancel: std::collections::HashMap<u16, Arc<SubscriptionSlot>>,
     agent_data_cancel: std::collections::HashMap<u16, CancellationToken>,
     dispatch_lanes: std::collections::HashMap<BrocaBindIdentity, Arc<DispatchLane>>,
@@ -575,7 +583,8 @@ impl Routes {
             by_channel: std::collections::HashMap::new(),
             pending_binds: std::collections::HashMap::new(),
             bind_tasks: JoinSet::new(),
-            bind_payer: bind_payer::Registration::default(),
+            bind_payer: bind_payer::Registration::for_process(),
+            scope_describer: None,
             subscribe_cancel: std::collections::HashMap::new(),
             agent_data_cancel: std::collections::HashMap::new(),
             dispatch_lanes: std::collections::HashMap::new(),
@@ -640,8 +649,16 @@ impl Routes {
         // The route's GOODBYE ends its requests without a terminal, so a late CANCEL for one
         // of them is owed nothing.
         self.in_flight
-            .retain(|(request_channel, request_epoch, _), _| {
-                (*request_channel, *request_epoch) != (channel, epoch)
+            .retain(|(request_channel, request_epoch, _), request| {
+                let departed = (*request_channel, *request_epoch) == (channel, epoch);
+                if departed {
+                    if let Some(spending) =
+                        request.upgrade().and_then(|terminal| terminal.spending())
+                    {
+                        spending.cancel.cancel();
+                    }
+                }
+                !departed
             });
         if let Some(session) = departed_session {
             self.evict_dispatch_lane_if_idle(&session);
@@ -1051,11 +1068,41 @@ where
             let Some((_, session, bind)) = routes.by_channel.get(&channel).cloned() else {
                 unreachable!("route binding disappeared after the channel/epoch guard")
             };
+            if bind.ended_link.is_some()
+                && Box::pin(ended_link::refuse_request(writer, &frame, &session, &bind)).await?
+            {
+                return Ok(true);
+            }
             // Every request below that runs in a task holds this, so a CANCEL can reach it.
             let terminal = routes.track_request(channel, epoch, corr);
-            if bind.management
-                && request_operation(&frame.body) == crate::findings_watch::OP_EVENTS_GET
-            {
+            let management_method = bind.management.then(|| request_operation(&frame.body));
+            if management_method.as_deref() == Some(restore_here::METHOD) {
+                count_management_operation(restore_here::METHOD);
+                let writer = writer.clone();
+                let slots = request_slots.clone();
+                let registry = health_registry.clone();
+                request_tasks.spawn(reply_on_panic(
+                    writer.clone(),
+                    (ver, channel, epoch, corr),
+                    terminal,
+                    async move {
+                        let _permit = slots
+                            .acquire_owned()
+                            .await
+                            .map_err(|error| ServeIoError(error.to_string()))?;
+                        restore_here::answer(
+                            &writer,
+                            (ver, channel, epoch, corr),
+                            frame,
+                            bind,
+                            registry,
+                        )
+                        .await
+                    },
+                ));
+                return Ok(true);
+            }
+            if management_method.as_deref() == Some(crate::findings_watch::OP_EVENTS_GET) {
                 count_management_operation(crate::findings_watch::OP_EVENTS_GET);
                 let writer = writer.clone();
                 let slots = request_slots.clone();
@@ -1074,7 +1121,7 @@ where
                 ));
                 return Ok(true);
             }
-            if bind.management && request_operation(&frame.body) == crate::diagnostics::OP {
+            if management_method.as_deref() == Some(crate::diagnostics::OP) {
                 count_management_operation(crate::diagnostics::OP);
                 match crate::management_admission::admit(
                     crate::diagnostics::OP,
@@ -1192,9 +1239,15 @@ where
                 return Ok(true);
             }
             if matches!(bind.role, RouteRole::Classifier | RouteRole::Extractor) {
-                // A System One call is not tracked: a CANCEL finds no request in flight, and
-                // the call answers normally when it finishes.
-                drop(terminal);
+                // A committed batch owns its store claim until it answers. A CANCEL can stop
+                // an unanswered spending check, but cannot drop the batch's work.
+                terminal.watch_spending_cancel(&routes.drain.spending_waits);
+                let terminal = if terminal.spending().is_some() {
+                    terminal.commit();
+                    Some(terminal)
+                } else {
+                    None
+                };
                 system_one_route::spawn_request(
                     frame.body,
                     bind.clone(),
@@ -1202,7 +1255,11 @@ where
                     routes.system_one.clone(),
                     writer,
                     request_tasks,
-                    ((ver, channel, epoch, corr), routes.drain.sessionless_call()),
+                    system_one_route::RequestLifetime {
+                        frames: (ver, channel, epoch, corr),
+                        in_flight: routes.drain.sessionless_call(),
+                        terminal,
+                    },
                 );
                 return Ok(true);
             }
@@ -1292,6 +1349,9 @@ where
                 let writer = writer.clone();
                 // Tool calls and permission answers may change durable state, so a CANCEL
                 // leaves them to finish and answer normally.
+                if bind.role == RouteRole::ToolProvider {
+                    terminal.watch_spending_cancel(&routes.drain.spending_waits);
+                }
                 terminal.commit();
                 request_tasks.spawn(reply_on_panic(
                     writer.clone(),
@@ -1307,8 +1367,9 @@ where
                             caller.as_deref(),
                             "reply",
                             async move {
+                                let spending = request_terminal::spending_context();
                                 let answer = match service {
-                                    Some(service) => tokio::spawn(async move {
+                                    Some(service) => tokio::spawn(spending.scope(async move {
                                         if bind.role == RouteRole::Permissions {
                                             service
                                                 .permissions()
@@ -1336,7 +1397,7 @@ where
                                                 )
                                                 .await
                                         }
-                                    })
+                                    }))
                                     .await
                                     .unwrap_or_else(|_| {
                                         Err(crate::system_one::refusal_body(
@@ -1513,6 +1574,9 @@ where
                 )
                 .await?;
             } else {
+                if req.method == cortexkit_role_llm_runner::ops::SESSION_FORK_ASK {
+                    terminal.watch_spending_cancel(&routes.drain.spending_waits);
+                }
                 let prepared = prepare_route_request(req, routes, channel, conn_cancel);
                 let dispatch_ticket = routes.reserve_dispatch(&session);
                 if matches!(&prepared, PreparedRouteRequest::Request(req) if req.method == OP_ROLE_DESCRIBE)
@@ -1678,6 +1742,10 @@ async fn handle_control_request(
                 )),
                 principal: principal_observation,
                 scope: bind_send_scope(scope.as_ref(), routes.daemon_scopes, principal.as_ref()),
+                ended_link: None,
+                billed_to_parent: broca_module::billing_owner::bills_linked_chats()
+                    && routes.bind_payer.declares_billing()
+                    && scope.as_ref().is_some_and(|stamp| stamp.billed_to_parent),
                 opening_agent_id: scope.as_ref().and_then(attested_opening_name),
                 stamped_project: scope
                     .as_ref()
@@ -1726,6 +1794,8 @@ async fn handle_control_request(
                 .await;
             }
             let cancel = CancellationToken::new();
+            let ended_link_describer =
+                ended_link::describer_for_bind(routes, &bind, &identity, scope.is_some());
             let payer = routes
                 .bind_payer
                 .candidate(&target, role, &identity, &bind, scope);
@@ -1751,9 +1821,9 @@ async fn handle_control_request(
             // runs off ingress so a slow session log/store cannot hide health probes or GOODBYE.
             if !completed.bind.agent_data && !completed.bind.role.is_sessionless() {
                 let registry = health_registry.clone();
-                routes
-                    .bind_tasks
-                    .spawn(async move { authorize_bind(completed, registry, payer).await });
+                routes.bind_tasks.spawn(async move {
+                    authorize_bind(completed, registry, payer, ended_link_describer).await
+                });
                 return Ok(());
             }
             finish_bind(completed, writer, routes, health_registry).await
@@ -1789,6 +1859,10 @@ async fn handle_control_request(
                 &vault,
                 now_ms,
                 catalog_cache,
+                routes
+                    .system_one
+                    .as_deref()
+                    .is_some_and(crate::system_one::SystemOne::list_withdrawn),
                 health_registry,
                 bus_connector,
                 &routes.database_faults,
@@ -2087,16 +2161,17 @@ async fn authorize_bind(
     completed: BindCompletion,
     registry: LineageRegistry,
     payer: Option<bind_payer::Candidate>,
+    ended_link_describer: Option<Arc<broca_subc::ModuleScopeDescriber>>,
 ) -> BindCompletion {
     let deadline = payer.as_ref().map(bind_payer::Candidate::start_window);
     #[cfg(test)]
     let before_result = payer
         .as_ref()
         .and_then(bind_payer::Candidate::before_result);
-    let completed = authorize_bind_inner(completed, &registry, payer.zip(deadline)).await;
+    let mut completed = authorize_bind_inner(completed, &registry, payer.zip(deadline)).await;
+    ended_link::capture(&registry, &mut completed, ended_link_describer.as_deref()).await;
     #[cfg(test)]
     {
-        let mut completed = completed;
         if let Some(pause) = before_result {
             completed.payer.result_pause = pause.wait().await.then_some(pause);
         }
@@ -2549,200 +2624,6 @@ fn is_fork_operation(method: &str) -> bool {
             | cortexkit_role_llm_runner::ops::SESSION_FORK_ASK
             | cortexkit_role_llm_runner::ops::SESSION_FORK_END
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn spawn_route_request<H>(
-    prepared: PreparedRouteRequest,
-    dispatch_ticket: DispatchTicket,
-    terminal: Arc<RequestTerminal>,
-    writer: &EgressSender<Frame>,
-    handler: &Arc<H>,
-    serves: &Arc<crate::serves::Source>,
-    conn_cancel: &CancellationToken,
-    request_slots: &Arc<Semaphore>,
-    request_tasks: &mut JoinSet<Result<(), ServeIoError>>,
-    ver: u8,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-    session: BrocaBindIdentity,
-    bind: BindObservation,
-) -> Result<(), ServeIoError>
-where
-    H: ServeHandler + 'static,
-{
-    let request_slots = request_slots.clone();
-    let writer = writer.clone();
-    let handler = handler.clone();
-    let conn_cancel = conn_cancel.clone();
-    let describe =
-        matches!(&prepared, PreparedRouteRequest::Request(req) if req.method == OP_ROLE_DESCRIBE);
-    let serves = matches!(&prepared, PreparedRouteRequest::Request(req)
-        if describe && crate::serves::requested(&req.params))
-    .then(|| Arc::clone(serves));
-    let frees_turn = matches!(&prepared, PreparedRouteRequest::Request(req)
-        if is_fork_operation(&req.method)
-            || req.method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ);
-
-    request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), terminal, async move {
-        let method = match &prepared {
-            PreparedRouteRequest::Request(req) => req.method.as_str(),
-            PreparedRouteRequest::Subscribe { .. } => OP_SUBSCRIBE,
-        };
-        let operation = if method == OP_STATUS {
-            std::borrow::Cow::Borrowed(OP_STATUS)
-        } else {
-            std::borrow::Cow::Owned(method.to_owned())
-        };
-        let phase = if method == OP_SUBSCRIBE { "open" } else { "reply" };
-        log_served_request(&operation, &session, caller_module(&bind), phase, async {
-        use broca_module::store_reads::media_timing::Phase;
-        let wait_timing = Phase::Wait.start();
-        // Authorization can read durable history, and permits can be held by slow calls.
-        // Neither wait belongs on the frame reader: it must still answer PING and GOODBYE.
-        let turn = dispatch_ticket.wait().await;
-        // A fork operation reads its head without waiting on it and may hold a model call for
-        // seconds: it gives the session's turn back once it has started, so the head's own
-        // requests, and the fork's other operations, are never queued behind it. A media read
-        // may search the whole history for seconds: its turn makes it see every request before
-        // it, and no later one waits for it.
-        let turn = (!frees_turn).then_some(turn);
-        let _permit = request_slots.acquire_owned().await
-            .map_err(|_| ServeIoError("request concurrency limiter closed".into()))?;
-        drop(wait_timing);
-        if describe {
-            trace_describe("permit_acquired", channel, epoch, corr);
-        }
-        let method = match &prepared {
-            PreparedRouteRequest::Request(req) => req.method.as_str(),
-            PreparedRouteRequest::Subscribe { .. } => OP_SUBSCRIBE,
-        };
-        let params = match &prepared {
-            PreparedRouteRequest::Request(req) => &req.params,
-            PreparedRouteRequest::Subscribe { params, .. } => params,
-        };
-        // Until here the request only waited for its turn and a permit, so a CANCEL stops it
-        // with nothing applied. A read may be stopped at any point. Any other operation may
-        // change durable state from here on, so it finishes and answers normally.
-        if !(describe || only_reads(method)) && !commit_request() {
-            return Ok(());
-        }
-        // Only the operator's own connection reads a session's tag map or its request bodies, or
-        // deletes a session, refused before anything reads the session. The refused request is
-        // counted, as every management operation's is.
-        if matches!(method, OP_TAG_MAP | OP_REQUEST_DUMP | OP_SESSION_DELETE)
-            && !matches!(bind.principal, Some(broca_protocol::BindPrincipal::Direct))
-        {
-            count_management_operation(method);
-            return send_error(
-                &writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "operator_required",
-                &format!("{method} is for the operator only"),
-            )
-            .await;
-        }
-        let authorization = {
-            let _timing = Phase::Authorize.start();
-            authorize_route_request(handler.as_ref(), &session, &bind, method, params).await
-        };
-        if let Err(error) = authorization {
-            if method == OP_RETRACT {
-                log_refused_retract(&session, retract_submission_id(params), &refused_send_code(&error));
-            }
-            return Box::pin(serve_stop_all::refuse_early(
-                &writer, (ver, channel, epoch, corr), &session, handler.as_ref(), (method, params), error,
-            )).await;
-        }
-        let write = matches!(
-            method,
-            OP_SEND | OP_WARM | OP_IMPORT | OP_INSTALL_VIEW | OP_CANCEL | OP_RETRACT | OP_ADOPT | OP_REFRESH | OP_REFRESH_POLICY | OP_FLUSH_PREFIX | OP_RELEASE
-        );
-        let write = write || matches!(method, "session.upload_begin" | "session.upload_append" | "session.upload_commit") || promotes(method) || stops_everything(method);
-        let session_read = is_session_read(method);
-        if write || session_read {
-            let migration = {
-                let _timing = Phase::Migration.start();
-                if method == OP_RELEASE {
-                    handler.check_release_migration(&session).await
-                } else {
-                    check_access(handler.as_ref(), &session, method, write).await
-                }
-            };
-            if let Err(error) = migration {
-                if method == OP_RETRACT {
-                    log_refused_retract(&session, retract_submission_id(params), &refused_send_code(&error));
-                }
-                return Box::pin(serve_stop_all::refuse_early(
-                    &writer, (ver, channel, epoch, corr), &session, handler.as_ref(), (method, params), error,
-                )).await;
-            }
-        }
-        count_management_operation(method);
-        if let Some(op) = crate::session_readers::operation(method) {
-            crate::session_readers::record(
-                bind.reader_principal.as_ref(), op,
-                handler.cached_session_owner(&session, bind.principal.as_ref()),
-            );
-        }
-        if describe {
-            trace_describe("task_started", channel, epoch, corr);
-        }
-        // The connection keeps reading while requests run, but actor-bound work for one session
-        // takes its turn in wire-arrival order. Separate sessions use separate lanes and remain
-        // concurrent; replies may still arrive out of order because correlation ids disambiguate them.
-        let request = async {
-            match prepared {
-                PreparedRouteRequest::Request(req) => {
-                    if describe {
-                        trace_describe("turn_acquired", channel, epoch, corr);
-                    }
-                    tokio::select! {
-                        _ = conn_cancel.cancelled() => Ok(()),
-                        result = execute_route_request(req, &writer, ver, channel, epoch, corr, &session, &bind, &handler, serves.as_deref()) => result,
-                    }
-                }
-                PreparedRouteRequest::Subscribe { params, slot } => {
-                    let (from, limits, block_order) = match subscribe_from(&params) {
-                        Ok(from) => from,
-                        Err((field, message)) => {
-                            return send_invalid_params(
-                                &writer, ver, channel, epoch, corr, field, &message,
-                            ).await;
-                        }
-                    };
-                    // Only an authorized, well-formed replacement may stop the previous stream.
-                    let cancel = slot.replace();
-                    tokio::select! {
-                        _ = conn_cancel.cancelled() => Ok(()),
-                        result = start_subscribe_stream(
-                            writer,
-                            ver,
-                            channel,
-                            epoch,
-                            corr,
-                            session.clone(),
-                            from,
-                            limits,
-                            block_order,
-                            handler,
-                            cancel,
-                            slot.route.clone(),
-                            caller_module(&bind).map(str::to_owned),
-                            read_access(&bind, OP_SUBSCRIBE, &params),
-                        ) => result,
-                    }
-                }
-            }
-        };
-        dispatch_lane::run_in_turn(turn, &operation, request).await
-        }).await
-    }));
-    Ok(())
 }
 
 fn retract_submission_id(params: &serde_json::Value) -> Option<&str> {
@@ -3491,6 +3372,9 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::SendRetracted { .. } => "send_retracted".into(),
         ServeError::SendEnded { .. } => "send_ended".into(),
         ServeError::DeliveryRefused { code, .. } => (*code).into(),
+        ServeError::ReplacedSendUnproven { .. } => {
+            cortexkit_role_llm_runner::errors::REPLACED_SEND_UNPROVEN.into()
+        }
         ServeError::MoveModelMismatch(_) => "move_model_mismatch".into(),
         ServeError::TagReadRefused { code, .. } => (*code).into(),
         ServeError::NotServedOnNewStorage { .. } => NOT_SERVED_ON_NEW_STORAGE.into(),
@@ -3503,6 +3387,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::CatalogWithdrawn(_) => {
             cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN.into()
         }
+        ServeError::BillingOwner(refusal) => refusal.code().into(),
         // Answered on the wire as the contract's `transient` code (see `admission_refusal`).
         ServeError::ModuleStopping(_) => "transient".into(),
         ServeError::Import(_) => "import_rejected".into(),
@@ -3786,6 +3671,7 @@ async fn send_serve_error(
         return send_error_bytes(writer, ver, channel, epoch, corr, body).await;
     }
     let code = match err {
+        ServeError::BillingOwner(refusal) => refusal.code(),
         ServeError::SessionAddress(error) => {
             crate::session_address_health::record_refusal(error);
             let body = session_address_error_body(error, err.to_string());
@@ -3813,6 +3699,14 @@ async fn send_serve_error(
         | ServeError::AccountSelectionRefused(_)
         | ServeError::RoutingUnavailable(_) => unreachable!("admission refusal returned above"),
         ServeError::ReplyTooLarge(_) => unreachable!("reply_too_large returned above"),
+        ServeError::ReplacedSendUnproven { send_id } => {
+            let body = ErrorBody::new(
+                cortexkit_role_llm_runner::errors::REPLACED_SEND_UNPROVEN,
+                err.to_string(),
+            )
+            .with_detail(serde_json::json!({"send_id": send_id}));
+            return send_error_body(writer, ver, channel, epoch, corr, body).await;
+        }
         ServeError::SessionLeft => cortexkit_role_llm_runner::errors::SESSION_LEFT,
         ServeError::SessionMoving { cut_id } => {
             let body = ErrorBody::new("session_moving", err.to_string())
@@ -3871,8 +3765,14 @@ async fn send_serve_error(
             submission_id,
             outcome,
             reason,
+            cause,
         } => {
-            let reply = broca_wire::ordered_send_ended_reply(submission_id, outcome, *reason);
+            let reply = broca_wire::ordered_send_ended_reply_with_cause(
+                submission_id,
+                outcome,
+                *reason,
+                *cause,
+            );
             return send_json_response(writer, ver, channel, epoch, corr, &reply).await;
         }
         ServeError::TemplatePartGone { slot } => {

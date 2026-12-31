@@ -1,4 +1,5 @@
 use super::selection::{SelectionBasis, SelectionContext};
+use crate::compaction_v2::conditions::{selection_changes, SendContext};
 
 /// A fact about a possible consequence, as assessed by the caller.
 pub enum CostFact<T> {
@@ -43,6 +44,23 @@ pub struct TimingFacts<C> {
     pub unreadable_attachments: CostFact<UnreadableAttachments>,
     pub effort_substitution: CostFact<EffortSubstitution>,
     pub unavailable: CostFact<RefusalCauses<C>>,
+}
+
+impl<C> TimingFacts<C> {
+    /// Add the selection's cache cost to any loss already known for this timing.
+    /// Use the last accepted request, and the level that this step or turn would
+    /// actually send. A missing measurement cannot cancel a known loss.
+    pub fn compare_selection(&mut self, previous: CostFact<&SendContext>, next: &SendContext) {
+        match previous {
+            CostFact::Known(last) if selection_changes(last, next).next().is_some() => {
+                self.cache_lost = CostFact::Known(());
+            }
+            CostFact::Unknown if matches!(self.cache_lost, CostFact::Absent) => {
+                self.cache_lost = CostFact::Unknown;
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct NextStepFacts<C> {

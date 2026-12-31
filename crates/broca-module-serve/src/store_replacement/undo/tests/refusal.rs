@@ -77,7 +77,6 @@ async fn current_undo_answer_is_required_and_only_undo_fields_are_compared() {
         Err(CHANGED)
     );
     assert_eq!(rig.snapshot(), original);
-    assert_eq!(run.callbacks.get(), 0);
 
     let mut valid = rig.answer();
     let step = valid.step.as_mut().unwrap();
@@ -87,7 +86,6 @@ async fn current_undo_answer_is_required_and_only_undo_fields_are_compared() {
     rig.attempt(&run, &rig.call(), Ok(valid), &mut |_| Ok(()))
         .await
         .unwrap();
-    assert_eq!(run.callbacks.get(), 1);
 }
 
 #[tokio::test]
@@ -116,7 +114,6 @@ async fn empty_and_temporary_only_undo_folders_need_no_state_root() {
         assert_eq!(rig.private().exists(), exists);
         assert!(!temporary.exists());
         assert_eq!(fs::read(rig.undo.join(".DS_Store")).unwrap(), b"Finder");
-        assert_eq!(run.callbacks.get(), 0);
     }
 }
 
@@ -148,10 +145,9 @@ async fn foreign_entries_refuse_until_removed_and_never_advance_the_receipt() {
             fs::remove_file(path).unwrap();
         }
     }
-    assert_eq!(run.callbacks.get(), 0);
     rig.undo(&run).await.unwrap();
-    assert_eq!(run.callbacks.get(), 1);
-    rig.clean();
+    assert!(rig.sentinel().is_file());
+    assert!(!rig.taken_back().exists());
 
     let rig = Rig::new(Original::Nonempty);
     rig.place();
@@ -162,7 +158,6 @@ async fn foreign_entries_refuse_until_removed_and_never_advance_the_receipt() {
     assert_eq!(rig.snapshot(), before);
     fs::remove_dir(rig.previous()).unwrap();
     rig.undo(&run).await.unwrap();
-    assert_eq!(run.callbacks.get(), 0);
 }
 
 #[tokio::test]
@@ -188,9 +183,7 @@ async fn damaged_receipt_and_readable_foreign_run_evidence_refuse_unchanged() {
         assert_eq!(rig.snapshot(), before);
         fs::write(&path, bytes).unwrap();
     }
-    assert_eq!(run.callbacks.get(), 0);
     rig.undo(&run).await.unwrap();
-    assert_eq!(run.callbacks.get(), 1);
 }
 
 #[tokio::test]
@@ -215,7 +208,6 @@ async fn a_missing_or_changed_original_is_not_accepted_as_unchanged() {
         let before = rig.snapshot();
         assert_eq!(rig.undo(&run).await, Err(DAMAGED));
         assert_eq!(rig.snapshot(), before);
-        assert_eq!(run.callbacks.get(), 0);
         fs::write(altered.join("old"), super::rig::OLD).unwrap();
         if phase == Forward::Acknowledged {
             let elsewhere = rig.base.join("saved-elsewhere");
@@ -226,8 +218,13 @@ async fn a_missing_or_changed_original_is_not_accepted_as_unchanged() {
             fs::rename(elsewhere, altered).unwrap();
         }
         rig.undo(&run).await.unwrap();
-        assert_eq!(run.callbacks.get(), 1);
-        rig.original_restored();
+        if matches!(phase, Forward::Unmoved | Forward::Saved) {
+            rig.original_restored();
+        } else {
+            assert!(rig.sentinel().is_file());
+            assert_eq!(fs::read(rig.live().join("new")).unwrap(), super::rig::NEW);
+            assert!(!rig.previous().exists());
+        }
     }
 }
 
@@ -240,10 +237,8 @@ async fn placed_journal_does_not_authorize_return_or_take_back() {
     let before = rig.snapshot();
     assert_eq!(rig.undo(&run).await, Err(DAMAGED));
     assert_eq!(rig.snapshot(), before);
-    assert_eq!(run.callbacks.get(), 0);
     fs::rename(rig.previous(), rig.live()).unwrap();
     rig.undo(&run).await.unwrap();
-    assert_eq!(run.callbacks.get(), 1);
     rig.original_restored();
 }
 

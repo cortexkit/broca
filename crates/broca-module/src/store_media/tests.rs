@@ -137,6 +137,7 @@ async fn queued_start_checks_the_grant(with_media: bool) {
             account_allows: None,
             bind: &bind,
             queued_start: end.map(|ms| Arc::new(Grant(ms)) as Arc<dyn QueuedStartCheck>),
+            selected: None,
         });
         assert!(matches!(
             append_start(&mut writer, &records, with_media).await,

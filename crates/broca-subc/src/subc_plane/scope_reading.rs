@@ -2,6 +2,8 @@
 //! renamed twin, as current state, and whether a route open may follow it to a later epoch.
 
 use super::*;
+use broca_fetch_plan::{is_malformed_workdir, FolderObservation, FolderStamp};
+use subc_protocol::scope::ScopeKind;
 
 /// `scope.describe` for `scope_ref` under `owner`, or under the owner's other id when `owner`
 /// is a renamed module ([`broca_protocol::RENAMED_MODULES`]) and the scope isn't live under the
@@ -35,6 +37,59 @@ pub(super) async fn describe_either_owner(
     }
 }
 
+/// A scope may still be live under the module's other name after a rename. If that
+/// lookup fails or is waiting for owner sync, an end under the frozen owner only
+/// rules out using folder observations saved at earlier epochs.
+async fn describe_folder_either_owner(
+    describer: &dyn ScopeDescriber,
+    scope: &SessionScope,
+    owner: &Principal,
+) -> FolderObservation {
+    let Ok(frozen) = describer.describe(owner, &scope.scope_ref).await else {
+        return FolderObservation::Unavailable { ended_epoch: None };
+    };
+    let twin = match owner {
+        Principal::Reserved { module_id } if frozen.status != ScopeStatus::Live => {
+            broca_protocol::other_module_name(module_id)
+        }
+        _ => None,
+    };
+    let Some(twin) = twin else {
+        return folder_observation(scope, owner, frozen, None);
+    };
+    let twin = Principal::Reserved {
+        module_id: twin.to_owned(),
+    };
+    let ended_epoch = if frozen.status == ScopeStatus::Ended {
+        frozen.scope_epoch
+    } else {
+        None
+    };
+    let Ok(twin) = describer.describe(&twin, &scope.scope_ref).await else {
+        return FolderObservation::Unavailable { ended_epoch };
+    };
+    use ScopeStatus::{Ended, Live, NotLive};
+    let answer = match (&frozen.status, &twin.status) {
+        (_, Live) => return folder_observation(scope, owner, twin, ended_epoch),
+        (_, NotLive) if twin.owner_configured && !twin.owner_synced => {
+            return FolderObservation::Unavailable { ended_epoch };
+        }
+        (Ended, Ended) => {
+            return FolderObservation::Ended {
+                epoch: ended_epoch.zip(twin.scope_epoch).map(|(a, b)| a.max(b)),
+            };
+        }
+        (Ended, NotLive) if twin.owner_configured => {
+            // The synced twin has no epoch to report and may have outlasted the frozen record.
+            return FolderObservation::Ended { epoch: None };
+        }
+        (NotLive, Ended) => twin,
+        (NotLive, NotLive) if !frozen.owner_configured => twin,
+        _ => frozen,
+    };
+    folder_observation(scope, owner, answer, None)
+}
+
 /// The folder `scope`'s owner names for its session now, whichever epoch the scope is at.
 pub(crate) async fn scope_folder(
     describer: &dyn ScopeDescriber,
@@ -56,6 +111,77 @@ pub(crate) async fn scope_folder(
             ScopeFolder::Unknown
         }
         _ => ScopeFolder::None,
+    }
+}
+
+/// Observe the folder of the session's own scope without opening a route.
+pub(crate) async fn observe_folder(
+    describer: Option<&dyn ScopeDescriber>,
+    scope: &SessionScope,
+) -> FolderObservation {
+    let Ok(owner) = owner_principal(scope) else {
+        return FolderObservation::Unverifiable;
+    };
+    let Some(describer) = describer else {
+        return FolderObservation::Unavailable { ended_epoch: None };
+    };
+    describe_folder_either_owner(describer, scope, &owner).await
+}
+
+fn folder_observation(
+    scope: &SessionScope,
+    owner: &Principal,
+    answer: DescribedScope,
+    ended_epoch: Option<u64>,
+) -> FolderObservation {
+    match answer.status {
+        ScopeStatus::Ended => FolderObservation::Ended {
+            epoch: answer.scope_epoch,
+        },
+        ScopeStatus::NotLive if answer.owner_configured && !answer.owner_synced => {
+            FolderObservation::Unavailable { ended_epoch: None }
+        }
+        ScopeStatus::NotLive => FolderObservation::Ended { epoch: None },
+        ScopeStatus::Live => {
+            let Some(stamp) = answer.stamp else {
+                return FolderObservation::Unverifiable;
+            };
+            let same_owner = stamp.owner == *owner
+                || matches!((owner, &stamp.owner),
+                    (Principal::Reserved { module_id }, Principal::Reserved { module_id: stamped })
+                        if broca_protocol::other_module_name(module_id) == Some(stamped.as_str()));
+            // Parent state only applies if the stamp belongs to this session.
+            if !same_owner
+                || stamp.scope_ref != scope.scope_ref
+                || stamp.scope_epoch < scope.scope_epoch
+                || ended_epoch.is_some_and(|epoch| stamp.scope_epoch < epoch)
+                || answer
+                    .scope_epoch
+                    .is_some_and(|epoch| epoch != stamp.scope_epoch)
+                || !follows_frozen_identity(scope, &stamp)
+            {
+                return FolderObservation::Unverifiable;
+            }
+            if stamp.parent_state == Some(ParentState::Ended) {
+                return FolderObservation::Ended {
+                    epoch: Some(stamp.scope_epoch),
+                };
+            }
+            let workdir = stamp.workdir.map(PathBuf::from);
+            if workdir.as_deref().is_some_and(is_malformed_workdir) {
+                return FolderObservation::Unverifiable;
+            }
+            let folder = FolderStamp {
+                epoch: stamp.scope_epoch,
+                head: stamp.kind == ScopeKind::Head,
+                workdir,
+            };
+            if stamp.parent_state == Some(ParentState::Pending) {
+                FolderObservation::ParentPending(folder)
+            } else {
+                FolderObservation::Live(folder)
+            }
+        }
     }
 }
 

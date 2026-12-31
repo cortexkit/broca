@@ -11,7 +11,9 @@ use super::{
     StatusError, StatusSource, Value,
 };
 
+#[cfg(test)]
 mod decision_tests;
+#[cfg(test)]
 mod session_tests;
 
 /// Read from the actor's current session, including history already sealed into segments.

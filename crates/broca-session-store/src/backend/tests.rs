@@ -19,6 +19,39 @@ fn addr() -> SessionAddr {
     SessionAddr("0123456789abcdef".into())
 }
 
+#[test]
+fn absent_restore_key_fence_reserves_a_headless_address_and_leaves_with_deleted_files() {
+    let root = root();
+    let address = addr();
+    let backend = LocalBackend::new(&root);
+    block_on(async {
+        backend
+            .write_head(&address, b"test head", None, 1)
+            .await
+            .unwrap();
+        backend.mark_restore_key_absent(&address).unwrap();
+        assert!(backend.restore_key_absent(&address).unwrap());
+        backend.delete_session(&address, 1).await.unwrap();
+        assert!(!backend.restore_key_absent(&address).unwrap());
+
+        let heads = root.join("heads").join(&address.0);
+        std::fs::create_dir_all(&heads).unwrap();
+        backend.mark_restore_key_absent(&address).unwrap();
+        assert!(!heads.join("head").exists());
+        assert!(matches!(
+            backend.read_head(&address).await,
+            Err(error) if error.restore_key_absent()
+        ));
+        assert!(matches!(
+            backend.write_head(&address, b"new chat", None, 1).await,
+            Err(error) if error.restore_key_absent()
+        ));
+        assert!(!heads.join("head").exists());
+    });
+    drop(backend);
+    broca_test_support::remove_rig_dir(root);
+}
+
 #[cfg(feature = "fs-override")]
 #[test]
 fn a_partial_recursive_removal_leaves_the_deleting_head_for_the_next_pass() {

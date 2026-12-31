@@ -23,6 +23,7 @@ pub struct Staged {
     pub handoff: Handoff,
     pub entry: PathBuf,
     pub format: Option<u64>,
+    pub(in crate::store_replacement) files: std::collections::BTreeMap<String, String>,
 }
 
 pub(super) fn bind_input(folder: &Path, step: &PlaceStep) -> CheckResult<(Handoff, Vec<u8>)> {
@@ -148,6 +149,7 @@ pub fn verify_stage(
         handoff,
         entry,
         format,
+        files: hash.files,
     })
 }
 

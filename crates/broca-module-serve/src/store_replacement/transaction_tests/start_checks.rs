@@ -395,6 +395,7 @@ async fn missing_encryption_key_is_refused_only_after_a_settled_answer() {
                     Ok(PreparationKeys {
                         deployment: Arc::new(deployment(cipher)),
                         status: KeyStatus::Settled,
+                        absent: Default::default(),
                     })
                 }),
                 ..Attempt::default()

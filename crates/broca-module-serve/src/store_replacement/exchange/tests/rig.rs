@@ -134,6 +134,9 @@ impl Rig {
             undo: rig.undo.clone(),
             resolved_undo: rig.undo.canonicalize().unwrap(),
             addresses: vec![rig.addr.clone()],
+            kept: Vec::new(),
+            replaced: Vec::new(),
+            reserved: Vec::new(),
             original_present: rig.live().is_dir(),
         };
         let placement = Placement {
@@ -342,6 +345,7 @@ impl Rig {
                 ready(Ok(PreparationKeys {
                     deployment: Arc::new(DeploymentKey::unloaded(None)),
                     status: KeyStatus::Settled,
+                    absent: Default::default(),
                 }))
             },
             |_| Ok(()),

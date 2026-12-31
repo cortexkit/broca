@@ -1,4 +1,3 @@
-use broca_records::floor::ROUTING_ADMISSION_FEATURE;
 use broca_session_store::backend::{LocalBackend, SessionAddr, SessionBackend};
 use broca_session_store::codec::Id128;
 use broca_session_store::directory::DirectoryError;
@@ -9,7 +8,7 @@ use broca_session_store::keys::DeploymentKey;
 use broca_session_store::log::LogError;
 use broca_session_store::record::HarnessHeldResult;
 use broca_session_store::session::restore::{
-    restore_for_replacement, ReplacementEvidence, RestoreError, Restored,
+    restore_for_replacement, ReplacementEvidence, RestoreError, Restored, RECORDED_FORMATS,
 };
 use broca_session_store::session::{Session, SessionError};
 
@@ -233,13 +232,13 @@ fn check_surviving_head(
         selected.next_seq = reopened.next_seq;
     }
     // Start with the entire selected head so even fields unrelated to the history must match.
-    let names_admission = |head: &Head| {
-        head.features
-            .iter()
-            .any(|name| name == ROUTING_ADMISSION_FEATURE)
-    };
-    if published && names_admission(reopened) && !names_admission(&selected) {
-        selected.features.push(ROUTING_ADMISSION_FEATURE.to_owned());
+    // Only the formats that a repair adds from the kept records may differ.
+    if published {
+        for name in RECORDED_FORMATS {
+            if reopened.names(name) && !selected.names(name) {
+                selected.features.push(name.to_owned());
+            }
+        }
         selected.features.sort_unstable();
     }
     if reopened != &selected {
@@ -263,6 +262,7 @@ fn classify_restore_error(error: RestoreError) -> PrepareError {
     match error {
         RestoreError::Backend(error) => error.into(),
         RestoreError::KeyUnavailable => PrepareError::MissingKey,
+        RestoreError::UnsupportedFormat => PrepareError::UnsupportedFormat,
         RestoreError::StillLacking(_) => PrepareError::UnrestorableChat,
     }
 }
@@ -301,10 +301,12 @@ mod tests {
         assert_eq!(compare(&original, false, false), Ok(()));
 
         let mut republished = original.clone();
-        republished.features.push(ROUTING_ADMISSION_FEATURE.into());
-        republished.features.sort_unstable();
-        assert_eq!(compare(&republished, false, false), refused);
-        assert_eq!(compare(&republished, true, false), Ok(()));
+        for name in RECORDED_FORMATS {
+            republished.features.push(name.into());
+            republished.features.sort_unstable();
+            assert_eq!(compare(&republished, false, false), refused);
+            assert_eq!(compare(&republished, true, false), Ok(()));
+        }
         let mut changed_key = republished.clone();
         changed_key.keys[0].deployment += 1;
         assert_eq!(compare(&changed_key, true, false), refused);

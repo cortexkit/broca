@@ -231,6 +231,38 @@ async fn a_run_waits_for_a_saved_reset_and_goes_on_with_its_own_account() {
         .any(|(_, record)| matches!(record, Record::Pause(_))));
 }
 
+#[tokio::test]
+async fn spending_placement_refusal_ends_a_saved_reset_without_another_request() {
+    let run = SavedResetRun::new("saved-reset-placement").await;
+    run.rig.routing.replies.lock().unwrap().extend([
+        Ok(Ok(recorded!("account-continue"))),
+        Ok(Err(serde_json::to_vec(&json!({"code":"account_unservable", "detail":{
+            "reason":"spending_placement_changed", "waiting_for":"saved_reset", "reset_at_ms":run.after(10)
+        }})).unwrap())),
+    ]);
+    run.rig.status_a.store(429, Ordering::SeqCst);
+    let (_, session) = run.rig.session().await;
+    let (commands, task) = run.actor(session);
+    assert!(matches!(
+        send_signed_out(&commands).await,
+        broca_module::actor::SendOutcome::Active { .. }
+    ));
+    wait_questions(&run.rig, 1).await;
+    wait_shown(&run, &commands, 1).await;
+    let sent = run.rig.sent.lock().unwrap().clone();
+    run.set_clock(5);
+    wait_questions(&run.rig, 2).await;
+    actor_idle(&commands).await;
+    let status = run_status(&commands).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["provider_code"], "account_selection_final");
+    assert_eq!(status["error"]["cause"], "spending_placement_changed");
+    assert_eq!(*run.rig.sent.lock().unwrap(), sent);
+    assert_eq!(run.rig.routing.questions().len(), 2);
+    drop(commands);
+    task.await.unwrap().close().await.unwrap();
+}
+
 /// A Stop during the wait ends the run at once, without another question.
 #[tokio::test]
 async fn a_stop_ends_a_run_that_waits_for_a_saved_reset() {

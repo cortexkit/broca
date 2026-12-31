@@ -109,6 +109,12 @@ impl<B: SessionBackend> FinishedSpend<B> {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    pub(super) fn budget_disputed(&self, run_id: &RunId) -> bool {
+        self.spend_budget
+            .as_ref()
+            .is_some_and(|item| item.run_id == *run_id && item.budget.disputed())
+    }
+
     pub(super) fn budget_for(
         &mut self,
         run_id: &RunId,
@@ -121,10 +127,34 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             return Some(tracked.budget.clone());
         }
-        let budget = Arc::new(RunBudget::new(
-            self.executor.spend_budget()?,
-            self.key.clone(),
-        ));
+        let budget = Arc::new(
+            RunBudget::new(self.executor.spend_budget()?, self.key.clone())
+                .from_recovery(mode != StoreRunMode::Fresh)
+                .with_payer_fence(self.payer_fence.clone(), self.retention_clock.clone()),
+        );
+        if let Some(run) = self
+            .session
+            .operations()
+            .run
+            .as_ref()
+            .filter(|run| run.run_id == run_id.0)
+        {
+            budget.started_with_model_placement(run);
+        }
+        if self.had_linked_payer() {
+            if let Some(question) = self
+                .session
+                .operations()
+                .run
+                .as_ref()
+                .filter(|run| run.run_id == run_id.0)
+                .and_then(|run| run.step_spend_question())
+            {
+                // A changed payer can end the run before the spending code runs. Recover the
+                // recorded hold for cleanup without asking the Tracker about an ended run.
+                budget.recover_spend_check(question);
+            }
+        }
         self.spend_budget = Some(TrackedBudget {
             run_id: run_id.clone(),
             budget: budget.clone(),
@@ -149,6 +179,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return;
         }
         let abandoned = self.ended_spend_pause.take_if(|(id, _)| id == run_id);
+        // A mismatch doesn't prove the earlier hold or card is unused. Consult the
+        // durable end as well when cleanup has no live budget after a restart.
+        if finished
+            .and_then(|run| run.end_error.as_ref())
+            .is_some_and(|error| {
+                error["provider_code"] == broca_wire::ACCOUNT_SELECTION_FINAL
+                    && error["cause"] == broca_protocol::error::SPENDING_PLACEMENT_CHANGED
+            })
+            || self.budget_disputed(run_id)
+        {
+            self.spend_budget.take_if(|item| item.run_id == *run_id);
+            self.spend_release_scheduled = Some(run_id.clone());
+            return;
+        }
         // A step can leave an extension unanswered after a queued placement was granted.
         // The original reservation uses the saved placement ID, not the abandoned step ID.
         let earlier_placement = abandoned.as_ref().is_some_and(|(_, pause)| {
@@ -164,7 +208,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         });
         // A question can be abandoned in the opening batch, before the turn
         // ever showed a spending pause. It must not be asked again either.
-        let no_lookup = (abandoned.is_some() && !earlier_placement)
+        let no_lookup = self.payer_locked()
+            || self.linked_payer()
+            || (abandoned.is_some() && !earlier_placement)
             || self.terminal_spending.verified_end(run_id)
             || self.terminal_quarantined(&run_id.0)
             || finished
@@ -181,6 +227,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         if self.marked_cancelled_run.as_ref() == Some(run_id)
+            && finished
+                .and_then(broca_session_loop::spend_limit::FirstStepGrant::unused_hold)
+                .is_none()
             && !self
                 .spend_budget
                 .as_ref()
@@ -211,14 +260,37 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some((budget, recovered)) = budget else {
             return;
         };
+        if let Some(run) = finished {
+            budget.recover_unused_first_step_hold(run);
+            budget.mark_run_ended();
+        }
         if no_lookup {
             // A zero estimate can claim an approval given after Stop. A reservation
             // whose ID was lost on restart must expire at the spending service.
             self.spend_release_scheduled = Some(run_id.clone());
-            budget.release_abandoned_hold(&run_id.0);
+            if self.had_linked_payer() {
+                let (closed, stop) = self.registry.as_ref().map_or_else(
+                    || (Arc::default(), [None, None]),
+                    |registry| {
+                        (
+                            registry.linked_release_signal(&self.key),
+                            [
+                                Some(registry.accepting_drain_signal()),
+                                Some(registry.seal_signal()),
+                            ],
+                        )
+                    },
+                );
+                budget.release_linked_hold(&run_id.0, closed, stop);
+            } else {
+                budget.release_abandoned_hold(&run_id.0);
+            }
             return;
         }
         // Some runs end without the run loop, which would have told the budget how the run started.
+        if let Some(run) = finished {
+            budget.started_with_model_placement(run);
+        }
         if let Some(start) = finished.and_then(|run| run.start.as_ref()) {
             budget.started_with(start);
         }
@@ -333,6 +405,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn arm_spend_limit(&mut self, at_open: bool) {
         if self.inert_run() || self.terminal_held() || self.harness_frozen() {
             self.spend_limit_timer = None;
+            self.spend_roster = None;
             return;
         }
         if self.run.is_some() {
@@ -383,6 +456,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     })
             }
         };
+        let question = self.session.operations().run.as_ref().and_then(|run| {
+            let question = run.step_spend_question()?.clone();
+            Some((question, run.paused == Some(PauseReason::SpendCheck)))
+        });
+        if let Some((question, watches_roster)) =
+            question.filter(|_| self.spend_limit_timer.is_some())
+        {
+            let id = RunId(question.run_id().to_owned());
+            if let Some(budget) = self.budget_for(&id, StoreRunMode::RecheckSpendLimit) {
+                budget.recover_spend_check(&question);
+                if watches_roster && self.spend_roster.is_none() {
+                    self.spend_roster = budget.spend_roster_changes();
+                }
+            }
+            if !watches_roster {
+                self.spend_roster = None;
+            }
+        } else {
+            self.spend_roster = None;
+        }
+    }
+
+    pub(super) async fn spend_roster_changed(&mut self) {
+        let Some(timer) = self.spend_limit_timer.as_mut() else {
+            return;
+        };
+        let Some(tracked) = self
+            .spend_budget
+            .as_ref()
+            .filter(|budget| budget.run_id == timer.run_id)
+        else {
+            return;
+        };
+        if tracked.budget.spend_owner_returned().await {
+            timer.wake_ms = timer.wake_ms.min((self.now_ms)());
+        }
     }
 
     pub(super) fn spend_deadline(&self) -> Option<u64> {
@@ -421,7 +530,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             {
                 // Expiry must not depend on admitting another executor job. In particular,
                 // an unavailable sign-in must not turn a due deadline into a busy loop.
-                if matches!(boundary, Boundary::Check(wait) if wait.expired((self.now_ms)())) {
+                if matches!(boundary, Boundary::Check(wait) if wait.expired((self.now_ms)()))
+                    && !self.linked_payer()
+                {
                     self.record_terminal_error(&id, &CheckWait::unavailable())
                         .await;
                     if self.session.poisoned() || self.unfinished_run().is_some() {

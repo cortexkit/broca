@@ -154,6 +154,7 @@ struct Recorder {
     target: &'static Ring<RunOutcome>,
     now_ms: fn() -> i64,
     run: Option<OpenRun>,
+    settings: Option<broca_session_store::fold::operations::RecordedSettings>,
     /// Outcomes of records appended without a barrier, recorded once a barrier makes them durable.
     unsynced: Vec<RunOutcome>,
 }
@@ -163,10 +164,13 @@ impl Recorder {
     fn appended(&mut self, appended: Appended<'_>, latest: Option<&Run>) {
         match appended {
             Appended::Records {
-                records, durable, ..
+                first,
+                records,
+                durable,
+                ..
             } => {
-                for record in records {
-                    self.project(record, latest);
+                for (offset, record) in records.iter().enumerate() {
+                    self.project(first + offset as u64, record, latest);
                 }
                 if durable {
                     self.release();
@@ -178,6 +182,7 @@ impl Recorder {
             Appended::Replaced => {
                 self.unsynced.clear();
                 self.run = None;
+                self.settings = None;
             }
         }
     }
@@ -188,7 +193,12 @@ impl Recorder {
         }
     }
 
-    fn project(&mut self, record: &Record, latest: Option<&Run>) {
+    fn project(&mut self, seq: u64, record: &Record, latest: Option<&Run>) {
+        use broca_session_store::fold::operations::RecordedSettings;
+        let changed = self
+            .settings
+            .as_mut()
+            .is_some_and(|settings| settings.observe(seq, record));
         if let Record::StepStart(start) = record {
             if let Some(run) = self.run.as_mut().filter(|run| run.run_id == start.run_id) {
                 run.step = Some(start.step_id);
@@ -196,7 +206,24 @@ impl Recorder {
         }
         let (run_id, at_ms, kind) = match record {
             Record::RunStart(start) => {
+                self.settings = Some(RecordedSettings::new(seq, start));
                 self.run = Some(OpenRun::started(start));
+                return;
+            }
+            Record::ModelChange(_) if changed => {
+                if let (Some(run), Some(entry)) = (
+                    &mut self.run,
+                    self.settings.as_ref().and_then(|settings| settings.at(seq)),
+                ) {
+                    let model = &entry.start.model;
+                    run.provider = Some(model.provider_module_id.clone());
+                    run.model = Some(model.model_id.clone());
+                    run.credential = entry
+                        .refrozen_auth
+                        .as_ref()
+                        .or(entry.start.auth_selection.as_ref())
+                        .and_then(credential_of);
+                }
                 return;
             }
             Record::AuthRefrozen(refrozen) => {
@@ -335,6 +362,12 @@ fn observe_into<B: SessionBackend>(
         target,
         now_ms,
         run,
+        settings: session.operations().run.as_ref().and_then(|run| {
+            broca_session_store::fold::operations::RecordedSettings::from_run(
+                session.next_seq().saturating_sub(1),
+                run,
+            )
+        }),
         unsynced: Vec::new(),
     };
     session.add_folded_append_observer(Box::new(move |appended, _, operations| {

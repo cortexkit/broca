@@ -783,6 +783,7 @@ pub(super) fn storage(error: BackendError) -> PartError {
             PartError::Damaged
         }
         BackendError::Io(_) => PartError::Io,
+        error if error.restore_key_absent() => PartError::KeyUnavailable,
         BackendError::Corrupt(_) | BackendError::Fenced | BackendError::NoSuchLog => {
             PartError::Damaged
         }

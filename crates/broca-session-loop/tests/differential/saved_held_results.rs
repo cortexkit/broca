@@ -6,6 +6,9 @@ use broca_session_store::record::{
     HookedHeldResult,
 };
 
+#[path = "saved_held_results/media.rs"]
+mod media;
+
 const SAVED: &str = "saved result for c2";
 
 tokio::task_local! {
@@ -128,25 +131,9 @@ async fn seed_with(
 ) -> Start {
     let mut start = source.cut(source.records.len());
     let mut session = reopen(&start).await;
-    let run = session.operations.run.as_ref().unwrap();
-    let held = run
-        .open_batch
-        .as_ref()
-        .unwrap()
-        .held_reply(position)
-        .unwrap();
     let mut records = vec![
         freeze_record(),
-        Record::HarnessHeldResult(Arc::new(HarnessHeldResult {
-            run_id: run.run_id.clone(),
-            batch_id: held.batch_id.clone(),
-            tool_call_id: held.tool_call_id.clone(),
-            module: held.module.clone(),
-            call_key: held.call_key.clone(),
-            event_id: "late-event".into(),
-            result,
-            hooked,
-        })),
+        saved_record(&session, position, result, hooked),
     ];
     if thawed {
         records.push(thaw_record());
@@ -155,6 +142,32 @@ async fn seed_with(
     drop(session);
     start.records.extend(records);
     start
+}
+
+fn saved_record(
+    session: &Session<&MemoryBackend>,
+    position: usize,
+    result: ToolResult,
+    hooked: Option<HookedHeldResult>,
+) -> Record {
+    let run = session.operations.run.as_ref().unwrap();
+    let held = run
+        .open_batch
+        .as_ref()
+        .unwrap()
+        .held_reply(position)
+        .unwrap();
+    Record::HarnessHeldResult(Arc::new(HarnessHeldResult {
+        run_id: run.run_id.clone(),
+        batch_id: held.batch_id.clone(),
+        tool_call_id: held.tool_call_id.clone(),
+        module: held.module.clone(),
+        call_key: held.call_key.clone(),
+        event_id: "late-event".into(),
+        result,
+        hooked,
+        media: Vec::new(),
+    }))
 }
 
 fn result_of<'a>(records: &'a [Record], id: &str) -> &'a ToolResult {
@@ -354,6 +367,7 @@ async fn frozen_saved_held_result_cancels_and_cannot_revive_after_thaw() {
             let request = Record::CancelRequest(CancelRequest {
                 run_id: run.run_id.clone(),
                 at,
+                reason: None,
             });
             session
                 .append(std::slice::from_ref(&request), true)
@@ -612,6 +626,7 @@ async fn a_cancel_at_a_sign_in_pause_closes_the_held_calls_whatever_became_of_th
     let request = Record::CancelRequest(CancelRequest {
         run_id: session.operations.run.as_ref().unwrap().run_id.clone(),
         at: CancelPoint::Now,
+        reason: None,
     });
     session
         .append(std::slice::from_ref(&request), true)

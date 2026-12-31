@@ -9,9 +9,7 @@ use std::path::Path;
 
 use broca_protocol::BindIdentity;
 use broca_records::move_fence;
-use broca_records::session_storage::{
-    session_storage_class, session_storage_moves, SessionInTwoClasses,
-};
+use broca_records::session_storage::{session_storage_class, SessionInTwoClasses};
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::{known_identity, read_scope_reservation, InventoryUnavailable, SessionAddressError};
@@ -139,11 +137,7 @@ fn is_stored(root: &Path, address: &str) -> io::Result<bool> {
 /// Whether the chat at `address` moved to another computer or into an archive. Its name stays held
 /// for it, also once the copy here is deleted.
 fn has_moved_away(root: &Path, address: &str) -> io::Result<bool> {
-    session_storage_moves(root)
-        .join("fences")
-        .join(address)
-        .with_extension("moved")
-        .try_exists()
+    move_fence::has_moved(root, address)
 }
 
 /// Takes back the address that the import of the cut `cut_id` recorded for `session`, now that the

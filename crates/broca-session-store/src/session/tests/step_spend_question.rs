@@ -88,6 +88,7 @@ fn cancel() -> Record {
     Record::CancelRequest(CancelRequest {
         run_id: RUN.into(),
         at: CancelPoint::Now,
+        reason: None,
     })
 }
 

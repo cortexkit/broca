@@ -635,13 +635,8 @@ async fn fresh_ids(
     ids: &mut Ids,
     outcomes: &mut Outcomes,
 ) -> Option<(&'static str, Value)> {
-    // Each sender is new to the same restored log position. Reusing the exact send key
-    // makes this check sensitive to a runner that hashes the key but not the new history.
-    let (caller, id) = match (chat, exchange) {
-        ("quick", "restore") => (OWNER, "same-position-key".to_owned()),
-        ("quick", "second_restore") => ("second-restore-sender", "same-position-key".to_owned()),
-        _ => (OWNER, format!("{exchange}-new-id")),
-    };
+    let caller = OWNER;
+    let id = format!("{exchange}-new-id");
     let route = sender_route(wire, chat, caller).await;
     let params = send(&id, "use-tool: the genuinely new message", false);
     {

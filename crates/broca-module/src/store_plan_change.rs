@@ -68,6 +68,7 @@ pub(crate) async fn facts<B: SessionBackend>(
                     system_note: refresh.system_note,
                     run_in_progress: refresh.run_in_progress,
                     applies_from_next_run: refresh.applies_from_next_run,
+                    model_timing: refresh.model_timing,
                 }),
                 _ => None,
             });

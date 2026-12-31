@@ -6,9 +6,12 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use subc_protocol::session::{AcceptingDrainCommand, ModuleDrainReady, ACCEPTING_DRAIN_CAPABILITY};
+use subc_protocol::session::{
+    AcceptingDrainCommand, ModuleDrainReady, ACCEPTING_DRAIN_CAPABILITY, DRAIN_WAITING_CAPABILITY,
+};
 use subc_protocol::ModuleHelloAckBody;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     control_flags, now_epoch_ms, send, EgressSender, ErrorBody, Frame, FrameType, LineageRegistry,
@@ -21,11 +24,16 @@ const READY_CORR: u64 = 2;
 const CHECK_INTERVAL: Duration = Duration::from_millis(10);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[path = "serve_accepting_drain/waiting.rs"]
+mod waiting;
+
 #[derive(Clone, Default)]
 pub(super) struct Drain {
     supported: bool,
+    waiting: Option<waiting::Reports>,
     phase: Arc<Mutex<Phase>>,
     sessionless: Arc<AtomicUsize>,
+    pub(super) spending_waits: CancellationToken,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -65,6 +73,11 @@ impl Drop for InFlight {
 impl Drain {
     pub(super) fn negotiated(&self, ack: &ModuleHelloAckBody) -> Self {
         Self {
+            waiting: ack
+                .subc_capabilities
+                .iter()
+                .any(|s| s == DRAIN_WAITING_CAPABILITY)
+                .then(waiting::Reports::default),
             supported: ack
                 .subc_capabilities
                 .iter()
@@ -104,6 +117,7 @@ impl Drain {
                     .checked_add(Duration::from_millis(remaining))
                     .unwrap_or(started);
                 registry.begin_accepting_drain(deadline_ms);
+                self.spending_waits.cancel();
                 let runs_in_flight = registry.slot_counts().runs_in_flight;
                 tracing::info!(target: "lifecycle", ?reason, deadline_ms, runs_in_flight,
                         "accepting drain started; deferring new runs until restart");
@@ -178,6 +192,9 @@ impl Drain {
                     || sessionless != 0
                     || completions_in_flight != 0
                 {
+                    if let Some(reports) = &mut self.waiting {
+                        reports.offer(registry, writer, ver, now);
+                    }
                     self.set_phase(Phase::Accepting {
                         started,
                         deadline,
@@ -223,6 +240,13 @@ impl Drain {
     }
 
     pub(super) fn on_reply(&mut self, frame: &Frame, registry: &LineageRegistry) -> bool {
+        if self
+            .waiting
+            .as_mut()
+            .is_some_and(|reports| reports.received(frame))
+        {
+            return true;
+        }
         let Phase::AwaitingAck { deadline, .. } = self.phase() else {
             return false;
         };
@@ -268,6 +292,7 @@ impl Drain {
 
     fn stop(&mut self, registry: &LineageRegistry) {
         self.set_phase(Phase::Stopping);
+        self.spending_waits.cancel();
         registry.begin_stop();
     }
 }

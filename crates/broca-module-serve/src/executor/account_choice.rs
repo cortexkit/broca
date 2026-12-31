@@ -87,8 +87,7 @@ pub(super) fn resume_asks_routing(
 
 /// A moved run can replace its frozen account only with a routed offer. An unusable answer
 /// clears `resume_asks`, so credential resolution and reporting keep the recorded account.
-/// A spending refusal passes through because the recorded account must not bypass the limit, and
-/// so does a withdrawn model list, which ends the run whatever its account.
+/// A spending limit, a changed placement or a withdrawn list still applies to the recorded account.
 /// When the request wasn't a resume, its admission result passes through unchanged.
 pub(super) fn resumed_choice(
     chosen: Result<AccountChoice, RunError>,
@@ -97,7 +96,8 @@ pub(super) fn resumed_choice(
 ) -> Result<AccountChoice, RunError> {
     match chosen {
         Err(RunError::AccountSelectionRefused(refusal))
-            if refusal.routing_code == SPEND_LIMIT_REACHED =>
+            if refusal.routing_code == SPEND_LIMIT_REACHED
+                || refusal.spending_placement_changed() =>
         {
             Err(RunError::AccountSelectionRefused(refusal))
         }
@@ -139,6 +139,11 @@ pub(super) struct EpisodeAccountPreference<'a> {
     pub(super) admission_id: Option<&'a str>,
     /// Only a recorded account change allows a different serving decision on resume.
     pub(super) moved: bool,
+    pub(super) first_step: Option<(
+        &'a super::first_step_price::History<'a>,
+        Option<&'a broca_records::record::RunConfig>,
+        Option<&'a broca_session_loop::spend_limit::RunBudget>,
+    )>,
 }
 
 impl LiveLoopExecutor {
@@ -200,50 +205,74 @@ impl LiveLoopExecutor {
             }),
         };
         let routing = routing.for_session(&self.plane, &req.session, req.scope.as_ref());
-        let mut refused = None;
-        let ask = broca_module_serve::account_routing::choose_account_keeping_refused(
-            &routing,
-            broca_module_serve::account_routing::ChoiceInputs {
-                catalog_serves: &catalog_serves,
-                account_route: req.account_route.as_ref(),
-                decision_id: req.route_decision_id.as_deref(),
-                service_tier,
-                pool: preference.pool,
-                credential_id: preference.credential_id,
-                conversation_key,
-                inherited_conversation_key,
-                static_credential: &static_credential,
-                caller_named_account: pinned_account.is_some(),
-                model: req.model.model_id.as_str(),
-                session: &req.session,
-                send_id: req.send_id.as_deref(),
-                run_id: &req.run_id.0,
-                initial_input_bytes,
-                hold_cap,
-                head_turn: req.head_turn,
-                warm_credential: preference.warm_credential,
-            },
-            async { Some(listing) },
-            deadline,
-            preference.reuse.map(|(previous, previous_config, clock)| {
-                broca_module_serve::account_routing::AccountReuse {
-                    previous,
-                    previous_config,
-                    caller_method: pinned_method,
-                    clock,
-                    listing: &vault.listing,
+        let ask = async {
+            let mut refused = None;
+            let first_step = if let Some((facts, last_config, budget)) =
+                preference.first_step.filter(|_| {
+                    preference.admission_id.is_none()
+                        && !broca_module::completion_session::is_completion_session(&req.session)
+                }) {
+                if routing.prices_first_step(deadline).await {
+                    let mut estimate = facts.estimate(req, last_config);
+                    if let Some(budget) = budget.filter(|_| facts.ordinary_payer()) {
+                        estimate.names_run = budget.names_approval_run(deadline).await;
+                    }
+                    Some(estimate)
+                } else {
+                    None
                 }
-            }),
-            &mut refused,
-        );
-        let chosen = match send {
+            } else {
+                None
+            };
+            let chosen = broca_module_serve::account_routing::choose_account_with_first_step(
+                &routing,
+                broca_module_serve::account_routing::ChoiceInputs {
+                    catalog_serves: &catalog_serves,
+                    account_route: req.account_route.as_ref(),
+                    decision_id: req.route_decision_id.as_deref(),
+                    service_tier,
+                    pool: preference.pool,
+                    credential_id: preference.credential_id,
+                    conversation_key,
+                    inherited_conversation_key,
+                    static_credential: &static_credential,
+                    caller_named_account: pinned_account.is_some(),
+                    model: req.model.model_id.as_str(),
+                    session: &req.session,
+                    send_id: req.send_id.as_deref(),
+                    run_id: &req.run_id.0,
+                    initial_input_bytes,
+                    hold_cap,
+                    head_turn: req.head_turn,
+                    warm_credential: preference.warm_credential,
+                },
+                async { Some(listing) },
+                deadline,
+                preference.reuse.map(|(previous, previous_config, clock)| {
+                    broca_module_serve::account_routing::AccountReuse {
+                        previous,
+                        previous_config,
+                        caller_method: pinned_method,
+                        clock,
+                        listing: &vault.listing,
+                    }
+                }),
+                &mut refused,
+                first_step,
+            )
+            .await;
+            (chosen, refused)
+        };
+        let answer = match send {
             Some(send) if preference.admission_id.is_none() => send.wait_for_routing(ask).await,
             _ => Ok(ask.await),
-        }
-        .and_then(|answer| answer.map_err(RunError::from));
+        };
         if let Some(send) = send {
             send.routing_answered(began);
         }
-        (chosen, refused)
+        match answer {
+            Ok((chosen, refused)) => (chosen.map_err(RunError::from), refused),
+            Err(error) => (Err(error), None),
+        }
     }
 }

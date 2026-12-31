@@ -109,16 +109,14 @@ async fn compaction_v2_statement_seq_gates_setup_notice_and_ride_and_matches_con
     ];
     for ((method, params), vector) in calls.iter().take(3).zip(vectors) {
         let mut expected: serde_json::Value = serde_json::from_str(vector).unwrap();
-        // The synthetic session has no applied view, newest entry, or signed floor. Broca
-        // detects more causes than the example runner, explicitly names its default service
-        // tier, asks for view anchors, and advertises a 63-entry page limit on Setup. The
-        // notice is its first.
+        // Adapt the contract vectors to this empty session and the capabilities
+        // advertised at Setup. The first notice after Setup has sequence 1.
         expected["params"]
             .as_object_mut()
             .unwrap()
             .remove("signed_floor");
         if method == "compaction.setup" {
-            expected["params"]["model"]["service_tier"] = json!("standard");
+            assert!(params["model"].get("service_tier").is_none());
             expected["params"]
                 .as_object_mut()
                 .unwrap()
@@ -128,7 +126,7 @@ async fn compaction_v2_statement_seq_gates_setup_notice_and_ride_and_matches_con
             expected["params"]["view_anchor"] = json!(true);
             expected["params"]["limits"] = json!({"page": {"max_entries": 63}});
         } else {
-            expected["params"]["conditions"]["model"]["service_tier"] = json!("standard");
+            assert!(params["conditions"]["model"].get("service_tier").is_none());
             expected["params"]["conditions"]
                 .as_object_mut()
                 .unwrap()

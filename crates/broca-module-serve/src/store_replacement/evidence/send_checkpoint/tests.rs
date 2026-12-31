@@ -69,6 +69,9 @@ impl Rig {
                 .join(undo.file_name().unwrap()),
             undo,
             addresses: vec![SessionAddr("ab".repeat(8))],
+            kept: Vec::new(),
+            replaced: Vec::new(),
+            reserved: Vec::new(),
             original_present,
         }
     }
@@ -100,6 +103,7 @@ fn empty() -> OutgoingSendInventory<'static> {
     OutgoingSendInventory {
         published: &[],
         headless: &[],
+        marked: &[],
         batches: BTreeMap::new(),
     }
 }
@@ -207,7 +211,7 @@ async fn collect(
     BTreeMap<SessionAddr, Fingerprints>,
 ) {
     let mut keys = Default::default();
-    let heads = incoming_heads(class, &mut keys, DAMAGED, |_| Ok(())).unwrap();
+    let heads = incoming_heads(class, &mut keys, DAMAGED, false, |_| Ok(())).unwrap();
     let mut published = Vec::new();
     let mut batches = BTreeMap::new();
     for head in heads.published {
@@ -267,15 +271,15 @@ fn pinned_binding_headers_and_exact_seal_json() {
     const FIRST: &str = concat!(
         r#"{"version":1,"exchange":"00000000000000000000000000000001","previous":null,"#,
         r#""addresses":"9c240e013e17c57437e983bdac9cf42712bb8fa96891b82adb7a09aa4fd526b5","length":64,"#,
-        r#""sha256":"c221385b33b9446fbc698988659bd6ac7761cd018d95ba3f027671ec76c51b2e","#,
-        r#""binding":"6cf81c6bc9bdb65ca1c70973d87aabc82816a08b2c48323f75e236d77ffa845a"}"#,
+        r#""sha256":"9aaae75a83b56775f21d00d6d9aec29a2923ec76cd61b97e91a2f43b88dbf905","#,
+        r#""binding":"a3b20093a55ed473c600f6742c023e728988226f39946b254e997cc65e8f7d3d"}"#,
     );
     const SECOND: &str = concat!(
         r#"{"version":1,"exchange":"00000000000000000000000000000002","previous":{"#,
-        r#""exchange":"00000000000000000000000000000001","commitment":"e43a595f7e59c9526f04028ec173deeef86505701e1d75cd9528540667140c40"},"#,
+        r#""exchange":"00000000000000000000000000000001","commitment":"baa97bca8f838a13444e8db2a9e0256aeff6cc4e4f3930872171cefbe4cb82c3"},"#,
         r#""addresses":"9c240e013e17c57437e983bdac9cf42712bb8fa96891b82adb7a09aa4fd526b5","length":64,"#,
-        r#""sha256":"1baafaba055126e5b992bd8ffb2f83b44da02e933dd213eb9bfdd0e091b2949e","#,
-        r#""binding":"53a08858fe4d21fc882135b95dd84eba3545f4ad0b8b4e910b05234cb6063f80"}"#,
+        r#""sha256":"aec803b380e00c8a239c6eb3c0437299cc4f7036f5bd3d69a7d33a120d75aee1","#,
+        r#""binding":"fbfc4abbf3b94a190e52b176d4fb584f6f927ec04be3fb5f3a8588e8e6b6fea9"}"#,
     );
     let rig = Rig::new();
     let lock = rig.lock();
@@ -643,6 +647,7 @@ async fn validates_outgoing_inventory_including_verified_empty_batches() {
             OutgoingSendInventory {
                 published: &published,
                 headless: &headless,
+                marked: &[],
                 batches,
             },
         );
@@ -756,6 +761,7 @@ async fn pointer_publication_refuses_a_different_present_predecessor() {
             OutgoingSendInventory {
                 published: &published,
                 headless: &headless,
+                marked: &[],
                 batches,
             },
         )
@@ -932,6 +938,7 @@ async fn identical_payload_conflicts_refuse_before_touching_either_link() {
                 OutgoingSendInventory {
                     published: &published,
                     headless: &headless,
+                    marked: &[],
                     batches
                 }
             ),
@@ -1096,6 +1103,7 @@ async fn real_plain_and_encrypted_outgoing_receipts_survive_a_retired_run() {
                     OutgoingSendInventory {
                         published: &published,
                         headless: &headless,
+                        marked: &[],
                         batches,
                     },
                 )
@@ -1118,6 +1126,7 @@ async fn real_plain_and_encrypted_outgoing_receipts_survive_a_retired_run() {
                     OutgoingSendInventory {
                         published: &published,
                         headless: &headless,
+                        marked: &[],
                         batches,
                     },
                 )
@@ -1160,6 +1169,7 @@ async fn real_plain_and_encrypted_outgoing_receipts_survive_a_retired_run() {
                 OutgoingSendInventory {
                     published: &published,
                     headless: &headless,
+                    marked: &[],
                     batches,
                 },
             )

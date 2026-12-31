@@ -50,13 +50,13 @@ impl LateResultsFeed for Feed {
 
 #[async_trait::async_trait]
 impl HeldDelivery for Feed {
-    async fn deliver(
+    async fn deliver_outcome(
         &self,
         _: &LateResultRegistration,
         _: &ToolCallId,
-        _: &LateEntry,
-    ) -> Result<(), String> {
-        Ok(())
+        _: broca_module::late_results_puller::LateAnswer<'_>,
+    ) -> Result<broca_module::late_results_puller::HeldDeliveryOutcome, String> {
+        Ok(broca_module::late_results_puller::HeldDeliveryOutcome::Delivered)
     }
 }
 

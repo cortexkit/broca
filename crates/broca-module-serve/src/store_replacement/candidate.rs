@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use broca_module::store_open::replacement::{HistoryExchange, PrepareError, Prepared};
 use broca_records::session_storage::StorageClass;
+use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::durable::{sync, sync_dir};
 use broca_session_store::keys::DeploymentKey;
 use cortexkit_restore::answer::codes;
@@ -21,16 +22,16 @@ use super::evidence::{
 use super::paths::{real_dir, require_same_volume};
 use super::place::verify_stage;
 use super::referenced_setup::{self, SetupError};
-use super::tree::{copy_tree, create_dir, create_file};
+use super::tree::{copy_filtered, create_dir, create_file};
 use super::{
-    recheck_for_first_start_typed, CheckError, CheckResult, CheckedSet, IndexScope,
-    KeyRequirements, StateRootLock, TypedRecheckError,
+    recheck_placement, CheckError, CheckResult, CheckedSet, KeyRequirements, StateRootLock,
 };
 
 mod attempts;
 mod checked_place;
 mod checkpoint;
 mod import;
+mod missing;
 mod outgoing;
 mod returning;
 
@@ -67,6 +68,8 @@ pub struct PreparationKeys {
     /// the key that opens its setup files.
     pub deployment: Arc<DeploymentKey>,
     pub status: KeyStatus,
+    /// Affirmative vault evidence, separate from the completeness of granted-key reads.
+    pub absent: crate::store_key::restore::ConfirmedAbsent,
 }
 
 /// A detached durable class and the source bytes it was built from, not authority to install it.
@@ -76,6 +79,8 @@ pub struct Candidate {
     live: PathBuf,
     old_files: Option<FileList>,
     candidate_files: FileList,
+    closed: Vec<super::evidence::ClosedHead>,
+    installed: Vec<SessionAddr>,
     prepared: Prepared,
 }
 
@@ -96,6 +101,14 @@ impl Candidate {
 
     pub fn prepared(&self) -> &Prepared {
         &self.prepared
+    }
+
+    pub(super) fn closed(&self) -> &[super::evidence::ClosedHead] {
+        &self.closed
+    }
+
+    pub(super) fn installed(&self) -> &[SessionAddr] {
+        &self.installed
     }
 
     /// Under the same lock, after syncing both classes, compare the actual files with the
@@ -161,7 +174,8 @@ struct CandidateBuilder {
     working: PathBuf,
     private: PathBuf,
     live: PathBuf,
-    original_present: bool,
+    old_files: Option<FileList>,
+    working_files: FileList,
 }
 
 impl CandidateBuilder {
@@ -178,30 +192,68 @@ impl CandidateBuilder {
         if original_present {
             require_same_volume(evidence.root(), &live)?;
         }
-        let checked = recheck_for_first_start_typed(
-            lock,
-            &stage.entry,
-            stage.format,
-            &journal.binding.addresses,
-            IndexScope::MatchedRun(&journal.binding.run),
-        )
-        .map_err(|error| match error {
-            TypedRecheckError::AddressSetChanged => DAMAGED,
-            TypedRecheckError::Check(error) => error,
-        })?;
+        let checked = recheck_placement(lock, &stage, &journal.binding)?;
 
         let private = evidence.private_dir();
         require_same_volume(evidence.root(), &private)?;
         let attempt = attempts::begin(&private)?;
         let working = StorageClass::Durable.store_root(&attempt.work);
-        copy_tree(&stage.entry, &working, TreeKind::Entry, &mut *worked)
-            .map_err(stage_copy_error)?;
-        let copied_digest = digest_tree(&working, TreeKind::Entry, &mut *worked)
-            .map_err(stage_copy_error)?
-            .sha256;
-        if stage.handoff.entries[0].digest.as_ref() != Some(&copied_digest) {
+        let installed: Vec<_> = checked.installed().map(|addr| addr.0.as_str()).collect();
+        let from_backup = |path: &str| {
+            address_in_path(path).is_none_or(|addr| installed.binary_search(&addr).is_ok())
+        };
+        let mut working_files = copy_filtered(
+            &stage.entry,
+            &working,
+            TreeKind::Entry,
+            true,
+            from_backup,
+            &mut *worked,
+        )
+        .map_err(stage_copy_error)?;
+        if !stage
+            .files
+            .iter()
+            .filter(|(path, _)| from_backup(path))
+            .eq(&working_files)
+        {
             return Err(DAMAGED);
         }
+        let old_files = if original_present {
+            let old = digest_tree(&live, TreeKind::Class, &mut *worked)?.files;
+            let stays = local_files(&checked);
+            // Backup histories can refer to an earlier part of a chat that stays. Its private
+            // copy supplies those reads, but never receives repair or a history update.
+            let source_files = |path: &str| {
+                path.is_empty()
+                    || (stays(path)
+                        && !path.ends_with("/.DS_Store")
+                        && matches!(path.split('/').next(), Some("heads" | "logs" | "objects")))
+            };
+            let copied = copy_filtered(
+                &live,
+                &working,
+                TreeKind::Class,
+                false,
+                source_files,
+                &mut *worked,
+            )?;
+            if !old
+                .iter()
+                .filter(|(path, _)| source_files(path))
+                .eq(&copied)
+            {
+                return Err(STOPPED);
+            }
+            working_files.extend(copied);
+            Some(old)
+        } else {
+            None
+        };
+        if digest_tree(&working, TreeKind::Entry, &mut *worked)?.files != working_files {
+            return Err(DAMAGED);
+        }
+        check_original(&live, original_present)?;
         write_preparing_marker(&attempt.work, worked)?;
         Ok(Self {
             checked,
@@ -209,7 +261,8 @@ impl CandidateBuilder {
             working,
             private,
             live,
-            original_present,
+            old_files,
+            working_files,
         })
     }
 
@@ -232,12 +285,25 @@ impl CandidateBuilder {
             working,
             private,
             live,
-            original_present,
+            old_files,
+            working_files,
         } = self;
-        let PreparationKeys { deployment, status } = keys;
-        let mut prepared = super::prepare(
-            &checked,
+        let PreparationKeys {
+            deployment,
+            status,
+            absent,
+        } = keys;
+        let installed: Vec<_> = checked.installed().cloned().collect();
+        let backend = LocalBackend::new(&working);
+        let marked = missing::addresses(&backend, &installed, &absent)?;
+        let readable: Vec<_> = installed
+            .iter()
+            .filter(|addr| !marked.contains(*addr))
+            .cloned()
+            .collect();
+        let mut prepared = broca_module::store_open::replacement::prepare_place(
             &attempt.work,
+            &readable,
             Arc::clone(&deployment),
             at_ms,
             |_| worked(1),
@@ -247,7 +313,7 @@ impl CandidateBuilder {
         if !prepared.unverified_parts.is_empty() {
             return Err(BAD_INPUT);
         }
-        if !prepared.chats.keys().eq(checked.addresses()) {
+        if !prepared.chats.keys().eq(&readable) {
             return Err(DAMAGED);
         }
         if let Some(exchange) = exchange {
@@ -268,33 +334,72 @@ impl CandidateBuilder {
         )
         .await
         .map_err(|error| setup_error(error, status))?;
-        let selected = import::Selection::read(&working, checked.addresses(), setup, worked)?;
+        let mut selected = import::Selection::read(&working, &installed, setup, worked)?;
+        selected.mark_opaque(&working, &marked, &working_files, worked)?;
 
         let path = private.join(&attempt.candidate);
-        check_original(&live, original_present)?;
-        let old_files = if original_present {
-            let copied = copy_tree(&live, &path, TreeKind::Class, &mut *worked);
-            check_original(&live, true)?;
-            Some(copied?)
+        check_original(&live, old_files.is_some())?;
+        let mut candidate_files = if let Some(old) = &old_files {
+            let stays = local_files(&checked);
+            let copied = copy_filtered(&live, &path, TreeKind::Class, true, &stays, &mut *worked)?;
+            if !old.iter().filter(|(path, _)| stays(path)).eq(&copied) {
+                return Err(STOPPED);
+            }
+            copied
         } else {
             create_dir(&path)?;
             sync_dir(&private)?;
-            None
+            FileList::new()
         };
-        let mut candidate_files = old_files.clone().unwrap_or_default();
         selected
             .transfer(&working, &path, &deployment, &mut candidate_files, worked)
             .map_err(|error| setup_error(error, status))?;
-        check_original(&live, original_present)?;
+        let candidate_read_error = |error| {
+            // A private file changed after it was selected. That calls for a fresh attempt,
+            // not a refusal claiming the same bytes were already damaged in the backup.
+            match digest_tree(&path, TreeKind::Class, |_| Ok(())) {
+                Ok(actual) if actual.files == candidate_files => error,
+                _ => STOPPED,
+            }
+        };
+        broca_module::store_open::replacement::check_place_parts(
+            &path,
+            &installed,
+            &checked.replaced,
+            &deployment,
+            |_| worked(1),
+        )
+        .await
+        .map_err(|error| candidate_read_error(prepare_error(error, status)))?;
+        let closed =
+            super::closed::heads(&path, Some(&deployment)).map_err(candidate_read_error)?;
+        check_original(&live, old_files.is_some())?;
         Ok(Candidate {
             name: attempt.candidate,
             path,
             live,
             old_files,
             candidate_files,
+            closed,
+            installed,
             prepared,
         })
     }
+}
+
+fn local_files(checked: &CheckedSet) -> impl Fn(&str) -> bool + '_ {
+    let replaced: Vec<_> = checked
+        .replaced
+        .iter()
+        .map(|addr| addr.0.as_str())
+        .collect();
+    move |path| address_in_path(path).is_none_or(|addr| replaced.binary_search(&addr).is_err())
+}
+
+fn address_in_path(path: &str) -> Option<&str> {
+    let (group, tail) = path.split_once('/')?;
+    matches!(group, "heads" | "logs" | "objects" | "retained")
+        .then(|| tail.split('/').next().unwrap_or(tail))
 }
 
 fn check_placed(

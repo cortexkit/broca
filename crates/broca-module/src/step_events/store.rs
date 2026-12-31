@@ -187,6 +187,7 @@ pub(crate) struct Observer {
     incarnation: String,
     first_live_seq: u64,
     runs: BTreeMap<String, Run>,
+    settings: Option<broca_session_store::fold::operations::RecordedSettings>,
     completed: BTreeMap<(String, u64), Vec<CompletedAttempt>>,
     unsynced: Vec<StepFinished>,
     emitted: BTreeSet<String>,
@@ -217,6 +218,7 @@ impl Observer {
             incarnation: incarnation.iter().map(|b| format!("{b:02x}")).collect(),
             first_live_seq,
             runs: BTreeMap::new(),
+            settings: None,
             completed: BTreeMap::new(),
             unsynced: Vec::new(),
             emitted: BTreeSet::new(),
@@ -307,6 +309,14 @@ impl Observer {
         }
     }
 
+    pub(crate) fn seed_settings(
+        &mut self,
+        seq: u64,
+        run: &broca_session_store::fold::operations::Run,
+    ) {
+        self.settings = broca_session_store::fold::operations::RecordedSettings::from_run(seq, run);
+    }
+
     fn refrozen(&mut self, run_id: &str, config: &serde_json::Value, context_limit: Option<u64>) {
         if let Some(run) = self.runs.get_mut(run_id) {
             run.frozen_render_config.clone_from(config);
@@ -362,13 +372,36 @@ impl Observer {
                 self.views.clear();
                 self.unsynced.clear();
                 self.completed.clear();
+                self.settings = None;
             }
         }
     }
 
     fn record(&mut self, seq: u64, record: &Record) {
+        use broca_session_store::fold::operations::RecordedSettings;
+        let changed = self
+            .settings
+            .as_mut()
+            .is_some_and(|settings| settings.observe(seq, record));
         match record {
-            Record::RunStart(start) => self.run_start(start),
+            Record::RunStart(start) => {
+                self.settings = Some(RecordedSettings::new(seq, start));
+                self.run_start(start);
+            }
+            Record::ModelChange(_) if changed => {
+                if let Some(settings) = self
+                    .settings
+                    .as_ref()
+                    .and_then(|settings| settings.at(seq))
+                    .cloned()
+                {
+                    self.seed_run(
+                        &settings.start,
+                        settings.refrozen_render.as_ref(),
+                        settings.refrozen_auth.as_ref(),
+                    );
+                }
+            }
             Record::ConfigRefrozen(refrozen) => {
                 self.refrozen(
                     &refrozen.run_id,

@@ -9,6 +9,8 @@ use broca_session_store::{
 
 #[path = "store_moves/adopted.rs"]
 mod adopted;
+#[path = "store_moves/folder_retirement.rs"]
+mod folder_retirement;
 #[path = "store_moves/harness_freeze.rs"]
 mod harness_freeze;
 #[path = "store_moves/replacement.rs"]
@@ -30,10 +32,12 @@ async fn rig_awaiting_key(
     broca_module::store_open::StoreRuntimeSetup,
 ) {
     std::fs::create_dir_all(&path).unwrap();
+    let index = Arc::new(broca_store::SqliteStore::open(path.join("run-index.db")).unwrap());
     let slot = Arc::new(broca_module::store_open::StoreSlot::awaiting_key(&path, 7));
     let setup = broca_module::store_open::StoreRuntimeSetup {
         outgoing_receipts: None,
         state_root: path.clone(),
+        run_index: Some(index.clone()),
         executor: Arc::new(NoRuns),
         idle_ttl: std::time::Duration::from_secs(60),
         import_roots: None,
@@ -46,7 +50,6 @@ async fn rig_awaiting_key(
     if !open_late {
         slot.open_without_key(&setup).await.unwrap();
     }
-    let index = Arc::new(broca_store::SqliteStore::open(path.join("run-index.db")).unwrap());
     // Boot's census: every session already stored here is in the session-ref index.
     broca_store::session_refs::migrate(
         &path.join("run-index.db"),
@@ -173,6 +176,7 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
         .await;
         let session = BindIdentity::new("broca-unscoped-v1", "broca", "store-move");
         seed(&source, &session, true).await;
+        let evidence = folder_evidence::plant(&source, &session);
         media_miss(&source, &session).await;
         assert_eq!(
             source
@@ -297,6 +301,10 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
         }
         from.call("release", release).await.unwrap();
         assert_eq!(
+            folder_evidence::read(&source, &evidence),
+            broca_store::session_folder::FolderRead::Absent
+        );
+        assert_eq!(
             source
                 .registry
                 .memory_report()
@@ -378,7 +386,30 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
             "at_cut"
         );
         from.call("import", back.clone()).await.unwrap();
+        let source_backend = LocalBackend::new(StorageClass::Durable.store_root(&source.root));
+        let source_key = source.registry.store_runtime().unwrap();
+        let source_head = || {
+            let (bytes, _) = source_backend.read_stored_head(&addr).unwrap().unwrap();
+            broca_session_store::head::open(&bytes, source_key.deployment())
+                .unwrap()
+                .0
+        };
+        let before_return = source_head();
+        let evidence = folder_evidence::plant_with_identity(
+            &source,
+            &session,
+            StorageClass::Durable,
+            before_return.session_id.0,
+            before_return.incarnation.0,
+        );
         from.call("activate", back).await.unwrap();
+        assert_eq!(
+            folder_evidence::read(&source, &evidence),
+            broca_store::session_folder::FolderRead::Absent
+        );
+        let returned = source_head();
+        assert_eq!(returned.session_id, before_return.session_id);
+        assert_eq!(returned.incarnation, before_return.incarnation);
         source.registry.check_move(&session, true).unwrap();
         media_miss(&source, &session).await;
         assert_eq!(
@@ -1055,15 +1086,22 @@ async fn an_encrypted_activation_left_at_boot_finishes_once_the_key_loads() {
     to.call("import", params.clone()).await.unwrap();
     to.call("activate", params.clone()).await.unwrap();
     pending(&receiver, "activate", Step::Imported, params.clone());
+    let evidence = folder_evidence::plant(&receiver, &session);
+    let before = folder_evidence::read(&receiver, &evidence);
 
     let (receiver, slot, setup) = rig_awaiting_key(receiver_root, door.clone(), false).await;
     receiver.service.reconcile_boot().await.unwrap();
+    assert_eq!(folder_evidence::read(&receiver, &evidence), before);
     assert!(
         receiver.registry.check_move(&session, true).is_err(),
         "the activation finished before the key could read the session"
     );
     slot.load(&setup, key()).await.unwrap();
     receiver.service.reconcile_pending_cuts().await.unwrap();
+    assert_eq!(
+        folder_evidence::read(&receiver, &evidence),
+        broca_store::session_folder::FolderRead::Absent
+    );
     receiver.registry.check_move(&session, true).unwrap();
 }
 

@@ -18,7 +18,7 @@ use super::{missing_key, CheckError, CheckResult, KeyStatus, PreparationKeys, DA
 
 mod inventory;
 
-pub(super) use inventory::{check_keys, inventory, recheck_inventory};
+pub(super) use inventory::{check_keys, inventory, recheck_inventory, undo_inventory};
 
 #[derive(Default)]
 pub(super) struct OutgoingRead {
@@ -30,10 +30,14 @@ pub(super) async fn read(
     class: &Path,
     heads: &IncomingHeads,
     keys: &PreparationKeys,
+    closed: impl Fn(&SessionAddr, &broca_session_store::head::Residence) -> bool,
 ) -> CheckResult<OutgoingRead> {
     let mut outgoing = OutgoingRead::default();
     for chat in &heads.published {
-        let (batch, history_version) = read_chat(class, chat, keys).await?;
+        if chat.key_absent {
+            continue;
+        }
+        let (batch, history_version) = read_chat(class, chat, keys, &closed).await?;
         #[cfg(test)]
         crate::store_replacement::transaction_tests::at(
             crate::store_replacement::transaction_tests::READ_OUTGOING_LEDGER,
@@ -48,8 +52,41 @@ async fn read_chat(
     class: &Path,
     chat: &IncomingHead,
     keys: &PreparationKeys,
+    closed: &impl Fn(&SessionAddr, &broca_session_store::head::Residence) -> bool,
 ) -> CheckResult<(Fingerprints, u64)> {
-    let view = view_chat(LocalBackend::new(class), chat, keys).await?;
+    let view = match Session::view(
+        LocalBackend::new(class),
+        chat.addr.clone(),
+        &chat.triple,
+        &keys.deployment,
+    )
+    .await
+    {
+        Ok(view) => view,
+        Err(SessionError::SessionMoved { .. } | SessionError::SessionArchived { .. }) => {
+            let backend = LocalBackend::new(class);
+            let bytes = checks::read_current_head(&backend, &chat.addr, DAMAGED)?;
+            let (head, _) = broca_session_store::head::open(&bytes, &keys.deployment)
+                .map_err(|error| head_open_refusal(error, keys.status))?;
+            if !matches!(
+                head.residence,
+                broca_session_store::head::Residence::Moved(_)
+                    | broca_session_store::head::Residence::Archived(_)
+            ) || !closed(&chat.addr, &head.residence)
+            {
+                return Err(DAMAGED);
+            }
+            Session::view_closed_for_restore(
+                backend,
+                chat.addr.clone(),
+                &chat.triple,
+                &keys.deployment,
+            )
+            .await
+            .map_err(|error| session_refusal(error, keys.status))?
+        }
+        Err(error) => return Err(session_refusal(error, keys.status)),
+    };
     // Collect complete batches and refuse any recovery that cannot account for lost sends.
     Fingerprints::collect(&view)
         .await

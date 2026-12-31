@@ -167,6 +167,30 @@ async fn expired_kept_folders_without_a_matching_record_are_retained_and_reporte
 }
 
 #[tokio::test]
+async fn an_expired_kept_return_with_a_file_of_somebody_else_stays_whole() {
+    let (store, kept) = returned(Cipher::None).await;
+    let rig = &store.rig;
+    let lock = acquire(&rig.state).unwrap();
+    fs::write(kept.join("notes.txt"), b"mine").unwrap();
+    let before = snapshot(&kept);
+    let now = test_time(&rig.state, RETURNED + 31 * DAY);
+    sweep_exchanges(&lock, &store.key, now, &CancellationToken::new());
+    assert_eq!(snapshot(&kept), before);
+}
+
+/// The clock can be set back after an exchange. An age that can't be told isn't an old one.
+#[tokio::test]
+async fn a_kept_return_from_the_future_stays() {
+    let (store, kept) = returned(Cipher::None).await;
+    let rig = &store.rig;
+    let lock = acquire(&rig.state).unwrap();
+    let before = snapshot(&kept);
+    let now = test_time(&rig.state, RETURNED - 1);
+    sweep_exchanges(&lock, &store.key, now, &CancellationToken::new());
+    assert_eq!(snapshot(&kept), before);
+}
+
+#[tokio::test]
 async fn undo_after_send_checkpoint_expiry_reopens_no_forward_list_and_binds_the_short_file() {
     for cipher in CIPHERS {
         let store = EditedStore::new(cipher, true).await;

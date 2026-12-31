@@ -288,6 +288,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     run.refrozen_render.as_ref(),
                     run.refrozen_auth.as_ref(),
                 );
+                observer.seed_settings(self.session.next_seq().saturating_sub(1), run);
             }
         }
         self.session

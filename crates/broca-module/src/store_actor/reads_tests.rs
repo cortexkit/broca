@@ -987,6 +987,10 @@ fn shape(reply: StoreReadReply) -> String {
             Ok(head) => serde_json::to_value(&head.reply).unwrap().to_string(),
             Err(error) => format!("{error:?}"),
         },
+        StoreReadReply::ModelChangeCosts(reply) => match reply {
+            Ok(reply) => serde_json::to_value(reply).unwrap().to_string(),
+            Err(error) => format!("{error:?}"),
+        },
         StoreReadReply::Page(page) => match page {
             Ok(page) => format!(
                 "{} {:?}",
@@ -1016,6 +1020,7 @@ fn shape(reply: StoreReadReply) -> String {
         StoreReadReply::Entries(entries) => format!("{entries:?}"),
         StoreReadReply::AuthorizationOwnership(ownership) => format!("{ownership:?}"),
         StoreReadReply::AuthorizationChecks(checks) => format!("{checks:?}"),
+        StoreReadReply::LinkedScope(scope) => format!("{scope:?}"),
         StoreReadReply::AuthorizationRead(admitted) => format!("{admitted:?}"),
         StoreReadReply::AuthorizationSubmissionSender(sender) => format!("{sender:?}"),
         StoreReadReply::RunResult(reply) => match reply {
@@ -1381,6 +1386,7 @@ async fn compare_reads_at_every_step_at() {
                 broca_session_store::record::CancelRequest {
                     run_id: "r9".into(),
                     at: broca_session_store::record::CancelPoint::Now,
+                    reason: None,
                 },
             )],
             true,

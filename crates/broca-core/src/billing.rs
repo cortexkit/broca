@@ -287,7 +287,7 @@ pub struct RunBilling {
 }
 
 /// A run's spending hold is tied to its start, not to accounts selected later.
-fn admission_id_at_start<'a>(
+pub fn admission_id_at_start<'a>(
     queued_placement_id: Option<&'a str>,
     config: &'a broca_records::record::RunConfig,
     run_id: &RunId,
@@ -336,6 +336,22 @@ struct OpenRun {
 }
 
 impl OpenRun {
+    fn apply_model_settings(
+        &mut self,
+        config: &broca_records::record::RunConfig,
+        admission_id: &Option<String>,
+        ts_ms: u64,
+    ) -> u32 {
+        self.pause_candidate = None;
+        let retries = self.retries_used;
+        self.close_segment(false);
+        self.config.clone_from(config);
+        self.admission_id.clone_from(admission_id);
+        self.freeze_ts_ms = Some(ts_ms);
+        self.segment_open = true;
+        retries
+    }
+
     fn new(
         source_instance_id: &str,
         run_id: RunId,
@@ -601,9 +617,7 @@ impl OpenRun {
 /// and freeze timestamps come only from fields present in the records. Records that
 /// lack those fields therefore produce `None` rather than using a rebuild-time clock.
 pub fn compute_segments(records: &[BillingRecord], source_instance_id: &str) -> Vec<SpendSegment> {
-    compute_segments_matching(records, None, source_instance_id, None)
-        .0
-        .segments
+    compute_segments_matching(records, None, source_instance_id, None).segments
 }
 
 /// Compute billing-homogeneous segments for one target run without constructing
@@ -613,9 +627,7 @@ pub fn compute_segments_for_run(
     run_id: &RunId,
     source_instance_id: &str,
 ) -> Vec<SpendSegment> {
-    compute_segments_matching(records, Some(run_id), source_instance_id, None)
-        .0
-        .segments
+    compute_segments_matching(records, Some(run_id), source_instance_id, None).segments
 }
 
 /// [`compute_segments_for_run`], with the step shares its segments counted. `attempt_seqs`
@@ -634,16 +646,15 @@ pub fn compute_run_billing(
         source_instance_id,
         Some(attempt_seqs),
     )
-    .0
 }
 
-/// The segments and shares, with the target run's admission id for its recorded attempts.
+/// The segments and shares of the selected runs.
 fn compute_segments_matching(
     records: &[BillingRecord],
     target_run: Option<&RunId>,
     source_instance_id: &str,
     attempt_seqs: Option<&[u64]>,
-) -> (RunBilling, Option<String>) {
+) -> RunBilling {
     let mut output = Vec::new();
     let mut shares = Vec::new();
     let mut open: Option<OpenRun> = None;
@@ -756,6 +767,22 @@ fn compute_segments_matching(
                     current.config.auth_selection = Some(auth_selection.clone());
                     current.freeze_ts_ms = *ts_ms;
                     current.segment_open = true;
+                }
+            }
+            BillingEvent::ModelSettings {
+                config,
+                admission_id,
+                ts_ms,
+            } => {
+                if let Some((_, effective, _, placement)) =
+                    latest_run.as_ref().and_then(|run| episodes.get_mut(run))
+                {
+                    effective.clone_from(config);
+                    placement.clone_from(admission_id);
+                }
+                if let Some(current) = &mut open {
+                    closed_retries_used = closed_retries_used
+                        .saturating_add(current.apply_model_settings(config, admission_id, *ts_ms));
                 }
             }
             BillingEvent::StepFinished {
@@ -912,14 +939,10 @@ fn compute_segments_matching(
             }
         }
     }
-    let admission_id = target_run.and_then(|run| episodes.remove(run)?.3);
-    (
-        RunBilling {
-            segments: output,
-            shares,
-        },
-        admission_id,
-    )
+    RunBilling {
+        segments: output,
+        shares,
+    }
 }
 
 /// Record version 2 only when the saved run configuration explicitly uses the

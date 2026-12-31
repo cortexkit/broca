@@ -373,10 +373,16 @@ impl StoreWarmer {
             }
             // Skipped without a report. It is due again shortly, so a model list that may be used
             // again in time still keeps the cache.
-            Err(crate::executor::WarmError::Withheld(_)) if !expired() => {
+            Err(
+                crate::executor::WarmError::Withheld(_)
+                | crate::executor::WarmError::SpendingCheckSkipped(_),
+            ) if !expired() => {
                 return WarmTick::Skipped;
             }
-            Err(crate::executor::WarmError::Withheld(_)) => {
+            Err(
+                crate::executor::WarmError::Withheld(_)
+                | crate::executor::WarmError::SpendingCheckSkipped(_),
+            ) => {
                 return stop("unsupported", "cache_expired".into());
             }
             Err(error) => {
@@ -492,6 +498,9 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         mode: crate::executor::StoreRunMode,
         media: &mut Option<crate::store_media::StoreRunMediaWait>,
     ) -> Option<(Arc<StoreWarmer>, RunWarming)> {
+        if self.payer_locked() || self.linked_payer() {
+            return None;
+        }
         use crate::executor::StoreRunMode;
         use broca_protocol::request::KeepWarm;
         use broca_session_loop::writer::Writer as _;

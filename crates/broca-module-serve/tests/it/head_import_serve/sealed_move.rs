@@ -6,6 +6,7 @@ use tokio::io::AsyncWriteExt as _;
 
 const PAGE: &str = OP_HARNESS_MOVE_LIST_PAGE;
 
+mod adopt_import;
 mod imported_display;
 mod reply_method;
 

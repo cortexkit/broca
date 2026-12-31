@@ -47,6 +47,9 @@ impl Record {
         }
         match self {
             Record::RunStart(start) => SetupParts::Kept(start_parts(start)),
+            Record::ModelChange(change) => {
+                kept(change.settings.as_ref().map_or(&[], |s| s.setup.as_slice()))
+            }
             Record::SetupStub(stub) => kept(&stub.parts),
             Record::SessionRefresh(refresh) => kept(&refresh.setup),
             Record::SessionAdopted(adopted) => {

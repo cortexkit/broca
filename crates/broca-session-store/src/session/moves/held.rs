@@ -113,6 +113,9 @@ impl Export {
         class: &str,
         deployment: &DeploymentKey,
     ) -> Result<Option<Self>, Error> {
+        if store.restore_key_absent(addr).map_err(BackendError::from)? {
+            return Err(Error::SetupKeyUnavailable);
+        }
         let Some((stored, version)) = store.read_stored_head(addr)? else {
             return Ok(None);
         };

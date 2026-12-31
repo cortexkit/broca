@@ -1147,6 +1147,7 @@ async fn spending_terminal_pre_append_checks_prove_no_log_write() {
         bind: &bind,
         account_allows: None,
         queued_start: None,
+        selected: None,
     });
     assert!(matches!(
         writer.append(&close, true).await,

@@ -77,10 +77,6 @@ impl Left {
     }
 }
 
-fn folder(state_root: &Path) -> PathBuf {
-    state_root.join("session-store-moves/fences")
-}
-
 /// Where the mark of the session at `address` is, whether or not there is one.
 pub fn left_path(state_root: &Path, address: &str) -> PathBuf {
     history_path(state_root, address, None)
@@ -88,10 +84,7 @@ pub fn left_path(state_root: &Path, address: &str) -> PathBuf {
 
 /// The mark of exactly this history, never a mark left by another copy at the same address.
 pub fn history_path(state_root: &Path, address: &str, history: Option<&str>) -> PathBuf {
-    folder(state_root).join(match history {
-        Some(history) => format!("{address}.{history}.left"),
-        None => format!("{address}.left"),
-    })
+    super::history_path(&fence_folder(state_root), address, history, "left")
 }
 
 fn version(history: Option<&str>) -> u64 {
@@ -100,13 +93,6 @@ fn version(history: Option<&str>) -> u64 {
     } else {
         LEGACY_VERSION
     }
-}
-
-fn is_history(text: &str) -> bool {
-    text.len() == 32
-        && text
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The mark of the session at `address`, or `None` when it has none.
@@ -174,15 +160,8 @@ pub fn carry_history(
         ));
     }
     let source = history_path(state_root, address, old);
-    let mut bytes = match fs::read(&source) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        // Something that is no file has no bytes to copy, and never will. Publish a mark that
-        // keeps the session closed.
-        Err(_) if fs::metadata(&source).is_ok_and(|entry| !entry.is_file()) => Vec::new(),
-        // A disk that fails once may answer the next start. An empty mark would close the
-        // session for good, so the exchange stops here and is tried again.
-        Err(error) => return Err(error),
+    let Some(mut bytes) = read_to_carry(&source)? else {
+        return Ok(());
     };
     if let Ok(mark) = serde_json::from_slice(&bytes)
         .map_err(invalid)
@@ -193,7 +172,7 @@ pub fn carry_history(
         }
         bytes = serde_json::to_vec(&mark.with_history(Some(new))).map_err(invalid)?;
     }
-    let parent = folder(state_root);
+    let parent = fence_folder(state_root);
     durable_dir(state_root, &parent)?;
     // Undo runs alone under the state lock. Reuse one temporary name even when a retry draws
     // a different history identity, so repeated cuts do not accumulate temporary files.
@@ -224,7 +203,7 @@ pub fn write_left(state_root: &Path, address: &str, mark: &Left) -> io::Result<(
 /// Makes a mark that was read back durable. The process that wrote it may have ended after the
 /// file was in place but before its folder was synced.
 pub fn settle_left(state_root: &Path) -> io::Result<()> {
-    durable_dir(state_root, &folder(state_root))
+    durable_dir(state_root, &fence_folder(state_root))
 }
 
 /// Removes the mark of the session at `address`, durably. Only for a session that is gone.
@@ -239,27 +218,7 @@ pub fn remove_history(state_root: &Path, address: &str, history: Option<&str>) -
 
 /// The addresses and optional histories named by mark files. Reads no mark contents.
 pub fn left_names(state_root: &Path) -> io::Result<Vec<(String, Option<String>)>> {
-    let entries = match fs::read_dir(folder(state_root)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let name = entry?.file_name();
-        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".left")) else {
-            continue;
-        };
-        let (address, history) = match stem.split_once('.') {
-            Some((address, history)) if is_history(history) => (address, Some(history.to_owned())),
-            None => (stem, None),
-            _ => continue,
-        };
-        if crate::part_names::is_address(address) {
-            names.push((address.to_owned(), history));
-        }
-    }
-    Ok(names)
+    fence_names(state_root, "left")
 }
 
 /// The addresses with a mark, each once even when several histories were left. Reads no mark.

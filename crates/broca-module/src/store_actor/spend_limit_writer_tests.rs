@@ -16,6 +16,8 @@ mod admission;
 mod audit;
 #[path = "pause_handoff_tests.rs"]
 mod pause_handoff;
+#[path = "spend_limit_writer_tests/spend_check_exact.rs"]
+mod spend_check_exact;
 #[path = "spend_limit_writer_tests/spend_check_replay.rs"]
 mod spend_check_replay;
 #[path = "spend_limit_writer_tests/terminal_close.rs"]
@@ -32,6 +34,7 @@ fn limit(spent: u64) -> SpendLimit {
 
 #[derive(Default)]
 struct Budget {
+    exact: Mutex<spend_check_exact::Tracker>,
     require_answer: std::sync::atomic::AtomicBool,
     unanswered: std::sync::atomic::AtomicBool,
     removed: std::sync::atomic::AtomicBool,
@@ -53,6 +56,57 @@ struct Budget {
 
 #[async_trait::async_trait]
 impl BudgetOwner for Budget {
+    async fn observe_payer(
+        &self,
+        _: &broca_protocol::SessionScope,
+        _: tokio::time::Instant,
+    ) -> Option<broca_core::payer_observation::PayerObservation> {
+        panic!("the ordinary spending fixture does not observe a payer")
+    }
+
+    fn writes_spend_checks(&self) -> bool {
+        self.exact.lock().unwrap().enabled
+    }
+    async fn spend_check_owner(&self) -> Option<broca_session_loop::spend_limit::SpendCheckOwner> {
+        self.exact.lock().unwrap().owner.clone()
+    }
+    async fn exact_step_verdict(
+        &self,
+        _: &broca_session_loop::spend_limit::SpendCheckOwner,
+        params: Value,
+        _: broca_session_loop::spend_limit::RecheckGuard<'_>,
+        _: tokio::time::Instant,
+        payer: Option<broca_session_loop::spend_limit::ExactPayer<'_>>,
+    ) -> broca_session_loop::spend_limit::SpendCheckReply {
+        assert!(payer.is_none(), "ordinary questions omit payer evidence");
+        let (reply, cut, reply_gate) = {
+            let mut exact = self.exact.lock().unwrap();
+            let id = params["request_id"]
+                .as_str()
+                .expect("budget request id")
+                .to_owned();
+            exact.asked.push(params);
+            let reply = exact.opened.get(&id).cloned().map_or_else(
+                || exact.replies.pop_front().expect("scripted exact verdict"),
+                |answer| broca_session_loop::spend_limit::SpendCheckReply::Answer(Box::new(answer)),
+            );
+            if exact.deduplicate_openings {
+                if let broca_session_loop::spend_limit::SpendCheckReply::Answer(answer) = &reply {
+                    exact.opened.insert(id, (**answer).clone());
+                }
+            }
+            (reply, exact.cut.take(), exact.reply_gate.take())
+        };
+        if let Some(cut) = cut {
+            cut.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if let Some((arrived, send_reply)) = reply_gate {
+            arrived.send(()).unwrap();
+            send_reply.await.unwrap();
+        }
+        reply
+    }
     fn must_wait_for_verdict(&self) -> bool {
         self.require_answer.load(Ordering::SeqCst)
     }
@@ -64,9 +118,14 @@ impl BudgetOwner for Budget {
             && !self.plan_covered.load(Ordering::SeqCst)
     }
     fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> {
+        let exact = self.exact.lock().unwrap();
+        if exact.unpriced {
+            return None;
+        }
+        let price = exact.price.max(1.0);
         Some(broca_provider::spec::CostSchedule {
-            input: Some(1.0),
-            output: Some(2.0),
+            input: Some(price),
+            output: Some(2.0 * price),
             ..Default::default()
         })
     }
@@ -149,6 +208,7 @@ struct Executor {
     cancel_on_entry: std::sync::atomic::AtomicBool,
     /// Something refused the input of every new run before the run was started.
     input_refused: std::sync::atomic::AtomicBool,
+    first_tool_after_admission: std::sync::atomic::AtomicBool,
     /// Refuses the next run before its start, after routing gave it this hold.
     refused_with_hold: Mutex<Option<String>>,
     fail_cancellation: std::sync::atomic::AtomicBool,
@@ -260,6 +320,7 @@ struct Accounts<'a> {
     budget: &'a RunBudget,
     recheck: bool,
     admission_pause: Option<SpendLimitPause>,
+    payer_fence: Option<broca_session_loop::payer_fence::PayerFence>,
 }
 
 #[async_trait::async_trait]
@@ -312,6 +373,9 @@ impl AccountContinue<Model> for Accounts<'_> {
     }
     fn recheck_spend_limit(&self) -> bool {
         self.recheck
+    }
+    fn payer_fence(&self) -> Option<&broca_session_loop::payer_fence::PayerFence> {
+        self.payer_fence.as_ref()
     }
 }
 
@@ -398,6 +462,7 @@ impl RunExecutor for Executor {
             executor: self,
             budget: &budget,
             recheck,
+            payer_fence: writer.payer_fence().cloned(),
             admission_pause: waiting_at_admission.then(|| SpendLimitPause {
                 detail: SpendLimitReached::new(limit(21 + checks as u64))
                     .with_causes(serde_json::json!([{"code":"private-cause"}])),
@@ -410,10 +475,18 @@ impl RunExecutor for Executor {
             quota_wall: (fresh && matches!(self.lane, Lane::Continuation))
                 || (initial && matches!(self.lane, Lane::AccountLimit)),
             first_tool: matches!(self.lane, Lane::Tool)
-                || (initial && matches!(self.lane, Lane::ToolHeld)),
+                || (initial && matches!(self.lane, Lane::ToolHeld))
+                || self.first_tool_after_admission.load(Ordering::SeqCst),
         };
         let tools = pause_handoff::Tools::new(matches!(self.lane, Lane::ToolHeld));
-        let stop = CancellationToken::new();
+        let (stop, drain) = self
+            .budget
+            .exact
+            .lock()
+            .unwrap()
+            .restart_signals
+            .take()
+            .unwrap_or_default();
         if initial && matches!(self.lane, Lane::Restart) {
             stop.cancel();
         }
@@ -441,7 +514,7 @@ impl RunExecutor for Executor {
             keep_warm: None,
             account_reports: None,
             max_same_account_wait: Default::default(),
-            accepting_drain: None,
+            accepting_drain: drain,
             auth_selection: auth,
             step_progress: None,
             model_call_ready: None,
@@ -514,6 +587,7 @@ struct Fixture {
     root: std::path::PathBuf,
     clock: Clock,
     backend: &'static MemoryBackend,
+    deployment: broca_session_store::keys::DeploymentKey,
 }
 
 impl Fixture {
@@ -526,6 +600,16 @@ impl Fixture {
         name: &str,
         lane: Lane,
         replies: Vec<BudgetReply>,
+    ) -> Self {
+        Self::with_deployment(admission_id, name, lane, replies, deployment()).await
+    }
+
+    async fn with_deployment(
+        admission_id: &str,
+        name: &str,
+        lane: Lane,
+        replies: Vec<BudgetReply>,
+        deployment: broca_session_store::keys::DeploymentKey,
     ) -> Self {
         let root = broca_test_support::scratch_root()
             .join(format!("spend-limit-{name}-{}", std::process::id()));
@@ -541,7 +625,7 @@ impl Fixture {
             backend,
             SessionAddr(ADDR.into()),
             triple(),
-            &deployment(),
+            &deployment,
             false,
         )
         .await
@@ -555,6 +639,7 @@ impl Fixture {
             dispatched_jobs: Default::default(),
             cancel_on_entry: Default::default(),
             input_refused: Default::default(),
+            first_tool_after_admission: Default::default(),
             refused_with_hold: Default::default(),
             fail_cancellation: Default::default(),
             pause_return: Mutex::new(None),
@@ -586,6 +671,7 @@ impl Fixture {
             root,
             clock,
             backend,
+            deployment,
         }
     }
 
@@ -686,7 +772,7 @@ impl Fixture {
             self.backend,
             SessionAddr(ADDR.into()),
             &triple(),
-            &deployment(),
+            &self.deployment,
         )
         .await
         .unwrap();

@@ -87,6 +87,25 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for CaptureLayer {
     }
 }
 
+/// Call this in a test before it sets a log subscriber of its own for its thread or future. Tests
+/// of one program run at the same time, and without this a log line that another thread reaches
+/// first can stay silent for all of them.
+pub fn keep_log_interest() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        tracing::subscriber::set_global_default(Registry::default().with(CaptureLayer))
+            .expect("log assertions need the shared global capture subscriber");
+        // tracing-core's single-dispatcher fast path asks the registering
+        // thread's default instead of the global registry. Keep two registered
+        // dispatchers alive so a temporary local default cannot poison a new
+        // callsite's interest for other threads. The inert anchor records nothing.
+        static CACHE_ANCHOR: OnceLock<tracing::Dispatch> = OnceLock::new();
+        CACHE_ANCHOR
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
 /// A capture scope, isolated from concurrent tests by its root span.
 ///
 /// Instrument every future that should contribute events with [`Self::scope_future`].
@@ -109,20 +128,7 @@ impl Default for LogCapture {
 
 impl LogCapture {
     pub fn new() -> Self {
-        static INSTALL: Once = Once::new();
-        INSTALL.call_once(|| {
-            tracing::subscriber::set_global_default(Registry::default().with(CaptureLayer))
-                .expect("log assertions need the shared global capture subscriber");
-            // tracing-core's single-dispatcher fast path asks the registering
-            // thread's default instead of the global registry. Keep two registered
-            // dispatchers alive so a temporary local default cannot poison a new
-            // callsite's interest for other threads. The inert anchor records nothing.
-            static CACHE_ANCHOR: OnceLock<tracing::Dispatch> = OnceLock::new();
-            CACHE_ANCHOR.get_or_init(|| {
-                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
-            });
-            tracing::callsite::rebuild_interest_cache();
-        });
+        keep_log_interest();
         let logs = CapturedLogs::default();
         let span = tracing::trace_span!(parent: None, "broca_test_log_capture");
         span.with_subscriber(|(id, dispatch)| {

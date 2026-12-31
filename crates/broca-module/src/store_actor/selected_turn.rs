@@ -1,12 +1,13 @@
-//! Selected turns and sends that opt out of spending-limit handling stay queued on this reader.
+//! Selected turns keep their queue position without being eligible to join another run.
 
 use super::*;
 use broca_records::floor::{PREPAID_REFUSAL_FEATURE, SELECTED_TURN_FEATURE};
 use broca_session_loop::inert::marked_send;
 use broca_session_store::fold::operations::Pending;
 
-#[cfg(test)]
 pub(super) mod decision;
+mod intake;
+mod start;
 #[cfg(test)]
 mod tests;
 
@@ -49,6 +50,14 @@ impl FirstToDrain {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    pub(super) fn runs_selected_turns(&self) -> bool {
+        crate::registry::SELECTED_TURN_ENABLED
+            || self
+                .registry
+                .as_ref()
+                .is_some_and(|registry| registry.runs_selected_turns())
+    }
+
     pub(super) fn reads_selected_turns(&self) -> bool {
         self.session
             .head()

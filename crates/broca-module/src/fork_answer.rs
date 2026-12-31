@@ -77,6 +77,7 @@ const FORK_ID_PREFIX: &str = "fork-";
 /// Why a fork operation was refused. A refusal never stores an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ForkError {
+    BillingOwner(broca_core::payer_observation::PayerFailure),
     InvalidParams {
         field: String,
         message: String,
@@ -108,6 +109,7 @@ pub enum ForkError {
     HeldElsewhere,
     /// The fork could not be served right now; retrying may succeed.
     Transient(String),
+    SpendCheckUnavailable(broca_session_loop::spend_limit::SpendUnavailable),
 }
 
 impl ForkError {
@@ -115,6 +117,7 @@ impl ForkError {
     pub fn code(&self) -> &'static str {
         use cortexkit_role_llm_runner::errors;
         match self {
+            Self::BillingOwner(refusal) => refusal.code(),
             Self::InvalidParams { .. } => errors::INVALID_PARAMS,
             Self::ScopeOwnerMismatch => errors::SCOPE_OWNER_MISMATCH,
             Self::UnknownFork => errors::UNKNOWN_FORK,
@@ -129,12 +132,16 @@ impl ForkError {
             Self::SessionLeft => errors::SESSION_LEFT,
             Self::HeldElsewhere => errors::SESSION_HELD_ELSEWHERE,
             Self::Transient(_) => errors::TRANSIENT,
+            Self::SpendCheckUnavailable(_) => {
+                broca_session_loop::spend_limit::SpendUnavailable::CODE
+            }
         }
     }
 
     /// The refusal's message, for a person reading it.
     pub fn message(&self) -> String {
         match self {
+            Self::BillingOwner(refusal) => refusal.message().into(),
             Self::InvalidParams { message, .. } => message.clone(),
             Self::ScopeOwnerMismatch => "this caller may not fork the session".into(),
             Self::UnknownFork => "no such fork".into(),
@@ -160,12 +167,14 @@ impl ForkError {
             Self::SessionLeft => "this session's chat went on in another session".into(),
             Self::HeldElsewhere => "this session moved to another computer or is archived".into(),
             Self::Transient(reason) => reason.clone(),
+            Self::SpendCheckUnavailable(error) => error.message.clone(),
         }
     }
 
     /// The refusal's `detail`, when its code has one.
     pub fn detail(&self) -> Option<Value> {
         match self {
+            Self::BillingOwner(refusal) => Some(json!({"class": refusal.class()})),
             Self::InvalidParams { field, .. } => Some(json!({ "field": field })),
             Self::AccountHeld {
                 routing_code,
@@ -191,6 +200,10 @@ impl ForkError {
                 Some(cause) => json!({ "cause": cause }),
                 None => json!({}),
             }),
+            Self::SpendCheckUnavailable(error) => error
+                .causes
+                .as_ref()
+                .map(|causes| json!({"causes": causes})),
             _ => None,
         }
     }
@@ -1335,6 +1348,7 @@ impl ForkManager {
                     .into(),
             )
         })?;
+        crate::billing_owner::check_fork_payer(&read.view.operations.owner)?;
         let Rebuilt {
             request: rebuilt,
             media,
@@ -1590,6 +1604,9 @@ impl ForkManager {
                         ForkError::CatalogWithdrawn(refusal)
                     }
                     ForkCallRefusal::Transient(message) => ForkError::Transient(message),
+                    ForkCallRefusal::SpendCheckUnavailable(error) => {
+                        ForkError::SpendCheckUnavailable(error)
+                    }
                     ForkCallRefusal::Unsupported(reason) => {
                         tracing::warn!(target: "fork", session = ?fork.key, run_id = %admission_id, error = ?reason, "the executor does not support this fork");
                         ForkError::Unsupported(

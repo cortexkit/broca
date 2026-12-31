@@ -11,6 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::release;
 
+mod session_hold;
+
 const ANSWER: &str = "saved answer for the held call";
 
 async fn parked() -> Side {
@@ -44,6 +46,7 @@ async fn saved_record(side: &Side, at: usize, result: ToolResult) -> Record {
         event_id: format!("synthetic-event-{at}"),
         result,
         hooked: None,
+        media: Vec::new(),
     }))
 }
 
@@ -371,6 +374,7 @@ async fn saved_held_frozen_cancel_closes_once_on_the_open_actor_or_after_restart
             cut.push(Record::CancelRequest(CancelRequest {
                 run_id: "r1".into(),
                 at,
+                reason: None,
             }));
         }
         seed(&side, &cut).await;

@@ -66,6 +66,7 @@ pub(super) async fn post_tool(
         .await;
     Resolved {
         result: settled.result,
+        saved_media: Vec::new(),
         outcome: CallOutcome::Completed,
         reason: settled.reason,
         scope_end: None,

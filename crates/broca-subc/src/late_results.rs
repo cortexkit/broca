@@ -48,6 +48,16 @@ pub async fn withdraw_held_call(
     call: &broca_core::tool_plane::LateResultRegistration,
     session_identity: bool,
 ) -> Result<Withdrawn, serde_json::Value> {
+    withdraw_held_call_with_reason(conn, describer, call, session_identity, None).await
+}
+
+pub async fn withdraw_held_call_with_reason(
+    conn: &SubcConnection,
+    describer: &dyn ScopeDescriber,
+    call: &broca_core::tool_plane::LateResultRegistration,
+    session_identity: bool,
+    reason: Option<&str>,
+) -> Result<Withdrawn, serde_json::Value> {
     if conn.consumer_module_id().is_none() {
         return Ok(withdraw_error(
             false,
@@ -75,7 +85,7 @@ pub async fn withdraw_held_call(
             }))
         }
     };
-    let result = withdraw_on_route(conn, &route.handle, &call.call_key, federated).await;
+    let result = withdraw_on_route(conn, &route.handle, &call.call_key, federated, reason).await;
     drop(route);
     if let (Some(epoch), Ok((_, answer))) = (later_epoch, &result) {
         if answer["code"] == "withdraw_not_permitted" {
@@ -171,35 +181,53 @@ async fn withdraw_on_route(
     route: &RouteHandle,
     call_key: &str,
     federated: bool,
+    mut reason: Option<&str>,
 ) -> Result<Withdrawn, serde_json::Value> {
-    use cortexkit_role_tool_provider::withdraw::{caller_verdict, WithdrawArguments};
-    let body = serde_json::to_vec(&WithdrawArguments::new(call_key).into_request())
-        .expect("withdraw request serializes");
-    match conn
-        .route_request_terminal_with_deadline(route, body, REPLY_TIMEOUT)
-        .await
-    {
-        Ok(Ok(bytes)) => {
-            let body = serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| serde_json::json!({"unreadable_body": bytes}));
-            Ok((caller_verdict(Ok(&body)), body))
-        }
-        Ok(Err(bytes)) => {
-            let raw = serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| serde_json::json!({"unreadable_body": bytes}));
-            let error = serde_json::from_slice::<ErrorBody>(&bytes).unwrap_or_else(|error| {
-                ErrorBody::new("invalid_withdraw_reply", error.to_string())
-            });
-            if refused_before_delivery(&error.code) {
-                return Err(raw);
+    use cortexkit_role_tool_provider::withdraw::{caller_verdict, refuses_the_reason};
+    loop {
+        return match conn
+            .route_request_terminal_with_deadline(
+                route,
+                withdraw_body(call_key, reason),
+                REPLY_TIMEOUT,
+            )
+            .await
+        {
+            Ok(Ok(bytes)) => {
+                let body = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| serde_json::json!({"unreadable_body": bytes}));
+                Ok((caller_verdict(Ok(&body)), body))
             }
-            let verdict = withdrawal_refusal(federated, error);
-            Ok((verdict, raw))
-        }
-        Err(error) if never_delivered(&error) => before_delivery(federated, error),
-        // The request was sent, or may have been: nothing says that the provider didn't get it.
-        Err(error) => Ok(withdraw_error(federated, error)),
+            Ok(Err(bytes)) => {
+                let raw = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|_| serde_json::json!({"unreadable_body": bytes}));
+                let error = serde_json::from_slice::<ErrorBody>(&bytes).unwrap_or_else(|error| {
+                    ErrorBody::new("invalid_withdraw_reply", error.to_string())
+                });
+                if reason.is_some() && refuses_the_reason(&error) {
+                    reason = None;
+                    continue;
+                }
+                if refused_before_delivery(&error.code) {
+                    return Err(raw);
+                }
+                let verdict = withdrawal_refusal(federated, error);
+                Ok((verdict, raw))
+            }
+            Err(error) if never_delivered(&error) => before_delivery(federated, error),
+            // The request was sent, or may have been: nothing says that the provider didn't get it.
+            Err(error) => Ok(withdraw_error(federated, error)),
+        };
     }
+}
+
+pub(crate) fn withdraw_body(call_key: &str, reason: Option<&str>) -> Vec<u8> {
+    use cortexkit_role_tool_provider::withdraw::WithdrawArguments;
+    let mut args = WithdrawArguments::new(call_key);
+    if let Some(reason) = reason {
+        args = args.with_reason(reason);
+    }
+    serde_json::to_vec(&args.into_request()).expect("withdraw request serializes")
 }
 
 /// A withdrawal ended by `error` before it was sent: `Err` when it may be sent again, and its
@@ -258,7 +286,7 @@ const PERMANENT_FED_WITHDRAWAL_REFUSALS: &[&str] = &[
     "fed_unknown_module",
 ];
 
-fn withdrawal_refusal(
+pub(crate) fn withdrawal_refusal(
     federated: bool,
     error: ErrorBody,
 ) -> cortexkit_role_tool_provider::withdraw::WithdrawVerdict {
@@ -670,7 +698,7 @@ mod tests {
             );
             module.reply(&request, br#"{"answer":"withdrawn"}"#.to_vec());
         });
-        let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false)
+        let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false, None)
             .await
             .unwrap();
         assert_eq!(
@@ -694,12 +722,70 @@ mod tests {
                 let request = module.next_request().await;
                 module.reply(&request, serde_json::to_vec(&answer).unwrap());
             });
-            let (verdict, body) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false)
-                .await
-                .unwrap();
+            let (verdict, body) =
+                withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false, None)
+                    .await
+                    .unwrap();
             assert!(!verdict.retries());
             assert_eq!(body, raw);
             provider.await.unwrap();
+        }
+    }
+
+    /// An older provider that refuses the member has withdrawn nothing, so its approval card would
+    /// stay open. It is asked once more without the reason, and for no other refused field.
+    #[tokio::test]
+    async fn withdraw_route_asks_once_more_without_a_refused_reason() {
+        use cortexkit_role_tool_provider::errors::invalid_request;
+        use cortexkit_role_tool_provider::withdraw::{
+            withdraw_reasons::PERSON_STOPPED, WithdrawVerdict, REASON_FIELD, TARGET_CALL_KEY_FIELD,
+        };
+
+        for (refused, asks) in [
+            (vec![REASON_FIELD], 2),
+            (vec![REASON_FIELD, REASON_FIELD], 2),
+            (vec![TARGET_CALL_KEY_FIELD], 1),
+        ] {
+            let (feed, mut module) = feed(Duration::from_millis(500));
+            let ((verdict, _), arguments) = tokio::join!(
+                async {
+                    withdraw_on_route(
+                        &feed.conn,
+                        &feed.route,
+                        "lineage:4",
+                        false,
+                        Some(PERSON_STOPPED),
+                    )
+                    .await
+                    .unwrap()
+                },
+                async {
+                    let mut arguments = Vec::new();
+                    for ask in 0..asks {
+                        let request = module.next_request().await;
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.body).unwrap();
+                        arguments.push(body["arguments"].clone());
+                        match refused.get(ask) {
+                            Some(field) => {
+                                module.refuse_with(&request, &invalid_request(field, "refused"))
+                            }
+                            None => module.reply(&request, br#"{"answer":"withdrawn"}"#.to_vec()),
+                        };
+                    }
+                    arguments
+                }
+            );
+            let named = json!({"call_key": "lineage:4", "reason": PERSON_STOPPED});
+            let bare = json!({"call_key": "lineage:4"});
+            assert_eq!(arguments, [named, bare][..asks], "{refused:?}");
+            assert_eq!(
+                verdict == WithdrawVerdict::NeverRan,
+                refused.len() < asks,
+                "{refused:?}: {verdict:?}"
+            );
+            assert!(!verdict.retries(), "{refused:?}");
+            assert!(module.take_written_for_test().is_empty(), "{refused:?}");
         }
     }
 
@@ -716,9 +802,10 @@ mod tests {
                 let request = module.next_request().await;
                 module.refuse(&request, code);
             });
-            let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false)
-                .await
-                .unwrap();
+            let (verdict, raw) =
+                withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false, None)
+                    .await
+                    .unwrap();
             assert_eq!(verdict.retries(), retries, "{code}");
             assert_eq!(raw["code"], code);
             provider.await.unwrap();
@@ -747,7 +834,8 @@ mod tests {
             let (feed, mut module) = feed(Duration::from_millis(500));
             let ((verdict, raw), ()) = tokio::join!(
                 async {
-                    let answer = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true);
+                    let answer =
+                        withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true, None);
                     answer.await.unwrap()
                 },
                 async {
@@ -762,7 +850,7 @@ mod tests {
         let (feed, mut module) = feed(Duration::from_millis(500));
         let ((verdict, raw), ()) = tokio::join!(
             async {
-                let answer = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true);
+                let answer = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true, None);
                 answer.await.unwrap()
             },
             async {

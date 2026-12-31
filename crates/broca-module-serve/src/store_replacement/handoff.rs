@@ -19,7 +19,9 @@ use sha2::{Digest, Sha256};
 use subc_client_rs::{CallError, SubcConsumer};
 
 use super::evidence::return_record::refuse_pending_return;
-use super::{check_restore_run, check_typed, CheckError, CheckResult, Checked, StateRootLock};
+use super::{
+    check_entry_typed, check_restore_run, CheckError, CheckResult, Checked, StateRootLock,
+};
 
 pub(super) const MODULE: &str = "broca";
 pub(super) const ENTRY: &str = "broca/session-store-durable";
@@ -338,7 +340,7 @@ pub fn preflight_typed(call: &Call, reply: &RestoreRunReply) -> CheckResult<Pref
     handoff.verify().map_err(folder_check_error)?;
     let source = handoff.entry(ENTRY).map_err(folder_check_error)?;
     refuse_pending_return(&state)?;
-    let checked = check_typed(&state, &source, format)?;
+    let checked = check_entry_typed(&state, &source, format, Some(plan.this_computer))?;
     Ok(Preflight {
         checked,
         source,

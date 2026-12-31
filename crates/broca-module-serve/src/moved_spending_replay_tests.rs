@@ -249,24 +249,15 @@ async fn run_starts(session: &Session<&'static MemoryBackend>) -> usize {
         .count()
 }
 
-/// The account switch is fixture data. The live executor writes the spending pause itself,
-/// then replays its saved request after another reopen. Only the approved account can send.
-#[tokio::test]
-async fn a_moved_runs_refused_readmission_is_replayed_after_a_reopen_and_sends_once() {
-    if !run_catalog_drift_child(
-        "saved_admission::recorded::moved_spending_replay::a_moved_runs_refused_readmission_is_replayed_after_a_reopen_and_sends_once",
-    ) {
-        return;
-    }
-    let _catalog = install_queued_ultrafast_catalog();
-    let rig = MovedRig::start("moved-spending-replay").await;
-
+async fn cut_after_recorded_move(
+    rig: &MovedRig,
+    http: &ResumeHttpFixture,
+) -> Session<&'static MemoryBackend> {
     // Freeze the first account and provider address, then drop the job before the first step.
     rig.routing.answer(approved(FIRST_KEY));
-    let http = resume_http_fixture().await;
     let mut session = store_session().await;
     let cut = rig
-        .run(&mut session, StoreRunMode::Fresh, &http, Arc::default())
+        .run(&mut session, StoreRunMode::Fresh, http, Arc::default())
         .await;
     assert!(cut.is_none(), "the first job was cut at its durable start");
     assert!(http.requests.lock().unwrap().is_empty());
@@ -316,6 +307,72 @@ async fn a_moved_runs_refused_readmission_is_replayed_after_a_reopen_and_sends_o
     )
     .await
     .unwrap();
+    session
+}
+
+#[tokio::test]
+async fn spending_placement_changed_ends_the_restart_without_using_either_account() {
+    if !run_catalog_drift_child("saved_admission::recorded::moved_spending_replay::spending_placement_changed_ends_the_restart_without_using_either_account") {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let rig = MovedRig::start("moved-approval-dispute").await;
+    let http = resume_http_fixture().await;
+    let session = cut_after_recorded_move(&rig, &http).await;
+    *rig.view.lock().unwrap() = "after-restart-view";
+    let mut session = reopened(session.backend().snapshot()).await;
+    let first = records(&session).await.last().unwrap().0;
+    let reads = rig.vault.requests().len();
+    let routes = rig.routing.asked().len();
+    rig.routing.answer(Ok(Err(
+        br#"{"code":"account_unservable","detail":{"reason":"spending_placement_changed"}}"#
+            .to_vec(),
+    )));
+    let owner = Arc::new(Owner::default());
+    let result = rig
+        .run(&mut session, StoreRunMode::Resume, &http, owner.clone())
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(result.reason, RunFinishReason::Error);
+    assert!(result.paused.is_none());
+    assert_eq!(rig.routing.asked().len(), routes + 1);
+    assert!(!rig.vault.requests()[reads..]
+        .iter()
+        .any(|(method, _)| method == "credential.get_scoped"));
+    assert!(http.requests.lock().unwrap().is_empty());
+    assert!(owner.verdicts.lock().unwrap().is_empty());
+    assert!(owner.released.lock().unwrap().is_empty());
+    assert_eq!(kinds_after(&session, first).await, ["end"]);
+    assert_eq!(
+        session
+            .operations
+            .run
+            .as_ref()
+            .unwrap()
+            .end_error
+            .as_ref()
+            .unwrap()["cause"],
+        "spending_placement_changed"
+    );
+    rig.vault.assert_healthy();
+    let _ = std::fs::remove_dir_all(&rig.root);
+}
+
+/// The account switch is fixture data. The live executor writes the spending pause itself,
+/// then replays its saved request after another reopen. Only the approved account can send.
+#[tokio::test]
+async fn a_moved_runs_refused_readmission_is_replayed_after_a_reopen_and_sends_once() {
+    if !run_catalog_drift_child(
+        "saved_admission::recorded::moved_spending_replay::a_moved_runs_refused_readmission_is_replayed_after_a_reopen_and_sends_once",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let rig = MovedRig::start("moved-spending-replay").await;
+    let http = resume_http_fixture().await;
+    let mut session = cut_after_recorded_move(&rig, &http).await;
     let (restart_seq, _) = latest_pause(&session).await;
 
     // The restarted process resumes the moved run under a newer view of the keys; routing refuses

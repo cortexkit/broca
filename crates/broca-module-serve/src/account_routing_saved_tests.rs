@@ -332,6 +332,7 @@ async fn spending_replay_keeps_its_mapping_counters_and_log_sentences() {
         let cache = ListingCache::default();
         cache.store(listing(&["apikey:a"]));
         let events = Arc::new(Mutex::new(Vec::new()));
+        broca_test_support::keep_log_interest();
         let subscriber = tracing_subscriber::registry().with(AccountLogs(events.clone()));
         let choice = replay_saved_admission(&client, &saved, &cache, &|_| false, None)
             .with_subscriber(subscriber)

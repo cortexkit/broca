@@ -14,6 +14,7 @@ pub(super) fn undelivered_ends() -> Vec<ServeError> {
         submission_id: "sub-ended".into(),
         outcome,
         reason,
+        cause: None,
     };
     vec![
         ended("superseded", None),
@@ -21,6 +22,7 @@ pub(super) fn undelivered_ends() -> Vec<ServeError> {
         ended("not_delivered", Some(send::REASON_CATALOG_WITHDRAWN)),
         ended("not_delivered", Some(send::REASON_ROUTING_REFUSED)),
         ended("not_delivered", Some("start_refused")),
+        ended("not_delivered", Some("spend_check_unavailable")),
         ended("not_delivered", Some("spend_limit_reached")),
         ended(
             "not_delivered",
@@ -118,6 +120,7 @@ async fn completion_of_unknown_delivery_says_so_and_is_not_made_again() {
         submission_id: "sub-damaged".into(),
         outcome: cortexkit_role_llm_runner::send::states::FINISHED,
         reason: None,
+        cause: None,
     };
     let sessions = Arc::new(FakeSessions::default());
     sessions

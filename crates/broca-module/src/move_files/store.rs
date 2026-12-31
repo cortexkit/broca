@@ -1,4 +1,6 @@
 use super::*;
+use crate::store_head::folder_claim::retirement::RetirementError;
+use broca_session_store::codec::hex;
 mod returning;
 use broca_records::session_storage::StorageClass;
 use broca_session_store::{
@@ -134,6 +136,32 @@ impl FileCutArtifacts {
             .join("session-store-moves/staging")
             .join(cut)
             .join(broca_core::session_addr(&plan.session))
+    }
+    /// Only this cut's private copy of this session. A retry can find it already gone.
+    pub(super) fn discard_staging(
+        &self,
+        cut: &str,
+        plan: &PlannedSession,
+    ) -> Result<(), ErrorBody> {
+        let staged = self.store_staged(cut, plan);
+        match std::fs::remove_dir_all(&staged) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unavailable(error)),
+        }
+        // Other sessions of the same cut can still be here. Never remove them recursively.
+        match std::fs::remove_dir(staged.parent().unwrap()) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(unavailable(error)),
+        }
     }
     pub(super) fn store_export(&self, plan: &PlannedSession) -> Result<Export, ErrorBody> {
         let frame = moves::last_export(&plan.bytes)
@@ -456,8 +484,10 @@ impl FileCutArtifacts {
         match op {
             Op::Prepare => {
                 self.driver.cache_store_stream(cut, plan, op).await?;
-                let (_, version) = export.head(&addr, runtime.deployment()).map_err(failure)?;
-                move_fence::freeze(
+                let (head, version) = export.head(&addr, runtime.deployment()).map_err(failure)?;
+                let incarnation = hex(&head.incarnation.0);
+                let history = head.history_identity.map(|id| hex(&id.0));
+                move_fence::freeze_history(
                     &self.state_root,
                     &sidecar,
                     &Freeze {
@@ -466,6 +496,10 @@ impl FileCutArtifacts {
                         lineage_id: plan.lineage_id.clone(),
                         store_head_version: Some(version),
                     },
+                    history.as_deref().map(|identity| move_fence::MovedHistory {
+                        incarnation: &incarnation,
+                        identity,
+                    }),
                 )
                 .map_err(unavailable)?
                 .map_err(unavailable)?;
@@ -478,7 +512,23 @@ impl FileCutArtifacts {
                 let Request::Release(release) = request else {
                     return Err(unavailable("release request missing"));
                 };
+                if !matches!(
+                    &release.target,
+                    ReleaseTarget::Holder { .. } | ReleaseTarget::Archive { .. }
+                ) {
+                    return Err(unavailable("unknown release target"));
+                }
+                let retirement = runtime
+                    .retire_folder_evidence(&plan.session)
+                    .map_err(|error| retirement_failure(op, error))?;
                 let deployment = runtime.deployment();
+                let (head, _) = export.head(&addr, deployment).map_err(failure)?;
+                let incarnation = hex(&head.incarnation.0);
+                let history = head.history_identity.map(|id| hex(&id.0));
+                let history = history.as_deref().map(|identity| move_fence::MovedHistory {
+                    incarnation: &incarnation,
+                    identity,
+                });
                 let released = match &release.target {
                     ReleaseTarget::Holder { holder, holder_box } => {
                         moves::release(
@@ -501,8 +551,11 @@ impl FileCutArtifacts {
                         )
                         .await
                     }
-                    _ => return Err(unavailable("unknown release target")),
+                    _ => unreachable!("the release target was checked"),
                 };
+                if released.is_ok() {
+                    retirement.invalidate();
+                }
                 runtime
                     .settled_runs()
                     .forget_media(&addr.0, crate::store_status::ForgetMediaReason::MoveRelease);
@@ -510,14 +563,19 @@ impl FileCutArtifacts {
                 runtime.forget_sealed_view_summary(&addr);
                 self.registry.end_parked_subscribers(&plan.session);
                 match &release.target {
-                    ReleaseTarget::Holder { holder, .. } => {
-                        move_fence::release(&self.state_root, &sidecar, cut, holder)
-                    }
-                    ReleaseTarget::Archive { archive } => move_fence::release_to_archive(
+                    ReleaseTarget::Holder { holder, .. } => move_fence::release_history(
+                        &self.state_root,
+                        &sidecar,
+                        cut,
+                        holder,
+                        history,
+                    ),
+                    ReleaseTarget::Archive { archive } => move_fence::release_history_to_archive(
                         &self.state_root,
                         &sidecar,
                         cut,
                         archive.as_str(),
+                        history,
                     ),
                     _ => unreachable!("the head release checked the target"),
                 }
@@ -615,6 +673,9 @@ impl FileCutArtifacts {
                     )
                     .map_err(unavailable)?;
                 }
+                let retirement = runtime
+                    .retire_folder_evidence(&plan.session)
+                    .map_err(|error| retirement_failure(op, error))?;
                 // A deletion of an earlier copy that a crash cut short is finished first: later it
                 // would take the files that arrive here.
                 for class in StorageClass::ALL {
@@ -634,6 +695,7 @@ impl FileCutArtifacts {
                 if goes_on && !stream.exists() {
                     self.driver.cache_store_stream(cut, plan, op).await?;
                 }
+                let history = view.head().history_identity.map(|id| hex(&id.0));
                 let activated = export.activate(
                     &self.store_staged(cut, plan),
                     &StorageClass::ALL
@@ -645,6 +707,9 @@ impl FileCutArtifacts {
                     runtime.deployment(),
                     &self.state_root,
                 );
+                if activated.is_ok() {
+                    retirement.invalidate();
+                }
                 runtime.settled_runs().forget_media(
                     &addr.0,
                     crate::store_status::ForgetMediaReason::MoveActivate,
@@ -652,13 +717,29 @@ impl FileCutArtifacts {
                 activated.map_err(failure)?;
                 runtime.forget_sealed_view_summary(&addr);
                 moves::activation_step(&self.state_root).map_err(unavailable)?;
-                move_fence::unlink(&sidecar.with_extension("moved")).map_err(unavailable)?;
+                move_fence::remove_moved(&self.state_root, &addr.0, history.as_deref())
+                    .map_err(unavailable)?;
                 moves::activation_step(&self.state_root).map_err(unavailable)?;
             }
             _ => {}
         }
         Ok(())
     }
+}
+
+fn retirement_failure(op: Op, error: RetirementError) -> ErrorBody {
+    use broca_wire::agent_data::errors::{may_refuse, ParticipantFailedDetail};
+
+    if error == RetirementError::Lasting {
+        let refusal = ErrorBody::with_participant_failed_detail(
+            ParticipantFailedDetail::new("folder_observation_retirement_refused"),
+            error.to_string(),
+        );
+        if may_refuse(op, &refusal.code) {
+            return refusal;
+        }
+    }
+    unavailable(error)
 }
 
 /// The reason of a refusal, and of a `busy` answer, when a copy would lose messages of the chat.

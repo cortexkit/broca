@@ -35,6 +35,8 @@ use tokio::sync::{mpsc, oneshot};
 mod checked_spend_tests;
 #[path = "late_grant_tests.rs"]
 mod late_grant_tests;
+#[path = "budget_request_samples/run_approval.rs"]
+mod run_approval;
 
 #[path = "ended_cards/tests.rs"]
 mod ended_cards_tests;
@@ -42,7 +44,7 @@ mod ended_cards_tests;
 const RUN: &str = "example-budget-run";
 const FIRST_EXTENSION: &str = "example-budget-run:step-1";
 const EXTENSION: &str = "example-budget-run:step-2";
-const HOLD: &str = "example-hold";
+pub(super) const HOLD: &str = "example-hold";
 const ALFONSO: &str = "example-alfonso";
 const PROJECT: &str = "example-project";
 const CREDENTIAL: &str = "example-api-key";
@@ -2391,9 +2393,11 @@ mod spending {
                     .iter()
                     .map(|exchange| serde_json::from_slice(&exchange.request).unwrap())
                     .collect();
-                assert_eq!(requests.len(), 2);
+                // Nothing was reserved yet, so the saved question is the placement itself: one
+                // request with the step's price decides, without a lookup before it.
+                assert_eq!(requests.len(), 1);
                 assert_eq!(requests[0]["params"]["request_id"], RUN);
-                assert_eq!(requests[1]["params"]["request_id"], format!("{RUN}:step-1"));
+                assert!(requests[0]["params"]["est_cost_nanos"].as_u64().unwrap() > 0);
                 assert!(active.release(RUN, HOLD.into()).await);
                 serving.await.unwrap();
                 active.close_observer();
@@ -2794,6 +2798,76 @@ async fn spend_check_replay_requires_proof_of_removal_without_learned_facts() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn spend_check_damage_on_bind_or_verdict_only_blocks_the_listed_instance() {
+    use broca_protocol::spend_budget::LIMITS_KNOWN_CAPABILITY;
+    use broca_session_loop::spend_limit::{BudgetOwner, RecheckGuard, SpendCheckReply};
+
+    for (name, bind) in [("damaged-bind", true), ("damaged-verdict", false)] {
+        let root = fresh_vault_root(name);
+        let (conn, exchanges, task) = budget_socket_with_replies(
+            &root,
+            1,
+            &[LIMITS_KNOWN_CAPABILITY],
+            Arc::default(),
+            Arc::default(),
+            BudgetSocketReplies {
+                expects_limits_consumer: true,
+                instances: ["damaged", "damaged", "repaired"].into(),
+                damaged_bind: bind,
+                damaged_verdict: !bind,
+                ..BudgetSocketReplies::default()
+            },
+        )
+        .await;
+        let identity = BindIdentity::new(&root, "broca", "budget");
+        let client = Client::new(
+            conn,
+            identity,
+            Arc::new(DaemonScopes(vec![])),
+            Arc::default(),
+        )
+        .observe_limits(&root)
+        .patient();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        for try_number in 0..3 {
+            let owner = client.spend_check_owner().await.unwrap();
+            let answer = client
+                .exact_step_verdict(
+                    &owner,
+                    json!({"request_id":"damage-proof","kind":"model","est_cost_nanos":42}),
+                    RecheckGuard {
+                        cancel: &cancel,
+                        known_hold: None,
+                        confirm_removal: true,
+                    },
+                    tokio::time::Instant::now() + client.bound(),
+                    None,
+                )
+                .await;
+            if try_number < 2 {
+                let SpendCheckReply::Damaged(damage) = answer else {
+                    panic!("expected a damaged Tracker")
+                };
+                let saved = recorded_tracker_damage();
+                assert_eq!(damage.message, saved["message"]);
+                assert_eq!(damage.causes.as_ref(), saved["detail"].get("causes"));
+                assert_eq!(exchanges.lock().unwrap().len(), usize::from(!bind));
+                assert!(client.must_wait_for_verdict());
+            } else {
+                assert!(matches!(answer, SpendCheckReply::Answer(_)));
+                assert_eq!(exchanges.lock().unwrap().len(), usize::from(!bind) + 1);
+                assert!(!client.must_wait_for_verdict());
+            }
+        }
+        drop(client);
+        broca_test_support::wait_for("roster socket closed", task, || "socket still open".into())
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// A stopped Tracker stays installed. A chat and a decision batch share its
 /// latest statement, and a release is never a statement about current limits.
 #[tokio::test]
@@ -3178,7 +3252,11 @@ struct BudgetSocketGate {
     arrived: oneshot::Sender<oneshot::Sender<()>>,
 }
 
+#[cfg(feature = "test-clock")]
+type ExtensionGate = Arc<std::sync::Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>>;
+
 struct BudgetSocketReplies {
+    roster_module: &'static str,
     state: Option<&'static str>,
     refuse_open: bool,
     expects_limits_consumer: bool,
@@ -3189,11 +3267,21 @@ struct BudgetSocketReplies {
     roster_states: std::collections::VecDeque<Option<&'static str>>,
     refuse_open_on_rosters: Vec<usize>,
     release_hold: &'static str,
+    instances: std::collections::VecDeque<&'static str>,
+    damaged_bind: bool,
+    damaged_verdict: bool,
+    lose_first_verdict: bool,
+    lose_verdicts: Vec<usize>,
+    explicit_no_limits: bool,
+    running: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(feature = "test-clock")]
+    extension_gate: ExtensionGate,
 }
 
 impl Default for BudgetSocketReplies {
     fn default() -> Self {
         Self {
+            roster_module: OWNER_MODULE,
             state: Some("running"),
             refuse_open: false,
             expects_limits_consumer: false,
@@ -3204,6 +3292,15 @@ impl Default for BudgetSocketReplies {
             roster_states: Default::default(),
             refuse_open_on_rosters: Default::default(),
             release_hold: HOLD,
+            instances: Default::default(),
+            damaged_bind: false,
+            damaged_verdict: false,
+            lose_first_verdict: false,
+            lose_verdicts: Vec::new(),
+            explicit_no_limits: true,
+            running: None,
+            #[cfg(feature = "test-clock")]
+            extension_gate: Default::default(),
         }
     }
 }
@@ -3277,6 +3374,7 @@ async fn budget_socket_with_replies(
         let mut channel = 10;
         let mut route_open = false;
         let mut refuse_open = replies.refuse_open;
+        let mut verdict_number = 0;
         loop {
             let frame = match read_frame(&mut socket).await {
                 Ok(Some(frame)) => frame,
@@ -3322,7 +3420,7 @@ async fn budget_socket_with_replies(
                             }
                             replies.before_reply(BudgetSocketStep::Discover).await;
                             let declares = replies.capabilities.pop_front().unwrap_or(declares);
-                            let module = CatalogEntry::new(OWNER_MODULE, vec![], vec![])
+                            let module = CatalogEntry::new(replies.roster_module, vec![], vec![])
                                 .with_capabilities(Some(CapabilityDeclarations {
                                     provides: std::iter::once(&"budget/v1")
                                         .chain(declares)
@@ -3338,7 +3436,13 @@ async fn budget_socket_with_replies(
                             if declares.contains(&"budget-limits-known/v1") {
                                 answer["catalog_complete"] = json!(true);
                             }
-                            let state = replies.roster_states.pop_front().unwrap_or(replies.state);
+                            let state = if replies.running.as_ref().is_some_and(|running| {
+                                !running.load(std::sync::atomic::Ordering::SeqCst)
+                            }) {
+                                Some("stopped")
+                            } else {
+                                replies.roster_states.pop_front().unwrap_or(replies.state)
+                            };
                             if state == Some("undeclared") {
                                 answer["modules"][0]["state"] = json!("starting");
                                 answer["modules"][0]
@@ -3347,6 +3451,9 @@ async fn budget_socket_with_replies(
                                     .remove("capabilities");
                             } else if let Some(state) = state {
                                 answer["modules"][0]["state"] = json!(state);
+                                if let Some(instance) = replies.instances.pop_front() {
+                                    answer["modules"][0]["instance"] = json!(instance);
+                                }
                             } else {
                                 answer["modules"] = json!([]);
                             }
@@ -3373,7 +3480,10 @@ async fn budget_socket_with_replies(
                             assert!(scope.is_none(), "the runner opens its own management route");
                             assert_eq!(consumer_identity, supervised_broca_identity());
                             replies.before_reply(BudgetSocketStep::Open).await;
-                            if refuse_open {
+                            if std::mem::take(&mut replies.damaged_bind) {
+                                ty = FrameType::Error;
+                                recorded_tracker_damage()
+                            } else if refuse_open {
                                 ty = FrameType::Error;
                                 // Scripted reopen failures apply to one attempt. The route opener
                                 // caches a temporary module outage, which would block the next open.
@@ -3401,9 +3511,27 @@ async fn budget_socket_with_replies(
                 }
                 (_, FrameType::Goodbye) => continue,
                 (routed, FrameType::Request) if routed == channel => {
+                    if std::mem::take(&mut replies.damaged_verdict) {
+                        let reply = serde_json::to_vec(&recorded_tracker_damage()).unwrap();
+                        seen.lock().unwrap().push(Exchange {
+                            request: frame.body,
+                            reply: reply.clone(),
+                        });
+                        let response = Frame::build(
+                            FrameType::Error,
+                            frame.header.flags,
+                            routed,
+                            frame.header.epoch,
+                            frame.header.corr,
+                            reply,
+                        )
+                        .unwrap();
+                        write_frame(&mut socket, &response).await.unwrap();
+                        continue;
+                    }
                     let refuse = refuse_steps.load(std::sync::atomic::Ordering::SeqCst);
                     let (mut reply, released) = owner_reply(&frame.body, refuse, &mut replies);
-                    if replies.expects_limits_consumer && !released {
+                    if replies.expects_limits_consumer && replies.explicit_no_limits && !released {
                         let answer =
                             broca_protocol::spend_budget::decode_verdict_reply(&reply).unwrap();
                         if matches!(answer, Verdict::Allow { .. }) {
@@ -3414,12 +3542,33 @@ async fn budget_socket_with_replies(
                             .unwrap();
                         }
                     }
+                    #[cfg(feature = "test-clock")]
+                    let extension = !released
+                        && serde_json::from_slice::<Value>(&frame.body).unwrap()["params"]
+                            ["request_id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("model-step-"));
                     seen.lock().unwrap().push(Exchange {
                         request: frame.body,
                         reply: reply.clone(),
                     });
                     if !released {
+                        verdict_number += 1;
+                        if std::mem::take(&mut replies.lose_first_verdict)
+                            || replies.lose_verdicts.contains(&verdict_number)
+                        {
+                            continue;
+                        }
                         replies.before_reply(BudgetSocketStep::Verdict).await;
+                        #[cfg(feature = "test-clock")]
+                        if extension {
+                            let gate = replies.extension_gate.lock().unwrap().take();
+                            if let Some(gate) = gate {
+                                let (go, wait) = oneshot::channel();
+                                gate.send(go).unwrap();
+                                wait.await.unwrap();
+                            }
+                        }
                     }
                     releases -= usize::from(released);
                     (FrameType::Response, reply, releases == 0)
@@ -3450,6 +3599,14 @@ async fn budget_socket_with_replies(
     (Arc::new(conn), exchanges, task)
 }
 
+fn recorded_tracker_damage() -> Value {
+    json!({
+        "code": "store_damaged",
+        "message": "The spending records can't be opened, because their database is damaged. New spending isn't recorded, and spending limits can't be checked.",
+        "detail": {"causes": [{"code": "database_damaged", "group": "disk", "module": "cortexkit-store", "values": {"module": {"id": "astrocyte"}}}]}
+    })
+}
+
 pub(super) struct AdmissionBudget {
     pub client: Arc<Client>,
     pub listing: Arc<broca_module_serve::account_routing::ListingCache>,
@@ -3463,9 +3620,30 @@ pub(super) struct AdmissionBudget {
     pub rosters: Arc<std::sync::atomic::AtomicUsize>,
     exchanges: Exchanges,
     owner: tokio::task::JoinHandle<()>,
+    #[cfg(feature = "test-clock")]
+    pub(super) running: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "test-clock")]
+    extension_gate: ExtensionGate,
 }
 
 impl AdmissionBudget {
+    pub(super) async fn start_linked(
+        root: &Path,
+        runs: usize,
+        scopes: Arc<dyn broca_subc::ScopeDescriber>,
+    ) -> Self {
+        Self::start_roster(root, runs, scopes, Some("running"), true, vec![]).await
+    }
+
+    #[cfg(feature = "test-clock")]
+    pub(super) async fn start_linked_losing(
+        root: &Path,
+        scopes: Arc<dyn broca_subc::ScopeDescriber>,
+        lose_verdicts: Vec<usize>,
+    ) -> Self {
+        Self::start_roster(root, 1, scopes, Some("running"), true, lose_verdicts).await
+    }
+
     pub async fn start(root: &Path, runs: usize) -> Self {
         Self::start_scoped(root, runs, vec![]).await
     }
@@ -3477,43 +3655,72 @@ impl AdmissionBudget {
         runs: usize,
         scopes: Vec<subc_protocol::scope::ScopeStamp>,
     ) -> Self {
-        Self::start_roster(root, runs, scopes, Some("running")).await
+        Self::start_roster(
+            root,
+            runs,
+            Arc::new(DaemonScopes(scopes)),
+            Some("running"),
+            false,
+            vec![],
+        )
+        .await
     }
 
     /// A spending client whose daemon lists no budget provider at all: no Spending Tracker is
     /// installed. Don't [`Self::finish`] it; nothing is ever released to a missing owner.
     #[cfg(feature = "test-clock")]
     pub async fn without_owner(root: &Path) -> Self {
-        Self::start_roster(root, 0, vec![], None).await
+        Self::start_roster(root, 0, Arc::new(DaemonScopes(vec![])), None, false, vec![]).await
     }
 
     async fn start_roster(
         root: &Path,
         runs: usize,
-        scopes: Vec<subc_protocol::scope::ScopeStamp>,
+        scopes: Arc<dyn broca_subc::ScopeDescriber>,
         state: Option<&'static str>,
+        billing_fields: bool,
+        lose_verdicts: Vec<usize>,
     ) -> Self {
         let refuse_steps = Arc::<std::sync::atomic::AtomicBool>::default();
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        #[cfg(feature = "test-clock")]
+        let extension_gate = ExtensionGate::default();
         let rosters = Arc::<std::sync::atomic::AtomicUsize>::default();
-        let (connection, exchanges, owner) = budget_socket_scripted(
+        let (connection, exchanges, owner) = budget_socket_with_replies(
             root,
             runs,
-            state,
-            &[],
+            if billing_fields {
+                &["budget-limits-known/v1", "budget-run-approval/v1"]
+            } else {
+                &[]
+            },
             refuse_steps.clone(),
             rosters.clone(),
+            BudgetSocketReplies {
+                state,
+                expects_limits_consumer: billing_fields,
+                explicit_no_limits: !billing_fields,
+                lose_verdicts,
+                running: billing_fields.then(|| running.clone()),
+                #[cfg(feature = "test-clock")]
+                extension_gate: extension_gate.clone(),
+                ..BudgetSocketReplies::default()
+            },
         )
         .await;
         let listing = Arc::new(broca_module_serve::account_routing::ListingCache::default());
-        let client = Arc::new(
-            Client::new(
-                connection,
-                BindIdentity::new(root, "broca", "budget"),
-                Arc::new(DaemonScopes(scopes)),
-                listing.clone(),
-            )
-            .patient(),
-        );
+        let client = Client::new(
+            connection,
+            BindIdentity::new(root, "broca", "budget"),
+            scopes,
+            listing.clone(),
+        )
+        .patient();
+        let client = Arc::new(if billing_fields {
+            client.with_billing_declarations(true).observe_limits(root)
+        } else {
+            client
+        });
         Self {
             client,
             listing,
@@ -3521,6 +3728,10 @@ impl AdmissionBudget {
             rosters,
             exchanges,
             owner,
+            #[cfg(feature = "test-clock")]
+            running,
+            #[cfg(feature = "test-clock")]
+            extension_gate,
         }
     }
 
@@ -3535,6 +3746,56 @@ impl AdmissionBudget {
                     .then(|| serde_json::from_value(request["params"].clone()).unwrap())
             })
             .collect()
+    }
+
+    pub(super) fn exchanges(&self) -> Vec<Vec<u8>> {
+        self.exchanges
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|exchange| exchange.request.clone())
+            .collect()
+    }
+
+    pub(super) async fn stop_observing(self) {
+        self.owner.abort();
+        let _ = self.owner.await;
+    }
+
+    #[cfg(feature = "test-clock")]
+    pub(super) fn releases(&self) -> Vec<broca_protocol::spend_budget::ReleaseRequest> {
+        self.exchanges
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|exchange| {
+                let request: Value = serde_json::from_slice(&exchange.request).unwrap();
+                (request["method"] == "budget.release")
+                    .then(|| serde_json::from_value(request["params"].clone()).unwrap())
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "test-clock")]
+    pub(super) async fn finish_without_known_hold(self) {
+        assert!(
+            self.releases().is_empty(),
+            "the runner cannot return an unknown hold"
+        );
+        self.owner.abort();
+        assert!(self.owner.await.unwrap_err().is_cancelled());
+    }
+
+    #[cfg(feature = "test-clock")]
+    pub(super) fn hold_next_extension(&self) -> oneshot::Receiver<oneshot::Sender<()>> {
+        let (notify, arrived) = oneshot::channel();
+        assert!(self
+            .extension_gate
+            .lock()
+            .unwrap()
+            .replace(notify)
+            .is_none());
+        arrived
     }
 
     pub async fn finish(self) {
@@ -3562,7 +3823,9 @@ fn owner_reply(
                 other => panic!("unexpected question: {other:?}"),
             };
             let answer = replies.verdicts.pop_front().unwrap_or_else(|| {
-                if refuse_steps && request_id.contains(":step-") {
+                if refuse_steps
+                    && (request_id.contains(":step-") || request_id.starts_with("model-step-"))
+                {
                     Verdict::Refuse {
                         limit: SpendLimit::new(Scope::Overall, Period::Day, 10, 10, NOW + 600_000),
                     }

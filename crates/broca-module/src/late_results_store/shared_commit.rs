@@ -148,7 +148,7 @@ impl SharedCommits {
         for waiting in waiting {
             let own = transaction.savepoint().map_err(|error| error.to_string())?;
             let result = match &waiting.change {
-                Change::Register(calls) => insert_calls(&own, calls),
+                Change::Register(calls) => insert_calls(&own, calls, super::Origin::Dispatch),
                 Change::AdvanceUnsent(call, epoch) => advance_unsent(&own, call, *epoch),
                 Change::Forget(calls) => delete_calls(&own, calls),
                 Change::ForgetSpent(calls) => delete_spent_calls(&own, calls).map(|_| ()),

@@ -57,6 +57,11 @@ pub struct Receipt {
     /// the send out of pending, so readers no longer report this wait from the receipt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_awaits: Option<RunAwaits>,
+    /// True on an ordered send without a send id that was answered `pending`, though the log
+    /// shows no running run: the run before it still finished, or a restart holds it. Its
+    /// message then carries the submission id that the sender was told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_pending: Option<bool>,
 }
 
 /// Where a queued send sits in time and how it asked to be delivered.

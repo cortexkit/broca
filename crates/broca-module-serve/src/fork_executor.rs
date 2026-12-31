@@ -291,8 +291,8 @@ impl LiveLoopExecutor {
                         "no resolved account for this side question".into(),
                     ));
                 };
-                let bytes = match provider.try_render_request(&job.request) {
-                    Ok(bytes) => bytes.len() as u64,
+                let input_tokens = match provider.spend_input_tokens(&job.request) {
+                    Ok(tokens) => tokens,
                     Err(error) => {
                         return ForkCallOutcome::Refused(ForkCallRefusal::BaseUnavailable(
                             error.message,
@@ -300,7 +300,7 @@ impl LiveLoopExecutor {
                     }
                 };
                 let estimate =
-                    fork_spend_estimate(owner.as_ref(), provider.as_ref(), job, bytes / 4);
+                    fork_spend_estimate(owner.as_ref(), provider.as_ref(), job, input_tokens);
                 match extra_spend::reserve(
                     owner,
                     &job.head,
@@ -308,6 +308,7 @@ impl LiveLoopExecutor {
                     job.run_id.clone(),
                     id,
                     estimate,
+                    false,
                 )
                 .await
                 {
@@ -321,8 +322,12 @@ impl LiveLoopExecutor {
                             retry_after_s: None,
                         })
                     }
-                    // A side question follows the same outage rule as a normal model step.
                     Err(extra_spend::Blocked::Unavailable) => None,
+                    Err(extra_spend::Blocked::Check(error)) => {
+                        return ForkCallOutcome::Refused(ForkCallRefusal::SpendCheckUnavailable(
+                            error,
+                        ));
+                    }
                 }
             }
             _ => None,

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use broca_core::{payer_observation::PayerObservation, ReconciledRunState};
-use broca_protocol::{request::SubmissionRequest, BindIdentity, BindPrincipal, BindScope, RunId};
+use broca_protocol::{
+    request::SubmissionRequest, BindIdentity, BindPrincipal, BindScope, RunId, SubmissionId,
+};
 use broca_session_loop::session_payer::AcceptedPayerObservation;
 use broca_session_store::codec::Id128;
 use cortexkit_role_llm_runner::send::Delivered;
@@ -27,7 +29,7 @@ pub(crate) const SHUTDOWN_SEAL_BOUND: Duration = Duration::from_secs(5);
 
 /// How a send's run id was chosen. That decides whether a retry can repeat the run id, and what
 /// the log records as the send's key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SendKey {
     /// The server minted a unique run id. The send can never repeat, so it pays for no identity
     /// digest and no lookup.
@@ -38,6 +40,8 @@ pub enum SendKey {
     /// The caller supplied a `send_id`. A retry with the same key is
     /// deduplicated, and the key is written on the log record that carries the message.
     SendId(String),
+    /// A keyed replacement whose original wire params are needed to compare exact repeats.
+    SelectedTurn(Box<cortexkit_role_llm_runner::selected_turn::Request>),
 }
 
 impl SendKey {
@@ -50,6 +54,7 @@ impl SendKey {
     pub fn send_id(&self) -> Option<&str> {
         match self {
             Self::SendId(send_id) => Some(send_id),
+            Self::SelectedTurn(request) => Some(request.send_id()),
             Self::Minted | Self::RunId => None,
         }
     }
@@ -215,6 +220,12 @@ pub enum LineageCmd {
         send: ActorSend,
         reply: oneshot::Sender<SendOutcome>,
     },
+    #[doc(hidden)]
+    SendWithFirstPayer {
+        send: Box<ActorSend>,
+        first_payer: crate::billing_owner::LinkedOwnerRoute,
+        reply: oneshot::Sender<SendOutcome>,
+    },
     /// Durably import a provider-free synthetic episode on the session writer.
     Import {
         request: Box<broca_core::ImportRequest>,
@@ -233,6 +244,11 @@ pub enum LineageCmd {
         request: Box<crate::store_reads::StoreReadRequest>,
         reply: oneshot::Sender<crate::store_reads::StoreReadOutcome>,
     },
+    /// An owner changing the working folder needs the outcome of an earlier start.
+    /// Unlike `StoreRead`, this command must not pass a start still being admitted.
+    HeadAfterStart {
+        reply: oneshot::Sender<crate::store_reads::StoreReadOutcome>,
+    },
     /// Cancel a run by id. A boundary request preserves the in-flight step and tool batch.
     Cancel {
         run_id: RunId,
@@ -242,6 +258,7 @@ pub enum LineageCmd {
     CancelFrom {
         run_id: RunId,
         at: broca_records::record::RunCancelAt,
+        reason: Option<String>,
         principal: Option<broca_protocol::BindPrincipal>,
         scope: broca_protocol::SendScope,
         reply: oneshot::Sender<CancelOutcome>,
@@ -260,20 +277,21 @@ pub enum LineageCmd {
         ask: Box<crate::promote::Ask>,
         reply: oneshot::Sender<crate::promote::Answer>,
     },
-    /// Accept a mid-session plan change, durable before its reply. The manifest was fetched
-    /// by the serve layer with the same admission code as a first send. Applies at the run
-    /// start selected by its policy, or at an eligible later step for `notes_until_rebuild`
-    /// on a session declaring `mid_run_apply`.
+    /// Confirm a plan, or open the first one without starting a turn.
     SessionAdopt {
         request: Box<cortexkit_role_llm_runner::adopt::AdoptRequest>,
         principal: Option<broca_protocol::BindPrincipal>,
         scope: Box<broca_protocol::SendScope>,
-        opening: Option<Arc<broca_records::record::PlanManifest>>,
+        opening: Option<crate::adopt::OpeningPlan>,
         output_refs: bool,
         reply: oneshot::Sender<
             Result<cortexkit_role_llm_runner::adopt::AdoptReply, crate::adopt::AdoptError>,
         >,
     },
+    /// Accept a mid-session plan change, durable before its reply. The manifest was fetched
+    /// by the serve layer with the same admission code as a first send. Applies at the run
+    /// start selected by its policy, or at an eligible later step for `notes_until_rebuild`
+    /// on a session declaring `mid_run_apply`.
     SessionRefresh {
         generation: u64,
         policy: String,
@@ -284,6 +302,7 @@ pub enum LineageCmd {
         /// The owner's note on a changed system text, under `notes_until_rebuild` only; part of
         /// what an identical repeat repeats.
         system_note: Option<String>,
+        model_change: crate::model_change::RefreshChoice,
         reply: oneshot::Sender<SessionRefreshOutcome>,
     },
     /// Change when the pending plan takes effect, durable before its reply. Idempotent on `send_id`.
@@ -471,6 +490,10 @@ pub enum SendOutcome {
     SendIdReuse {
         differing: &'static str,
     },
+    /// A selected turn could not prove that the earlier send reached neither a host nor a model.
+    ReplacedSendUnproven {
+        send_id: String,
+    },
     /// A joining steer named a setting the active run cannot change. Nothing was written.
     SteerSettingsConflict {
         field: &'static str,
@@ -489,6 +512,11 @@ pub enum SendOutcome {
     Transient(String),
     /// The model list may not be used; nothing was written, and the caller may send again.
     CatalogWithdrawn(broca_core::run::CatalogWithdrawn),
+    BillingOwner(broca_core::payer_observation::PayerFailure),
+    PayerUndelivered {
+        submission_id: broca_protocol::SubmissionId,
+        reason: &'static str,
+    },
     /// The routing module refused to choose a provider account; nothing was written.
     AccountSelectionRefused(broca_core::AccountSelectionRefusal),
     /// The routing module gave no usable account decision; nothing was written. Transient.
@@ -540,6 +568,13 @@ pub enum SendOutcome {
         submission_id: broca_protocol::SubmissionId,
         reason: broca_records::record::SendEndReason,
     },
+    /// Spending refused this send before its run started. The wire outcome is derived from
+    /// the paired run error, without a new stored send-end reason.
+    SpendingRefusalEnded {
+        submission_id: SubmissionId,
+        reason: &'static str,
+        cause: Option<&'static str>,
+    },
     /// An input hook refused a steer or queued send before any durable write or interrupt.
     PreUserUnavailable {
         provider: String,
@@ -566,6 +601,7 @@ pub enum SubscribeOutcome {
 /// How a `session.warm` ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WarmOutcome {
+    BillingOwner(broca_core::payer_observation::PayerFailure),
     SessionMoving {
         cut_id: String,
     },
@@ -627,6 +663,7 @@ pub enum SessionRefreshOutcome {
     Accepted {
         run_in_progress: bool,
         applies_from_next_run: bool,
+        model_from: Option<broca_session_store::record::ModelMoment>,
     },
     Refused(crate::serve::SessionChangeError),
     Reopen,

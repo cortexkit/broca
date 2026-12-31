@@ -15,7 +15,10 @@ use std::sync::OnceLock;
 
 mod account;
 mod expiry;
+mod payer;
+mod spending;
 pub(super) use expiry::ExpiryRetry;
+pub(in crate::store_actor) use spending::SpendingRefusal;
 
 /// A missing helper is asked for again after this long, then after twice as long each time.
 const FIRST_DELAY_MS: u64 = 2_000;
@@ -40,6 +43,7 @@ pub(super) struct QueuedSendWait {
 }
 
 enum Reason {
+    Payer(payer::Wait),
     /// Routing has a saved reset used, and said so first at this time.
     SavedReset {
         first_refused_ms: u64,
@@ -48,6 +52,7 @@ enum Reason {
     /// run needs yet.
     MissingHelper(MissingHelper),
     Account,
+    Spending,
     VaultWriteRetry,
     /// The original queued-send record must be read before the send can be started or ended.
     /// Once automatic retries stop, only a new command or an open retries the read.
@@ -175,7 +180,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let helper = earlier.as_ref().and_then(|wait| match &wait.reason {
             Reason::OriginalRead(helper) | Reason::InterruptOriginal(helper) => helper.as_ref(),
             Reason::MissingHelper(helper) => Some(helper),
-            Reason::SavedReset { .. } | Reason::Account | Reason::VaultWriteRetry => None,
+            Reason::SavedReset { .. }
+            | Reason::Account
+            | Reason::Spending
+            | Reason::VaultWriteRetry
+            | Reason::Payer(_) => None,
         });
         let now = (self.now_ms)();
         let next = MissingHelper::after(
@@ -403,6 +412,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// The waiting send's timer ran out. The drain asks for its run again, unless the clock was
     /// set back meanwhile.
     pub(super) async fn wake_queued_send(&mut self) {
+        if self.finish_payer_wait().await {
+            self.drain().await;
+            return;
+        }
         if let Some(id) = self
             .queued_send_wait
             .as_ref()

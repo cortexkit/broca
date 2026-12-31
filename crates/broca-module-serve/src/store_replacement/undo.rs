@@ -15,7 +15,7 @@ use super::evidence::return_record::{ReturnEvidence, ReturnPhase};
 use super::evidence::{
     Evidence, ExchangeState, JournalRead, UndoDisposition, UndoState, WorkProgress, JOURNAL_NAME,
 };
-use super::exchange::{self, CheckedWriter, ProjectionDirection};
+use super::exchange::{self, ProjectionDirection};
 use super::handoff::{call_run, destination_path, MODULE};
 use super::paths::{check_paths, metadata, real_dir, require_same_volume, UNSAFE_PATH};
 use super::{acquire_transaction_lock, CheckError, CheckResult};
@@ -28,52 +28,14 @@ mod stage;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-#[path = "transaction_tests/undo_driver.rs"]
-pub(super) mod transaction_driver;
-
 const DAMAGED: CheckError = CheckError::Refused(codes::HERE_UNREADABLE);
 const CHANGED: CheckError = CheckError::Refused(codes::PLAN_CHANGED);
 const UNKNOWN: CheckError = CheckError::Refused(codes::RUN_UNKNOWN);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
-    Immediate,
-    Stage,
-}
-
 /// Confirm the current Undo step before opening either folder. Decide under the
-/// lock whether to finish Undo synchronously or stage the return for startup.
-pub(super) async fn with_answer(
-    mode: Mode,
-    call: &Call,
-    project: impl AsyncFnOnce(
-        &Path,
-        CheckedWriter<'_>,
-        ProjectionDirection,
-        &mut dyn FnMut(u64) -> CheckResult<()>,
-    ) -> CheckResult<()>,
-    hook: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
-    answer: impl AsyncFnOnce() -> CheckResult<RestoreRunReply>,
-) -> CheckResult<UndoOutcome> {
-    with_room_check(mode, call, project, hook, answer, |root, bytes| {
-        if fs2::available_space(root)? < bytes {
-            return Err(CheckError::Refused(codes::NO_ROOM));
-        }
-        Ok(())
-    })
-    .await
-}
-
+/// lock whether the active class must be returned at startup.
 pub(super) async fn with_room_check(
-    mode: Mode,
     call: &Call,
-    project: impl AsyncFnOnce(
-        &Path,
-        CheckedWriter<'_>,
-        ProjectionDirection,
-        &mut dyn FnMut(u64) -> CheckResult<()>,
-    ) -> CheckResult<()>,
     hook: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
     answer: impl AsyncFnOnce() -> CheckResult<RestoreRunReply>,
     room: impl FnOnce(&Path, u64) -> CheckResult<()>,
@@ -111,14 +73,7 @@ pub(super) async fn with_room_check(
     if evidence.root() != paths.destination || undo.path() != paths.undo {
         return Err(UNSAFE_PATH);
     }
-    let local_return = match mode {
-        Mode::Immediate => {
-            evidence.check_private_folder()?;
-            evidence.refuse_return_names()?;
-            ReturnEvidence::Absent
-        }
-        Mode::Stage => evidence.inspect_return()?,
-    };
+    let local_return = evidence.inspect_return()?;
     let check_plan = |receipt: &super::evidence::Receipt| {
         if reply.plan_sha256.as_ref() != Some(&receipt.binding.plan_sha256)
             || step
@@ -183,9 +138,7 @@ pub(super) async fn with_room_check(
     if lone_temp && receipt.undo_state != UndoState::None {
         return Err(DAMAGED);
     }
-    if mode == Mode::Stage
-        && matches!(receipt.undo_state, UndoState::Undoing(disposition) if takes_back(disposition))
-    {
+    if matches!(receipt.undo_state, UndoState::Undoing(disposition) if takes_back(disposition)) {
         // Staging publishes its decision before changing the service receipt.
         // Without a local decision, only a completed return can explain this receipt.
         return if evidence.has_kept_return(&receipt.binding.plan_sha256)? {
@@ -196,11 +149,12 @@ pub(super) async fn with_room_check(
     }
     undo.inspect_markers()?;
     let journal = inspect_journal(&evidence)?;
-    if mode == Mode::Stage {
-        evidence.check_return_candidate_names(&receipt)?;
-    }
+    evidence.check_return_candidate_names(&receipt)?;
     let (disposition, resuming) = match receipt.undo_state {
-        UndoState::Undone(_) => {
+        UndoState::Undone(disposition) => {
+            if takes_back(disposition) {
+                return Err(DAMAGED);
+            }
             if sentinel {
                 // An interruption could have left the committed receipt rename unsynced.
                 sync_dir(undo.path())?;
@@ -215,7 +169,7 @@ pub(super) async fn with_room_check(
         UndoState::None => {
             let disposition =
                 endpoints.choose(&evidence, &receipt, saved.previous, &journal, &mut worked)?;
-            if mode == Mode::Stage && takes_back(disposition) {
+            if takes_back(disposition) {
                 staged.fresh(&receipt, disposition, &mut worked, room)?;
                 return Ok(UndoOutcome::Staged);
             }
@@ -225,13 +179,13 @@ pub(super) async fn with_room_check(
             receipt.undo_state = UndoState::Undoing(disposition);
             undo.write_receipt(&receipt)?;
             #[cfg(test)]
-            tests::at(tests::Cut::Undoing)?;
+            super::transaction_tests::at("after undoing receipt")?;
             (disposition, false)
         }
     };
 
     if !matches!(receipt.exchange, ExchangeState::NotStarted { .. }) {
-        endpoints.revert(
+        endpoints.restore_if_uninstalled(
             &evidence,
             &undo,
             &receipt,
@@ -243,7 +197,7 @@ pub(super) async fn with_room_check(
             &evidence,
             &receipt,
             ProjectionDirection::Reverted,
-            project,
+            exchange::project_chats,
             &mut worked,
         )
         .await?;
@@ -252,8 +206,10 @@ pub(super) async fn with_room_check(
     receipt.undo_state = UndoState::Undone(disposition);
     undo.write_receipt(&receipt)?;
     #[cfg(test)]
-    tests::at(tests::Cut::Undone)?;
+    super::transaction_tests::at("after undone receipt")?;
     evidence.remove_sentinel()?;
+    #[cfg(test)]
+    super::transaction_tests::at("after sentinel removal")?;
     Ok(UndoOutcome::Completed)
 }
 

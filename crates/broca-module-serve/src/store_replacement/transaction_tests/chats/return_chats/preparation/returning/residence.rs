@@ -110,7 +110,8 @@ async fn prepare_return_keeps_damaged_moved_and_archived_setup_fenced() {
         drop(backend);
         let residence = chat.head(&rig.live(), &key).residence;
         let original = snapshot(&rig.live());
-        stage_return_with_original_refused_by_checked_place(&rig, &key, &chat, "fenced").await;
+        restore(&rig, &key).await;
+        stage_rig(&rig).await;
         let lock = acquire(&rig.state).unwrap();
         let before = snapshot(&rig.state);
         let prepared = prepare_return(&lock, AT, |_| ready(Ok(settled(&key))), |_| Ok(()))
@@ -150,15 +151,9 @@ async fn prepare_return_checks_other_setup_grants_after_opening_the_head() {
             .unwrap();
         }
         add_alternative(&rig, &chat, &key, &alternate());
-        // A chat still moving can have a complete send ledger. A moved chat can
-        // no longer prove its sends here; only the staged-Undo fixture uses it.
-        if fenced {
-            stage_return_with_original_refused_by_checked_place(&rig, &key, &chat, "needs-setup")
-                .await;
-        } else {
-            restore(&rig, &key).await;
-            stage_rig(&rig).await;
-        }
+        // Both the moving and moved heads can prove their sends without opening setup.
+        restore(&rig, &key).await;
+        stage_rig(&rig).await;
         let lock = acquire(&rig.state).unwrap();
         let before = snapshot(&rig.state);
         let exact: KeyRequirements = [vec![9], vec![9, 27]].into();
@@ -177,6 +172,7 @@ async fn prepare_return_checks_other_setup_grants_after_opening_the_head() {
                     ready(Ok(PreparationKeys {
                         deployment: Arc::new(reply),
                         status,
+                        absent: Default::default(),
                     }))
                 },
                 |_| Ok(()),
@@ -212,7 +208,8 @@ async fn prepare_return_does_not_ignore_io_errors_in_fenced_setup() {
     .unwrap();
     fs::remove_file(&setup).unwrap();
     fs::create_dir(&setup).unwrap();
-    stage_return_with_original_refused_by_checked_place(&rig, &key, &chat, "fenced").await;
+    restore(&rig, &key).await;
+    stage_rig(&rig).await;
     let lock = acquire(&rig.state).unwrap();
     let before = snapshot(&rig.state);
     let result = prepare_return(&lock, AT, |_| ready(Ok(settled(&key))), |_| Ok(())).await;

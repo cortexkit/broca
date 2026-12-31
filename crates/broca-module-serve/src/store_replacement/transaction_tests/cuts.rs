@@ -1,8 +1,9 @@
 use std::fs;
 
 use super::super::evidence::{ExchangeState, JournalPhase, JOURNAL_NAME, RECEIPT_NAME};
-use super::rig::{silent, snapshot, Attempt, Rig};
+use super::rig::{silent, snapshot, Attempt, Rig, AT};
 use super::{cut_at, observe, Boundary, ScopedObserver, STOP};
+use crate::store_replacement::command::UndoOutcome;
 
 const RECORD_CUTS: [(&str, bool); 4] = [
     ("temporary synced", false),
@@ -151,20 +152,112 @@ async fn each_exchange_record_cut_allows_resume_or_revert_after_reopening() {
                 assert_eq!(initial.callbacks.get(), usize::from(ordinal == 2));
                 let next = Attempt::default();
                 if revert {
-                    rig.undo(&next).await.unwrap();
+                    let outcome = rig.undo(&next).await.unwrap();
+                    let staged = ordinal == 2;
+                    assert_eq!(outcome == UndoOutcome::Staged, staged);
+                    assert_eq!(next.counts(), (1, 0, 0));
+                    if staged {
+                        let start = Attempt::default();
+                        rig.start_return(&start, AT + 1).await.unwrap();
+                        assert_eq!(start.counts(), (0, 1, 1));
+                    }
                     rig.assert_original(true);
-                    assert_eq!(
-                        next.callbacks.get(),
-                        usize::from(
-                            (record, ordinal, stage) != (RECEIPT_NAME, 1, "temporary synced")
-                        )
-                    );
                 } else {
                     rig.start(&next).await.unwrap();
                     let completion_is_durable =
                         ordinal == 2 && (record == JOURNAL_NAME || stage != "temporary synced");
                     assert_eq!(next.callbacks.get(), usize::from(!completion_is_durable));
                     super::send_exchange::assert_completed(&rig);
+                }
+                rig.acknowledged();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_rename_gap_preserves_replaced_and_kept_chats_across_retry_or_undo() {
+    use broca_session_store::backend::LocalBackend;
+    use broca_session_store::keys::Cipher;
+    use broca_session_store::session::moves;
+    use std::sync::Arc;
+
+    use super::super::candidate::{KeyStatus, PreparationKeys};
+    use super::super::{evidence::TreeKind, tree::copy_tree};
+    use super::chats::{delivered, deployment, Chat};
+    for cipher in [Cipher::None, Cipher::XChaCha20Poly1305] {
+        for step in [
+            "before saving original",
+            "after saving original",
+            "before installing candidate",
+            "after installing candidate",
+            "after installed callback",
+        ] {
+            for undo in [true, false] {
+                let rig = Rig::new(false);
+                let key = deployment(cipher);
+                let kept = Chat::create(&rig.entry(), "kept", &key, &delivered("saved-kept")).await;
+                let replaced =
+                    Chat::create(&rig.entry(), "replaced", &key, &delivered("saved-replaced"))
+                        .await;
+                fs::create_dir_all(&rig.state).unwrap();
+                copy_tree(&rig.entry(), &rig.live(), TreeKind::Entry, |_| Ok(())).unwrap();
+                let backend = LocalBackend::new(rig.live());
+                let (_, version) = backend.read_stored_head(&replaced.addr).unwrap().unwrap();
+                moves::freeze(&backend, &replaced.addr, version, "moved-cut", &key)
+                    .await
+                    .unwrap();
+                moves::release(
+                    &backend,
+                    &replaced.addr,
+                    "moved-cut",
+                    "elsewhere",
+                    None,
+                    &key,
+                )
+                .await
+                .unwrap();
+                drop(backend);
+                let original = snapshot(&rig.live());
+                rig.seal();
+                rig.place().await.unwrap();
+                let binding = rig.receipt().binding;
+                assert_eq!(binding.kept, std::slice::from_ref(&kept.addr));
+                assert_eq!(binding.replaced, std::slice::from_ref(&replaced.addr));
+                let provider = || {
+                    Ok(PreparationKeys {
+                        deployment: Arc::new(deployment(cipher)),
+                        status: KeyStatus::Settled,
+                        absent: Default::default(),
+                    })
+                };
+                let start = || Attempt {
+                    keys: Some(&provider),
+                    ..Attempt::default()
+                };
+                {
+                    let _cut = cut_at(step);
+                    assert_eq!(rig.start(&start()).await, Err(STOP), "{step}");
+                }
+                if undo {
+                    if rig.undo(&Attempt::default()).await.unwrap() == UndoOutcome::Staged {
+                        rig.start_return(&start(), AT + 1).await.unwrap();
+                    }
+                    assert!(matches!(
+                        replaced.head(&rig.live(), &key).residence,
+                        broca_session_store::head::Residence::Moved(_)
+                    ));
+                } else {
+                    rig.start(&start()).await.unwrap();
+                    assert_eq!(snapshot(&rig.previous()), original);
+                    assert!(replaced.head(&rig.live(), &key).history_identity.is_some());
+                    let prefix = format!("heads/{}/", kept.addr.0);
+                    assert!(snapshot(&rig.live())
+                        .iter()
+                        .filter(|(name, _)| name.starts_with(&prefix))
+                        .eq(original
+                            .iter()
+                            .filter(|(name, _)| name.starts_with(&prefix))));
                 }
                 rig.acknowledged();
             }
@@ -198,8 +291,16 @@ async fn each_rename_layout_and_finish_gap_resumes_from_disk_or_reverts() {
                 assert_eq!(first.counts(), (2, 1, first_callback));
                 let retry = Attempt::default();
                 if revert {
-                    rig.undo(&retry).await.unwrap();
-                    assert_eq!(retry.counts(), (1, 0, 1));
+                    let outcome = rig.undo(&retry).await.unwrap();
+                    let staged = matches!(
+                        step,
+                        "after installing candidate" | "after installed callback"
+                    );
+                    assert_eq!(outcome == UndoOutcome::Staged, staged);
+                    assert_eq!(retry.counts(), (1, 0, 0));
+                    if staged {
+                        rig.start_return(&Attempt::default(), AT + 1).await.unwrap();
+                    }
                     rig.assert_original(original);
                 } else {
                     rig.start(&retry).await.unwrap();
@@ -289,14 +390,20 @@ async fn receipt_only_intent_survives_candidate_discard_and_preserves_undo_callb
             let retry = Attempt::default();
             if revert {
                 let sentinel = rig.sentinel();
+                let projections = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = projections.clone();
                 let _watch = observe(move |at, _| {
                     if at == Boundary::Step("after undone receipt") {
                         assert!(sentinel.is_file());
                     }
+                    if at == Boundary::Step("reconcile restore projections") {
+                        seen.set(seen.get() + 1);
+                    }
                     Ok(())
                 });
                 rig.undo(&retry).await.unwrap();
-                assert_eq!(retry.counts(), (1, 0, usize::from(!discard)));
+                assert_eq!(retry.counts(), (1, 0, 0));
+                assert_eq!(projections.get(), usize::from(!discard));
                 rig.assert_original(original);
             } else {
                 rig.start(&retry).await.unwrap();
@@ -326,11 +433,17 @@ async fn interruption_of_reset_receipt_distinguishes_committed_and_temporary_evi
             assert!(!rig.live().exists());
             if revert {
                 let run = Attempt::default();
-                rig.undo(&run).await.unwrap();
-                assert_eq!(
-                    run.counts(),
-                    (1, 0, usize::from(stage == "temporary synced"))
-                );
+                let projections = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = projections.clone();
+                let _watch = observe(move |at, _| {
+                    if at == Boundary::Step("reconcile restore projections") {
+                        seen.set(seen.get() + 1);
+                    }
+                    Ok(())
+                });
+                assert_eq!(rig.undo(&run).await, Ok(UndoOutcome::Completed));
+                assert_eq!(run.counts(), (1, 0, 0));
+                assert_eq!(projections.get(), usize::from(stage == "temporary synced"));
                 rig.assert_original(false);
             } else {
                 let run = Attempt::default();
@@ -343,57 +456,44 @@ async fn interruption_of_reset_receipt_distinguishes_committed_and_temporary_evi
 }
 
 #[tokio::test]
-async fn undo_records_and_renames_can_be_reopened_without_moving_the_returned_class_again() {
+async fn undo_before_installation_resumes_without_moving_the_original_twice() {
     for step in [
         "after undoing receipt",
-        "before taking back",
-        "after taking back",
         "before returning original",
         "after returning original",
+        "between undo parent syncs",
+        "reconcile restore projections",
         "after undo marker removal",
         "after undone receipt",
         "after sentinel unlink",
+        "after sentinel removal",
     ] {
-        let rig = Rig::new(true);
-        rig.seal();
-        rig.place().await.unwrap();
-        rig.start(&Attempt::default()).await.unwrap();
-        fs::write(rig.live().join("new"), b"new work").unwrap();
-        let first = Attempt::default();
+        let rig = original_waits_outside().await;
         {
             let _cut = cut_at(step);
-            assert_eq!(rig.undo(&first).await, Err(STOP), "{step}");
+            assert_eq!(rig.undo(&Attempt::default()).await, Err(STOP), "{step}");
         }
-        if !matches!(step, "after undoing receipt" | "after sentinel unlink") {
-            assert!(rig.sentinel().is_file());
-        }
-        let next = Attempt::default();
-        rig.undo(&next).await.unwrap();
+        assert_eq!(
+            rig.undo(&Attempt::default()).await,
+            Ok(UndoOutcome::Completed)
+        );
         rig.assert_original(true);
         rig.acknowledged();
-        assert_eq!(fs::read(rig.taken_back().join("new")).unwrap(), b"new work");
-        let after_callback = matches!(
-            step,
-            "after undo marker removal" | "after undone receipt" | "after sentinel unlink"
-        );
-        assert_eq!(first.callbacks.get(), usize::from(after_callback));
+        let before = snapshot(&rig.state);
+        let _no_rename = observe(|cut, _| {
+            assert_ne!(cut, Boundary::Step("before returning original"));
+            Ok(())
+        });
         assert_eq!(
-            next.callbacks.get(),
-            usize::from(!matches!(
-                step,
-                "after undone receipt" | "after sentinel unlink"
-            ))
+            rig.undo(&Attempt::default()).await,
+            Ok(UndoOutcome::Completed)
         );
-        rig.undo(&next).await.unwrap();
-        assert!(next.callbacks.get() <= 1);
+        assert_eq!(snapshot(&rig.state), before);
     }
 
     for ordinal in [1, 2] {
         for (stage, partial) in RECORD_CUTS {
-            let rig = Rig::new(true);
-            rig.seal();
-            rig.place().await.unwrap();
-            rig.start(&Attempt::default()).await.unwrap();
+            let rig = original_waits_outside().await;
             {
                 let _cut = record_cut(RECEIPT_NAME, ordinal, stage, partial);
                 assert_eq!(rig.undo(&Attempt::default()).await, Err(STOP));
@@ -403,4 +503,17 @@ async fn undo_records_and_renames_can_be_reopened_without_moving_the_returned_cl
             rig.acknowledged();
         }
     }
+}
+
+async fn original_waits_outside() -> Rig {
+    let rig = Rig::new(true);
+    rig.seal();
+    rig.place().await.unwrap();
+    {
+        let _cut = cut_at("after saving original");
+        assert_eq!(rig.start(&Attempt::default()).await, Err(STOP));
+    }
+    assert!(!rig.live().exists());
+    assert!(rig.previous().is_dir());
+    rig
 }

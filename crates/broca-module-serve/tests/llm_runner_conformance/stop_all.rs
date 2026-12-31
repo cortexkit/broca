@@ -27,7 +27,7 @@ pub(super) struct State {
 
 /// The kit names each session after its case.
 pub(super) fn session(session: &str) -> bool {
-    session.contains("stop_all_")
+    session.starts_with("cf-stop_all_")
 }
 
 fn on_two_computers(session: &str) -> bool {

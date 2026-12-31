@@ -83,6 +83,7 @@ impl SubcToolPlane {
         module: &str,
         lifecycle: Option<&CancellationToken>,
         retry: RouteOpenRetry,
+        waits_for_spending: bool,
     ) -> Result<ScopedManagementRoute, ScopedRouteOpenError> {
         let closed = || {
             ScopedRouteOpenError::Connection(ConnError::Transport(
@@ -123,7 +124,14 @@ impl SubcToolPlane {
                         Some(hold),
                         Some(cancel),
                         || Some(conn.module_gate(&GateTarget::management_surface(module))),
-                        || conn.route_open_spending_once(module, bind, Some(&selector)),
+                        || {
+                            conn.route_open_spending_once(
+                                module,
+                                bind,
+                                Some(&selector),
+                                Some(waits_for_spending),
+                            )
+                        },
                     )
                     .await
                 },

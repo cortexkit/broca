@@ -308,7 +308,18 @@ impl<B: SessionBackend> Session<B> {
                 .await?;
         }
         self.fence_tool_removal_records(carry.records).await?;
-        self.fence_session_hold_records(holds).await?;
+        if carry
+            .records
+            .iter()
+            .any(super::store_features::record_has_saved_held_media)
+        {
+            // Carried answers are written directly to the new log, not through append.
+            self.require_saved_held_result().await?;
+            self.require_record_feature(broca_records::floor::HOOKED_HELD_RESULT_FEATURE)
+                .await?;
+        }
+        self.fence_session_hold_records(holds, carry.records)
+            .await?;
         self.fence_account_wait_records(account_waits).await?;
         self.fence_queue_records(queue_features).await?;
         if retry_context
@@ -545,6 +556,14 @@ impl<B: SessionBackend> Session<B> {
         // The window's records are folded again below, as the session folded them.
         let mut at_cut = at_cut;
         at_cut.enrolled(self.operations.enrolled_through());
+        if self.head.names(broca_records::floor::MODEL_CHANGE_FEATURE) {
+            at_cut.carry_model_boundaries(
+                records
+                    .iter()
+                    .filter(|(seq, _)| *seq >= sealed_before)
+                    .map(|(seq, record)| (*seq, record)),
+            );
+        }
         // The commit settles the intent, so state carried past it has no open change.
         let mut settled = Operations::clone(&self.operations);
         settled.open_change = None;
@@ -684,6 +703,7 @@ impl<B: SessionBackend> Session<B> {
             }
             bytes.extend(encoded.into_written(&mut encoder));
         }
+        conversation.replay_model_boundaries(intent_seq);
         // The carried ledger records follow as one batch with fresh seqs, above every record the
         // seal read, and fold into the state the change installs.
         let mut settled_after = settled_after;
@@ -1158,10 +1178,13 @@ fn conversation_at(
         }
         if record.stream() == Stream::Transcript {
             conversation
-                .apply(record)
+                .apply_at(Some(*seq), record)
                 .map_err(|e| format!("conversation: {e:?}"))?;
+        } else {
+            conversation.apply_model_boundary_at(*seq, record);
         }
     }
+    conversation.replay_model_boundaries(cut.saturating_sub(1));
     Ok(conversation)
 }
 

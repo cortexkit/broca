@@ -6,7 +6,8 @@ use crate::actor::CancelOutcome;
 use crate::held_slots::SlotDelivery;
 use crate::held_withdrawals::HeldWithdrawals;
 use crate::late_results_puller::{
-    FeedError, FeedReply, HeldDelivery, HeldDeliveryOutcome, LateResultsFeed, LateResultsIntake,
+    FeedError, FeedReply, HeldDelivery, HeldDeliveryOutcome, LateAnswer, LateResultsFeed,
+    LateResultsIntake,
 };
 use crate::late_results_store::LateResultsStore;
 use broca_core::tool_plane::{LateResultRegistration, LateResultsIntake as _};
@@ -78,22 +79,11 @@ pub(super) struct Delivery {
 
 #[async_trait]
 impl HeldDelivery for Delivery {
-    async fn deliver(
-        &self,
-        registration: &LateResultRegistration,
-        id: &ToolCallId,
-        entry: &LateEntry,
-    ) -> Result<(), String> {
-        self.deliver_outcome(registration, id, entry)
-            .await
-            .map(drop)
-    }
-
     async fn deliver_outcome(
         &self,
         registration: &LateResultRegistration,
         id: &ToolCallId,
-        entry: &LateEntry,
+        entry: LateAnswer<'_>,
     ) -> Result<HeldDeliveryOutcome, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.deliver_outcome(registration, id, entry).await
@@ -105,7 +95,7 @@ impl HeldDelivery for Delivery {
         &self,
         registration: &LateResultRegistration,
         call: &crate::late_results_puller::YieldedCall,
-        _: &LateEntry,
+        _: LateAnswer<'_>,
     ) -> Result<crate::late_results_puller::NoticeOutcome, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut request = request(&format!("{} finished: late answer", call.tool_call_id.0));
@@ -172,7 +162,7 @@ pub(super) fn reply_with_pictures(id: &ToolCallId, body: &Value) -> broca_core::
         cut: None,
         provider_error_code: None,
         refused: false,
-        is_error: false,
+        is_error: body["isError"].as_bool().unwrap_or(false),
     };
     let (mut words, mut parts) = (String::new(), Vec::new());
     let (mut notices, mut files) = (Vec::new(), Vec::new());
@@ -225,7 +215,7 @@ pub(super) fn claimed_picture(bytes: &[u8]) -> broca_protocol::MediaRef {
 }
 
 pub(super) struct Intake {
-    intake: Arc<LateResultsIntake>,
+    pub(super) intake: Arc<LateResultsIntake>,
     pub(super) feed: Arc<Feed>,
     pub(super) delivery: Arc<Delivery>,
     pub(super) store: Arc<LateResultsStore>,
@@ -290,7 +280,12 @@ impl Intake {
         Self::with_feed(side, key, store, feed)
     }
 
-    fn with_feed(side: &Side, key: String, store: Arc<LateResultsStore>, feed: Arc<Feed>) -> Self {
+    pub(super) fn with_feed(
+        side: &Side,
+        key: String,
+        store: Arc<LateResultsStore>,
+        feed: Arc<Feed>,
+    ) -> Self {
         let delivery = Arc::new(Delivery {
             inner: SlotDelivery::new(
                 side.executor.slots.clone(),
@@ -367,7 +362,17 @@ async fn encrypted_store_hold_survives_lost_late_results_database() {
     let registrations = original.store.registrations().unwrap();
     let key = original.key.clone();
     drop(original);
-    std::fs::remove_file(initial.dir.join("late-results.db")).unwrap();
+    // The database closes a moment after its last user is dropped, and Windows doesn't remove a
+    // file that is still open.
+    let database = initial.dir.join("late-results.db");
+    let started = std::time::Instant::now();
+    while let Err(error) = std::fs::remove_file(&database) {
+        assert!(
+            cfg!(windows) && started.elapsed() < std::time::Duration::from_secs(20),
+            "{error}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     let side = initial.restarted().await;
     let store = Arc::new(LateResultsStore::open(&side.dir.join("late-results.db")).unwrap());
@@ -1457,12 +1462,12 @@ struct StoppedBeforeDelivery {
 
 #[async_trait]
 impl HeldDelivery for StoppedBeforeDelivery {
-    async fn deliver(
+    async fn deliver_outcome(
         &self,
         registration: &LateResultRegistration,
         id: &ToolCallId,
-        entry: &LateEntry,
-    ) -> Result<(), String> {
+        entry: LateAnswer<'_>,
+    ) -> Result<HeldDeliveryOutcome, String> {
         assert_eq!(
             self.side
                 .registry
@@ -1476,7 +1481,7 @@ impl HeldDelivery for StoppedBeforeDelivery {
             self.side.send_run("r2").await;
             self.side.idle().await;
         }
-        self.inner.deliver(registration, id, entry).await
+        self.inner.deliver_outcome(registration, id, entry).await
     }
 }
 

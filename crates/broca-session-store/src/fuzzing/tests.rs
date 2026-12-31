@@ -628,7 +628,11 @@ proptest! {
                 let optional = with_unknown_field(&body, false, wire);
                 if matches!(
                     &record,
-                    Record::QueuedAdmission(_) | Record::QueuedSpendRetry(_) | Record::BillingBinding(_) | Record::StepSpendQuestion(_)
+                    Record::QueuedAdmission(_)
+                        | Record::QueuedSpendRetry(_)
+                        | Record::BillingBinding(_)
+                        | Record::StepSpendQuestion(_)
+                        | Record::ModelChange(_)
                 ) {
                     prop_assert_eq!(
                         Record::decode(*kind, &optional).map(drop).map_err(|error| error.kind),

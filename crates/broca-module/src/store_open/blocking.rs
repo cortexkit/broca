@@ -2,8 +2,8 @@
 
 use tokio::runtime::{Handle, RuntimeFlavor};
 
-/// Runs `work`, a change to a stored session with its flushes and renames, on this thread, before
-/// it returns (see [`broca_session_store::backend::BlockingSection`]). On a worker of a
+/// Runs a storage write on this thread, before it returns (see
+/// [`broca_session_store::backend::BlockingSection`]). On a worker of a
 /// multi-thread runtime, tokio first hands the worker's other tasks to another thread, so a disk
 /// that holds up a flush holds up only the session that waits for it. Everywhere else `work` just
 /// runs: a current-thread runtime has no other thread for its tasks, and tokio panics when asked

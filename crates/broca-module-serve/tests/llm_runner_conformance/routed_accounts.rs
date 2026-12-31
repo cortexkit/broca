@@ -190,6 +190,7 @@ pub(super) fn needs_vault_runner(session: &str) -> bool {
         || step_events::fixture_session(session)
         || spending_fixture(session)
         || fork_answer::routed_session(session)
+        || card_withdrawal::routing_session(session)
 }
 
 pub(super) fn spending_fixture(session: &str) -> bool {
@@ -280,6 +281,17 @@ pub(super) fn configure(
     daemon: &mut Value,
     settings: &mut Value,
 ) -> Result<(), HarnessError> {
+    configure_native(root, model_url, daemon, settings)?;
+    settings["account_selection"] = json!({"routing_module":ROUTER});
+    Ok(())
+}
+
+pub(super) fn configure_native(
+    root: &Path,
+    model_url: &str,
+    daemon: &mut Value,
+    settings: &mut Value,
+) -> Result<(), HarnessError> {
     daemon["modules"]["broca"]["env"]
         .as_object_mut()
         .unwrap()
@@ -291,7 +303,6 @@ pub(super) fn configure(
     )
     .map_err(|error| HarnessError::new(error.to_string()))?;
     daemon["modules"]["broca"]["env"]["BROCA_AUTH_METHODS_PATH"] = json!(methods);
-    settings["account_selection"] = json!({"routing_module":ROUTER});
     settings["providers"] = json!({"anthropic":{"base_url":model_url.trim_end_matches("/v1")},
         "openai":{"base_url":model_url}, "google":{"base_url":model_url}});
     Ok(())
@@ -308,34 +319,38 @@ impl Drop for Services {
 }
 
 fn manifest(id: &str, ops: &[&str]) -> subc_protocol::manifest::ModuleManifest {
+    subc_protocol::manifest::ModuleManifest::builder(id, env!("CARGO_PKG_VERSION"))
+        .provides(vec![management_role(ops)])
+        .build()
+}
+
+pub(super) fn management_role(ops: &[&str]) -> subc_protocol::manifest::ProviderRole {
     use subc_protocol::manifest::{
         Concurrency, ManagementOperation, ManagementOperationKind, ProviderRole,
     };
-    subc_protocol::manifest::ModuleManifest::builder(id, env!("CARGO_PKG_VERSION"))
-        .provides(vec![ProviderRole::ManagementSurface {
-            operations: ops
-                .iter()
-                .map(|name| ManagementOperation {
-                    name: (*name).into(),
-                    kind: ManagementOperationKind::Mutate,
-                    description: None,
-                })
-                .collect(),
-            config_schema: json!({}),
-            observability: vec![],
-            identity_scope: vec![],
-            concurrency: Concurrency::ModuleManaged,
-        }])
-        .build()
+    ProviderRole::ManagementSurface {
+        operations: ops
+            .iter()
+            .map(|name| ManagementOperation {
+                name: (*name).into(),
+                kind: ManagementOperationKind::Mutate,
+                description: None,
+            })
+            .collect(),
+        config_schema: json!({}),
+        observability: vec![],
+        identity_scope: vec![],
+        concurrency: Concurrency::ModuleManaged,
+    }
 }
 
 async fn register_service<H: subc_client_rs::ModuleHandler + 'static>(
     connection: &Path,
-    id: &str,
-    ops: &[&str],
+    manifest: subc_protocol::manifest::ModuleManifest,
     handler: H,
 ) -> Result<tokio::task::JoinHandle<()>, HarnessError> {
-    let (_, serve) = subc_client_rs::serve_with_handle(connection, manifest(id, ops), handler)
+    let id = manifest.module_id.clone();
+    let (_, serve) = subc_client_rs::serve_with_handle(connection, manifest, handler)
         .await
         .map_err(|error| HarnessError::new(format!("register {id}: {error}")))?;
     Ok(tokio::spawn(async move {
@@ -347,20 +362,37 @@ struct Router {
     shared: Arc<Shared>,
     session: String,
     runner_slot: Value,
-    callers: Mutex<HashMap<(u16, u32), String>>,
+    callers: Mutex<HashMap<(u16, u32), Caller>>,
+}
+
+#[derive(Clone)]
+struct Caller {
+    module: String,
+    capabilities: Vec<String>,
 }
 
 impl Router {
-    fn bind(&self, route: (u16, u32), principal: &Option<subc_protocol::Principal>) {
+    fn bind(
+        &self,
+        route: (u16, u32),
+        principal: &Option<subc_protocol::Principal>,
+        capabilities: Option<&[String]>,
+    ) {
         let mut callers = self.callers.lock().unwrap();
         callers.remove(&route);
         if let Some(subc_protocol::Principal::Reserved { module_id }) = principal {
-            callers.insert(route, module_id.clone());
+            callers.insert(
+                route,
+                Caller {
+                    module: module_id.clone(),
+                    capabilities: capabilities.unwrap_or_default().to_vec(),
+                },
+            );
         }
     }
 
     fn request(&self, route: (u16, u32), request: &Value) -> Result<Value, HarnessError> {
-        let runner = self
+        let caller = self
             .callers
             .lock()
             .unwrap()
@@ -369,12 +401,15 @@ impl Router {
             .ok_or_else(|| {
                 HarnessError::new("routing fixture requires an authenticated module route")
             })?;
-        if runner != "broca" || self.runner_slot["follows_account_choice"] != Value::Bool(true) {
+        if caller.module != "broca"
+            || self.runner_slot["follows_account_choice"] != Value::Bool(true)
+        {
             return Err(HarnessError::new(
                 "runner is not declared to follow account choices",
             ));
         }
-        if request["method"] == "role.describe" {
+        let card = card_withdrawal::routing_session(&self.session);
+        if request["method"] == "role.describe" && !card {
             // Capability discovery decodes routing's role description, not the daemon's
             // registration description. The recording peer answers a tiered admission with
             // the requested tier, so its description must declare that contract.
@@ -395,18 +430,65 @@ impl Router {
             .ok_or_else(|| HarnessError::new("routing request has no method"))?;
         // Forward the received parameters intact; identity comes from the daemon's bind,
         // never from caller.runner or any other request member.
-        let mut reply = peer.request(&runner, method, request["params"].clone())?;
-        if spending_fixture(&self.session) && method == "route.account_for" {
-            // Routing admits the paid account with a hold. The runner can ask the budget service
-            // if it may send the first model request without first looking up an existing hold.
-            if let Some(admission) = reply.get_mut("result").and_then(Value::as_object_mut) {
-                admission.insert(
-                    "budget_hold".into(),
-                    json!({"hold_id":"fixture-admission-hold", "expires_at_ms": 4_102_444_800_000_u64}),
+        let params = request["params"].clone();
+        if card {
+            let mut answer =
+                peer.request_on_route(&caller.module, &caller.capabilities, method, params)?;
+            // Trial only: the kit's description leaves out what routing's own check requires, so
+            // a runner can't take it for a readable one. Complete it here to test the release.
+            if method == "role.describe" {
+                answer["result"]["requirement_fields"] = json!(
+                    cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)
+                        .requirement_fields
                 );
             }
+            Ok(answer)
+        } else {
+            let mut reply = peer.request(&caller.module, method, params)?;
+            if spending_fixture(&self.session) && method == "route.account_for" {
+                // Routing admits the paid account with a hold. The runner can ask the budget service
+                // if it may send the first model request without first looking up an existing hold.
+                if let Some(admission) = reply.get_mut("result").and_then(Value::as_object_mut) {
+                    admission.insert(
+                        "budget_hold".into(),
+                        json!({"hold_id":"fixture-admission-hold", "expires_at_ms": 4_102_444_800_000_u64}),
+                    );
+                }
+            }
+            Ok(reply)
         }
-        Ok(reply)
+    }
+
+    fn reply(&self, result: Result<Value, HarnessError>) -> subc_client_rs::HandlerOutcome {
+        use subc_client_rs::HandlerOutcome;
+        let result = result.and_then(|answer| {
+            if card_withdrawal::routing_session(&self.session) {
+                if let Some(error) = answer.get("error") {
+                    let error: subc_protocol::ErrorBody = serde_json::from_value(error.clone())
+                        .map_err(|error| {
+                            HarnessError::new(format!("invalid routing peer ERROR: {error}"))
+                        })?;
+                    return Ok(match error.detail {
+                        Some(detail) => HandlerOutcome::ErrorWithDetail {
+                            code: error.code,
+                            message: error.message,
+                            detail,
+                        },
+                        None => HandlerOutcome::Error {
+                            code: error.code,
+                            message: error.message,
+                        },
+                    });
+                }
+            }
+            Ok(HandlerOutcome::Response(
+                serde_json::to_vec(&answer).unwrap(),
+            ))
+        });
+        result.unwrap_or_else(|error| HandlerOutcome::Error {
+            code: "fixture_routing".into(),
+            message: error.to_string(),
+        })
     }
 }
 
@@ -416,7 +498,11 @@ impl subc_client_rs::ModuleHandler for Router {
         &self,
         req: &subc_client_rs::RouteBindRequest,
     ) -> subc_client_rs::BindDecision {
-        self.bind((req.handle.channel, req.handle.epoch), &req.principal);
+        self.bind(
+            (req.handle.channel, req.handle.epoch),
+            &req.principal,
+            req.consumer_capabilities.as_deref(),
+        );
         subc_client_rs::BindDecision::accept()
     }
     async fn handle(
@@ -428,15 +514,7 @@ impl subc_client_rs::ModuleHandler for Router {
         let result = serde_json::from_slice(&body)
             .map_err(|error| HarnessError::new(error.to_string()))
             .and_then(|request| self.request((route.channel, route.epoch), &request));
-        match result {
-            Ok(answer) => {
-                subc_client_rs::HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap())
-            }
-            Err(error) => subc_client_rs::HandlerOutcome::Error {
-                code: "fixture_routing".into(),
-                message: error.to_string(),
-            },
-        }
+        self.reply(result)
     }
 }
 
@@ -473,6 +551,7 @@ fn credentials() -> Vec<Value> {
 /// as a gateway's root, which stands in for Anthropic's.
 struct Vault {
     gateway_root: String,
+    budget_only: bool,
 }
 
 fn credential_payload(id: &str) -> Vec<u8> {
@@ -517,15 +596,25 @@ impl Vault {
     fn new(model_url: &str) -> Self {
         Self {
             gateway_root: model_url.trim_end_matches("/v1").to_owned(),
+            budget_only: false,
+        }
+    }
+
+    fn rows(&self) -> Vec<Value> {
+        if self.budget_only {
+            vec![card_withdrawal::budget_credential()]
+        } else {
+            credentials()
         }
     }
 
     fn request(&self, request: &Value) -> Result<Value, HarnessError> {
         match request["method"].as_str() {
-            Some("credential.list_scoped") => Ok(json!({"result":{"credentials":credentials(),
+            Some("credential.list_scoped") => Ok(json!({"result":{"credentials":self.rows(),
                 "grants":1,"grant_tuples":[],"view":"routed-fixture"}})),
             Some("credential.get_scoped") => {
-                let row = credentials()
+                let row = self
+                    .rows()
                     .into_iter()
                     .find(|row| row["id"] == request["params"]["credential_id"])
                     .ok_or_else(|| HarnessError::new("fixture credential not found"))?;
@@ -557,6 +646,20 @@ impl Vault {
 
 #[async_trait]
 impl subc_client_rs::ModuleHandler for Vault {
+    async fn on_bind(
+        &self,
+        req: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        if self.budget_only && !card_withdrawal::is_runner(req.principal.as_ref()) {
+            subc_client_rs::BindDecision::reject(
+                "not_permitted",
+                "withdrawal fixture grants cover broca only",
+            )
+        } else {
+            subc_client_rs::BindDecision::accept()
+        }
+    }
+
     async fn handle(
         &self,
         _: subc_client_rs::RequestCtx,
@@ -587,12 +690,7 @@ pub(super) async fn register(
     services.0.push(
         register_service(
             connection,
-            ROUTER,
-            &[
-                "role.describe",
-                "route.account_for",
-                "route.account_observe",
-            ],
+            router_manifest(session),
             Router {
                 shared,
                 session: session.into(),
@@ -602,12 +700,44 @@ pub(super) async fn register(
         )
         .await?,
     );
+    services
+        .0
+        .push(register_service(connection, vault_manifest(), Vault::new(model_url)).await?);
+    Ok(services)
+}
+
+fn router_manifest(session: &str) -> subc_protocol::manifest::ModuleManifest {
+    let mut ops = vec![
+        "role.describe",
+        "route.account_for",
+        "route.account_observe",
+    ];
+    if card_withdrawal::routing_session(session) {
+        ops.push("route.account_release");
+    }
+    manifest(ROUTER, &ops)
+}
+
+fn vault_manifest() -> subc_protocol::manifest::ModuleManifest {
+    manifest(VAULT, &["credential.list_scoped", "credential.get_scoped"])
+}
+
+pub(super) async fn register_budget(
+    connection: &Path,
+    slot: Arc<card_withdrawal::BudgetSlot>,
+    model_url: &str,
+) -> Result<Services, HarnessError> {
+    let mut services = Services(vec![]);
+    let mut vault = Vault::new(model_url);
+    vault.budget_only = true;
+    services
+        .0
+        .push(register_service(connection, vault_manifest(), vault).await?);
     services.0.push(
         register_service(
             connection,
-            VAULT,
-            &["credential.list_scoped", "credential.get_scoped"],
-            Vault::new(model_url),
+            card_withdrawal::budget_manifest(),
+            card_withdrawal::BudgetOwner(slot),
         )
         .await?,
     );
@@ -1316,6 +1446,7 @@ mod tests {
             &Some(subc_protocol::Principal::Reserved {
                 module_id: "broca".into(),
             }),
+            None,
         );
         let described = router
             .request((7, 1), &json!({"method":"role.describe","params":{}}))
@@ -1338,7 +1469,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].runner, "broca");
         assert_eq!(calls[0].body, params);
-        router.bind((7, 1), &None);
+        router.bind((7, 1), &None, None);
         assert!(router.request((7, 1), &request).is_err());
         assert_eq!(peer.calls().len(), 1);
         router.bind(
@@ -1346,10 +1477,97 @@ mod tests {
             &Some(subc_protocol::Principal::Reserved {
                 module_id: "broca".into(),
             }),
+            None,
         );
         router.runner_slot["follows_account_choice"] = Value::Bool(false);
         assert!(router.request((7, 1), &request).is_err());
         assert_eq!(peer.calls().len(), 1);
+    }
+
+    #[test]
+    fn withdrawal_adapter_forwards_routing_requests_and_frames_only_its_peer_errors() {
+        use subc_client_rs::HandlerOutcome;
+        let session = "cf-card_withdrawal_routing-2";
+        let has_release = |session| {
+            let manifest = serde_json::to_value(router_manifest(session)).unwrap();
+            manifest["provides"][0]["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["name"] == "route.account_release")
+        };
+        assert!(has_release(session));
+        assert!(!has_release("cf-routed-account-portable-oauth"));
+        let shared = Arc::new(Shared::default());
+        let peer = RecordingRoutingPeer::new("oauth", fixture("oauth").unwrap()).unwrap();
+        peer.set_account_refusal(Some("spend_limit_reached".into()));
+        shared
+            .routed_account_peers
+            .lock()
+            .unwrap()
+            .insert(session.into(), peer.clone());
+        let mut router = Router {
+            shared,
+            session: session.into(),
+            runner_slot: runner_declaration(),
+            callers: Default::default(),
+        };
+        let route = (3, 5);
+        let params = json!({"provider":"anthropic","model":"fixture-model","conversation_key":"fixture-session",
+            "admission_id":"original-id","card":"ask","caller":{"runner":"body-is-not-identity"},"opaque":[null,7]});
+        let admit = json!({"method":"route.account_for","params":params});
+        assert!(router.request(route, &admit).is_err());
+        assert!(peer.calls().is_empty());
+        let capabilities = vec!["actual-open-capability".to_owned()];
+        router.bind(
+            route,
+            &Some(subc_protocol::Principal::Reserved {
+                module_id: "broca".into(),
+            }),
+            Some(&capabilities),
+        );
+        assert_eq!(
+            router.reply(router.request(route, &admit)),
+            HandlerOutcome::Error {
+                code: "spend_limit_reached".into(),
+                message: "scripted routing refusal".into()
+            }
+        );
+        let release = json!({"admission_id":"original-id","opaque":"must-survive"});
+        // The routing peer journals releases even when it has no spending card configured.
+        assert!(router
+            .request(
+                route,
+                &json!({"method":"route.account_release","params":release})
+            )
+            .is_err());
+        let calls = peer.calls();
+        assert_eq!(calls.len(), 2);
+        for (call, method, body) in [
+            (&calls[0], "route.account_for", params),
+            (&calls[1], "route.account_release", release),
+        ] {
+            assert_eq!(call.runner, "broca");
+            assert_eq!(call.consumer_capabilities.as_ref(), Some(&capabilities));
+            assert_eq!(call.method, method);
+            assert_eq!(call.body, body);
+        }
+        let detail = json!({"card_id":"fixture-card","opaque":[null,7]});
+        let answer =
+            json!({"error":{"code":"spend_limit_reached","message":"with card","detail":detail}});
+        assert_eq!(
+            router.reply(Ok(answer.clone())),
+            HandlerOutcome::ErrorWithDetail {
+                code: "spend_limit_reached".into(),
+                message: "with card".into(),
+                detail
+            }
+        );
+        router.session = "cf-routed-account-portable-oauth".into();
+        assert_eq!(
+            router.reply(Ok(answer.clone())),
+            HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap())
+        );
     }
 
     #[test]

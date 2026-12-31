@@ -23,6 +23,7 @@ use crate::Writer;
 pub enum PayerRefusal {
     OwnerChanged,
     ParentPending,
+    NoUsableAnswer,
     ScopeEnded,
     ParentEnded,
     LocalFailure,
@@ -89,7 +90,7 @@ impl PayerHandle {
         }
         let observation = timeout_at(deadline, source.observe(&self.identity.scope, deadline))
             .await
-            .map_err(|_| LocalFailure)?;
+            .map_err(|_| PayerRefusal::NoUsableAnswer)?;
         if !open() {
             return Err(LocalFailure);
         }
@@ -398,6 +399,9 @@ impl RunLink {
             }
             Ok(PayerDecision::Changed) => Err(PayerRefusal::OwnerChanged),
             Ok(PayerDecision::ParentPending) => Err(PayerRefusal::ParentPending),
+            Ok(PayerDecision::Uncertain | PayerDecision::Unverified | PayerDecision::Expired) => {
+                Err(PayerRefusal::NoUsableAnswer)
+            }
             Ok(PayerDecision::ScopeEnded) => Err(PayerRefusal::ScopeEnded),
             Ok(PayerDecision::ParentEnded) => Err(PayerRefusal::ParentEnded),
             Ok(PayerDecision::Linked(_))
@@ -432,8 +436,10 @@ impl RunLink {
         {
             return Ok(PayerDecision::ScopeMismatch);
         }
+        // The lane was armed for a chat with a payer on record, so this is another copy of it.
+        // Asking again, as after a missing answer, wouldn't help.
         let Some(binding) = snapshot.binding else {
-            return Ok(PayerDecision::Unverified);
+            return Ok(PayerDecision::ScopeMismatch);
         };
         if binding.changed() {
             return Ok(PayerDecision::Changed);

@@ -1238,6 +1238,50 @@ fn effort_changes_ride_only_when_they_lose_the_cache() {
 }
 
 #[test]
+fn a_priority_change_rides_once_even_when_the_effort_keeps_the_cache() {
+    use cortexkit_role_compaction::{ride::RideCause, setup::ModelRef};
+    let at = |tier: Option<&str>, effort: &str| {
+        let mut model = ModelRef::new("openai", "example").with_variant(effort);
+        model.service_tier = tier.map(str::to_owned);
+        session_conditions::SendContext {
+            model,
+            account: Some("fixture".into()),
+            surface: "same".into(),
+            thinking: None,
+            effort_keeps_cache: true,
+        }
+    };
+    let conditions = session_conditions::conditions(at(None, "high").model, 1000, 100, false);
+    let causes = |before, after| {
+        session_conditions::ride_causes(Some(&before), &after, false, false, 1, &conditions)
+    };
+    for default in [None, Some("standard"), Some("default")] {
+        assert!(causes(at(default, "high"), at(None, "low")).is_empty());
+        assert!(causes(at(None, "high"), at(default, "low")).is_empty());
+        for tier in ["fast", "ultrafast", "priority", "flex", "spot"] {
+            assert_eq!(
+                causes(at(default, "high"), at(Some(tier), "low")),
+                [RideCause::TierChange]
+            );
+            assert_eq!(
+                causes(at(Some(tier), "high"), at(default, "low")),
+                [RideCause::TierChange]
+            );
+        }
+    }
+    assert_eq!(
+        causes(at(Some("fast"), "high"), at(Some("ultrafast"), "high")),
+        [RideCause::TierChange]
+    );
+    let mut loses = at(Some("priority"), "low");
+    loses.effort_keeps_cache = false;
+    assert_eq!(
+        causes(at(None, "high"), loses),
+        [RideCause::EffortChange, RideCause::TierChange]
+    );
+}
+
+#[test]
 fn compaction_v2_rides_include_every_simultaneous_cause() {
     use cortexkit_role_compaction::{ride::RideCause, setup::ModelRef};
     let previous = session_conditions::SendContext {
@@ -1550,6 +1594,7 @@ fn compaction_v2_bounded_projection_keeps_native_ordinals_and_marker_number_base
 
 #[tokio::test]
 async fn changed_routed_limits_send_a_new_setup_but_equal_limits_do_not() {
+    use runtime::SetupStatus::{AlreadyReady, AnsweredReady};
     let plane = RecordingPlane::default();
     plane.answers.lock().unwrap().extend([
         json!({"answer":"ready"}),
@@ -1558,16 +1603,16 @@ async fn changed_routed_limits_send_a_new_setup_but_equal_limits_do_not() {
     ]);
     let runtime = runtime::Runtime::default();
     let mut request = setup();
-    assert!(runtime.ensure_setup(&plane, &request).await);
-    for (window, reserve) in [
-        (request.context_window, request.output_reserve),
-        (24_000, request.output_reserve),
-        (24_000, 3_000),
+    assert_eq!(runtime.ensure_setup(&plane, &request).await, AnsweredReady);
+    for (window, reserve, expected) in [
+        (request.context_window, request.output_reserve, AlreadyReady),
+        (24_000, request.output_reserve, AnsweredReady),
+        (24_000, 3_000, AnsweredReady),
     ] {
         request.context_window = window;
         request.output_reserve = reserve;
         runtime.require_routed_limits(window, reserve).await;
-        assert!(runtime.ensure_setup(&plane, &request).await);
+        assert_eq!(runtime.ensure_setup(&plane, &request).await, expected);
     }
     let calls = plane.calls.lock().unwrap();
     assert_eq!(calls.len(), 3, "unchanged limits need no second setup");
@@ -1578,6 +1623,7 @@ async fn changed_routed_limits_send_a_new_setup_but_equal_limits_do_not() {
 
 #[tokio::test]
 async fn compaction_v2_failed_setup_retries_on_next_send_without_an_applied_view() {
+    use runtime::SetupStatus::{AnsweredReady, NotReady};
     let plane = RecordingPlane::default();
     plane
         .answers
@@ -1586,13 +1632,13 @@ async fn compaction_v2_failed_setup_retries_on_next_send_without_an_applied_view
         .extend([json!({"answer":"unknown"}), json!({"answer":"ready"})]);
     let runtime = runtime::Runtime::default();
     runtime.begin_send(false).await;
-    assert!(!runtime.ensure_setup(&plane, &setup()).await);
-    assert!(!runtime.ensure_setup(&plane, &setup()).await);
+    assert_eq!(runtime.ensure_setup(&plane, &setup()).await, NotReady);
+    assert_eq!(runtime.ensure_setup(&plane, &setup()).await, NotReady);
     runtime.begin_send(true).await;
-    assert!(!runtime.ensure_setup(&plane, &setup()).await);
+    assert_eq!(runtime.ensure_setup(&plane, &setup()).await, NotReady);
     assert_eq!(plane.calls.lock().unwrap().len(), 1);
     runtime.begin_send(false).await;
-    assert!(runtime.ensure_setup(&plane, &setup()).await);
+    assert_eq!(runtime.ensure_setup(&plane, &setup()).await, AnsweredReady);
     assert_eq!(plane.calls.lock().unwrap().len(), 2);
 }
 

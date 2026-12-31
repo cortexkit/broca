@@ -85,6 +85,7 @@ pub(crate) fn with_test_routing(mut service: SystemOne) -> SystemOne {
 
 struct Router {
     budget_hold: Mutex<Option<&'static str>>,
+    hold_owner: Mutex<Option<&'static str>>,
     refusal_detail: Mutex<Value>,
     renewal_refusal: Mutex<Option<(&'static str, &'static str)>>,
     override_refusal: Mutex<Option<(&'static str, &'static str)>>,
@@ -147,6 +148,7 @@ impl Router {
         }
         Arc::new(Self {
             budget_hold: Mutex::new(None),
+            hold_owner: Mutex::new(None),
             refusal_detail: Mutex::new(json!({})),
             renewal_refusal: Mutex::new(None),
             override_refusal: Mutex::new(None),
@@ -389,6 +391,9 @@ impl RoutingTransport for Router {
                 if let Some(id) = *self.budget_hold.lock().unwrap() {
                     answer["budget_hold"] =
                         json!({"hold_id":id,"expires_at_ms":self.now()+1_800_000});
+                    if let Some(owner) = *self.hold_owner.lock().unwrap() {
+                        answer["budget_hold"]["owner"] = json!(owner);
+                    }
                 }
                 if self.invalid_account.load(Ordering::SeqCst)
                     || (self.selects.load(Ordering::SeqCst) > 1

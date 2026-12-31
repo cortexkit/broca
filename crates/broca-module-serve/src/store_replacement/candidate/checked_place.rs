@@ -185,7 +185,7 @@ where
     sources.recheck()?;
     let outgoing = if let Some(original) = &sources.original {
         outgoing::check_keys(&sources.live, &original.heads, &keys)?;
-        outgoing::read(&sources.live, &original.heads, &keys).await?
+        outgoing::read(&sources.live, &original.heads, &keys, |_, _| true).await?
     } else {
         outgoing::OutgoingRead::default()
     };

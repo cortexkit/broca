@@ -78,7 +78,7 @@ pub use rig_stdio::{
 };
 #[cfg(feature = "session-address")]
 pub use session_address::{register_legacy_session, resolve_session_address};
-pub use tracing_capture::{capture_logs, LogCapture, LogEvent};
+pub use tracing_capture::{capture_logs, keep_log_interest, LogCapture, LogEvent};
 pub use wait::{
     event_timeout, record_kinds, wait_for, wait_until, wait_until_sync, EVENT_HANG_GUARD,
 };
@@ -121,6 +121,12 @@ pub fn subc_bin(name: &str, env_key: &str) -> PathBuf {
 /// hour even on a loaded machine; twelve hours leaves more than an order of magnitude of
 /// margin while still bounding the litter to about half a day of runs.
 pub const SWEEP_AGE: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// A project folder that no test creates, absolute on the system the test runs on: `/name` alone
+/// isn't absolute on Windows, and the stores refuse a folder that isn't.
+pub fn absent_folder(name: &str) -> PathBuf {
+    PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }).join(name)
+}
 
 /// The scratch root for this test process. `$TMPDIR/broca-tests/<pid>/`, created on first use.
 ///

@@ -400,6 +400,10 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         }
     }
 
+    async fn observe_folder(&self, scope: &SessionScope) -> broca_fetch_plan::FolderObservation {
+        crate::subc_plane::observe_folder(self.describer.as_deref(), scope).await
+    }
+
     async fn admit(
         &self,
         plan: &broca_fetch_plan::Plan,

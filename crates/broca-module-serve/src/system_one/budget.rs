@@ -2,7 +2,8 @@
 //! spending service about every batch it routes; nothing else asks about these.
 //!
 //! One question covers everything a call is about to send. It gets an id of its own, so its hold
-//! is never the hold of the caller's run, and a repeat of the batch asks anew.
+//! is never the hold of the caller's run. A repeated check uses the original question as long
+//! as this call owns the batch claim.
 
 use std::sync::Arc;
 
@@ -13,7 +14,9 @@ use broca_protocol::spend_budget::{
 };
 use broca_protocol::BindIdentity;
 pub(super) use broca_session_loop::spend_limit::Reservation as SpendHold;
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply};
+use broca_session_loop::spend_limit::{
+    check_call, BudgetOwner, BudgetReply, CallQuestion, CallSpendContext, SpendUnavailable,
+};
 use broca_store::system_one::BatchScope;
 use cortexkit_role_classifier::errors::{ErrorClass, Refusal, RefusalDetail};
 use tokio::time::Instant;
@@ -50,6 +53,29 @@ pub(super) fn estimate(
 enum Question {
     Priced(VerdictRequest),
     Unpriced(UnpricedVerdictRequest),
+}
+
+tokio::task_local! {
+    // The batch refusal type cannot carry causes. Keep them with this reply's task
+    // until it has applied the tool's spend mark and encoded the refusal.
+    static CAUSES: std::cell::RefCell<Option<serde_json::Value>>;
+}
+
+pub(crate) async fn with_spending_causes<T>(work: impl std::future::Future<Output = T>) -> T {
+    CAUSES.scope(std::cell::RefCell::default(), work).await
+}
+
+pub(crate) fn spending_causes() -> Option<serde_json::Value> {
+    CAUSES
+        .try_with(|causes| causes.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+fn unavailable(error: SpendUnavailable) -> Refusal {
+    let _ = CAUSES.try_with(|causes| causes.replace(error.causes));
+    Refusal::new(SpendUnavailable::CODE, error.message)
+        .with_detail(RefusalDetail::new(ErrorClass::Permanent))
 }
 
 impl Question {
@@ -89,6 +115,13 @@ impl Question {
         match self {
             Self::Priced(request) => &request.request_id,
             Self::Unpriced(request) => &request.request_id,
+        }
+    }
+
+    fn exact(&self) -> CallQuestion {
+        match self {
+            Self::Priced(request) => CallQuestion::Priced(request.clone()),
+            Self::Unpriced(request) => CallQuestion::Unpriced(request.clone()),
         }
     }
 
@@ -180,7 +213,7 @@ impl SystemOne {
 
     /// Asks whether a spending limit leaves room for `spending`. Call it only while holding the
     /// batch, once every local check has passed and before anything is sent. A limit without
-    /// room refuses. Without an answer in time the work goes ahead, as a session's does.
+    /// room refuses. A repeat within the call still owns the same batch and reservation id.
     pub(super) async fn authorize_spending(
         &self,
         spending: Spending<'_>,
@@ -207,23 +240,38 @@ impl SystemOne {
             return Ok(authorized);
         }
         let question = Question::new(&spending, credential_id)?;
-        // A hold whose answer was lost is left to expire. Asking for its id again could place a
-        // new one after the work has ended.
-        if let Some(BudgetReply::Answer(verdict)) = question.ask(owner.as_ref()).await {
+        let answer = if owner.writes_spend_checks() {
+            let context = CallSpendContext::current();
+            check_call(owner.as_ref(), None, question.exact(), &context, false)
+                .await
+                .map_err(unavailable)?
+                .map(|(verdict, issuer)| (verdict, Some(issuer)))
+        } else {
+            match question.ask(owner.as_ref()).await {
+                Some(BudgetReply::Answer(verdict)) => Some((verdict, None)),
+                _ => None,
+            }
+        };
+        if let Some((verdict, issuer)) = answer {
             match *verdict {
                 Verdict::Allow {
                     hold_id: Some(hold_id),
                     ..
                 } => {
-                    authorized.hold = Some(SpendHold::new(
+                    authorized.hold = Some(SpendHold::at(
                         owner.clone(),
                         BindIdentity::new("", "broca", "system-one"),
                         question.id().to_owned(),
                         Some(hold_id),
+                        issuer.as_deref(),
                     ));
                 }
                 Verdict::Refuse { limit } | Verdict::Pending { limit, .. } => {
                     return Err(limit_refusal(&limit));
+                }
+                Verdict::Allow { .. } => {}
+                _ if issuer.is_some() => {
+                    return Err(unavailable(SpendUnavailable::unconfirmed_placement()));
                 }
                 _ => {}
             }

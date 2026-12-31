@@ -22,13 +22,14 @@ use super::{
     RUN,
 };
 use crate::store_replacement::candidate::{prepare_checked_place, prepare_return};
-use crate::store_replacement::command::{stage_undo_from_service, UndoOutcome};
+use crate::store_replacement::command::UndoOutcome;
 use crate::store_replacement::evidence::return_record::RETURN_PREVIOUS;
 use crate::store_replacement::evidence::{
     digest_tree, SendCheckpointDirection, SendCheckpointExchange, SendCheckpointPredecessor,
     SendCheckpointSeal, TreeKind,
 };
 use crate::store_replacement::place::STAGE_DIR;
+use crate::store_replacement::transaction_tests::receive_undo;
 use crate::store_replacement::transaction_tests::rig::{decode, snapshot, Attempt};
 use crate::store_replacement::{CheckError, KeyRequirements};
 
@@ -46,6 +47,7 @@ fn settled(key: DeploymentKey) -> PreparationKeys {
     PreparationKeys {
         deployment: Arc::new(key),
         status: KeyStatus::Settled,
+        absent: Default::default(),
     }
 }
 
@@ -377,7 +379,7 @@ async fn place_checkpoint_binds_the_original_inventory_not_the_incoming_chats() 
 
 async fn stage_for_return(rig: &Rig) {
     let call = Call::parse(["--undo", rig.undo.to_str().unwrap(), "--run", RUN, "--json"]).unwrap();
-    let outcome = stage_undo_from_service(&call, &mut |_| Ok(()), async || {
+    let outcome = receive_undo(&call, &mut |_| Ok(()), async || {
         Ok(decode(rig.reply(Phase::Undo)))
     })
     .await

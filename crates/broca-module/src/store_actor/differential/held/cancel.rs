@@ -18,6 +18,7 @@ cipher_tests!(
     a_parked_held_run_cancels_alike,
     other_parked_pauses_cancel_alike,
     a_parked_cancel_request_survives_restart,
+    withdrawal_replays_the_stored_reason_after_both_cancel_cuts,
     a_cancel_sealed_between_the_withdrawal_sweeps_reads_is_still_withdrawn,
     a_boundary_cancel_before_a_held_call_closes_it_and_leaves_the_session_usable,
     withdrawal_recovery_reads_an_encrypted_session_once_the_key_loads
@@ -373,6 +374,7 @@ async fn a_parked_cancel_request_survives_restart(cipher: Cipher) {
             &[Record::CancelRequest(CancelRequest {
                 run_id: "r1".into(),
                 at: CancelPoint::StepBoundary,
+                reason: None,
             })],
             true,
         )
@@ -416,7 +418,11 @@ impl crate::held_slots::HeldWithdrawal for LateLiveWithdrawal {
 }
 
 /// Copy a parked session as if it were killed after recording a cancel but before sealing it.
-async fn restart_after_held_cancel(cipher: Cipher) -> (Side, Side, String, Arc<LateResultsStore>) {
+async fn restart_after_held_cancel(
+    cipher: Cipher,
+    reason: Option<&str>,
+    for_person: bool,
+) -> (Side, Side, String, Arc<LateResultsStore>) {
     use broca_session_store::backend::{LocalBackend, SessionAddr};
     use broca_session_store::record::{CancelPoint, CancelRequest};
 
@@ -426,6 +432,9 @@ async fn restart_after_held_cancel(cipher: Cipher) -> (Side, Side, String, Arc<L
         vec![super::super::super::tests::read_step("m1")],
     )
     .await;
+    if for_person {
+        *source.executor.tools.6.lock().unwrap() = vec!["c1"];
+    }
     source.send().await;
     source.idle().await;
     let key = source.status().await["held_calls"][0]["call_key"]
@@ -448,6 +457,7 @@ async fn restart_after_held_cancel(cipher: Cipher) -> (Side, Side, String, Arc<L
         &[Record::CancelRequest(CancelRequest {
             run_id: "r1".into(),
             at: CancelPoint::Now,
+            reason: reason.map(str::to_owned),
         })],
         true,
     )
@@ -467,9 +477,73 @@ async fn restart_after_held_cancel(cipher: Cipher) -> (Side, Side, String, Arc<L
     (source, recovered, key, db)
 }
 
+#[derive(Default)]
+struct Reasons(Mutex<Vec<Option<String>>>);
+
+#[async_trait]
+impl WithdrawTransport for Reasons {
+    async fn withdraw(&self, call: &LateResultRegistration, identity: bool) -> Withdrawal {
+        self.withdraw_with_reason(call, identity, None).await
+    }
+
+    async fn withdraw_with_reason(
+        &self,
+        _: &LateResultRegistration,
+        _: bool,
+        reason: Option<&str>,
+    ) -> Withdrawal {
+        self.0.lock().unwrap().push(reason.map(str::to_owned));
+        Ok((WithdrawVerdict::NeverRan, json!({"answer": "withdrawn"})))
+    }
+}
+
+async fn withdrawal_replays_the_stored_reason_after_both_cancel_cuts(cipher: Cipher) {
+    for (reason, after_end, for_person, forwarded) in [
+        (Some("person_stopped"), false, true, Some("person_stopped")),
+        (Some("person_stopped"), true, true, Some("person_stopped")),
+        (Some("person_stopped"), false, false, Some("person_stopped")),
+        (Some("person_stopped"), true, false, Some("person_stopped")),
+        (None, false, false, None),
+        (None, true, false, None),
+        (Some("future_stop"), true, false, Some("future_stop")),
+    ] {
+        let (source, recovered, key, db) =
+            restart_after_held_cancel(cipher, reason, for_person).await;
+        let route = Arc::new(Reasons::default());
+        let outbox = HeldWithdrawals::new(db.clone(), route.clone());
+        outbox.bind_stopping_signal(CancellationToken::new());
+        outbox.with_store_runtime(recovered.registry.store_runtime().unwrap());
+        if !after_end {
+            recovered.executor.slots.with_withdrawals(outbox.clone());
+        }
+        recovered.idle().await;
+        cancelled(&recovered).await;
+        if after_end {
+            assert!(route.0.lock().unwrap().is_empty());
+            outbox.recover().await.unwrap();
+        }
+        broca_test_support::wait_until("reasoned withdrawal is recorded", || async {
+            let state = db.withdrawal_state("tools", &key).unwrap();
+            if state.as_ref().is_some_and(|(state, _)| state == "done") {
+                Ok(())
+            } else {
+                Err(format!("{state:?}"))
+            }
+        })
+        .await;
+        assert_eq!(
+            *route.0.lock().unwrap(),
+            [forwarded.map(str::to_owned)],
+            "reason {reason:?}, after end {after_end}, waiting for a person {for_person}"
+        );
+        assert!(source.registry.stop_and_seal().await);
+        assert!(recovered.registry.stop_and_seal().await);
+    }
+}
+
 #[tokio::test]
 async fn cancel_after_durable_recovered_end_is_not_active_during_withdrawal() {
-    let (source, recovered, key, db) = restart_after_held_cancel(Cipher::None).await;
+    let (source, recovered, key, db) = restart_after_held_cancel(Cipher::None, None, false).await;
     let transport = Arc::new(Withdrawals::default());
     let withdrawals = HeldWithdrawals::new(db, transport.clone());
     withdrawals.bind_stopping_signal(CancellationToken::new());
@@ -517,7 +591,7 @@ async fn cancel_after_durable_recovered_end_is_not_active_during_withdrawal() {
 /// was cancelled, and which watches are settled) must still be withdrawn: the sweep may not
 /// retire the watch of a call it read as not cancelled while a later read shows its run ended.
 async fn a_cancel_sealed_between_the_withdrawal_sweeps_reads_is_still_withdrawn(cipher: Cipher) {
-    let (source, recovered, key, db) = restart_after_held_cancel(cipher).await;
+    let (source, recovered, key, db) = restart_after_held_cancel(cipher, None, false).await;
     let runtime = recovered.registry.store_runtime().unwrap();
     let transport = Arc::new(Withdrawals::default());
     let withdrawals = HeldWithdrawals::new(db.clone(), transport.clone());

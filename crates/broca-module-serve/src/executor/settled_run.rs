@@ -18,6 +18,53 @@ use tokio_util::sync::CancellationToken;
 
 use super::{epoch_millis, list_check, store_seams, LiveLoopExecutor, OutputEvent};
 
+pub(super) fn placement_changed(
+    budget: Option<&broca_session_loop::spend_limit::RunBudget>,
+) -> ProviderError {
+    if let Some(budget) = budget {
+        budget.dispute_placement();
+    }
+    ProviderError {
+        class: broca_protocol::ErrorClass::Permanent,
+        message: broca_wire::SPENDING_PLACEMENT_MESSAGE.into(),
+        provider_code: Some(broca_wire::ACCOUNT_SELECTION_FINAL.into()),
+        cause: Some(broca_protocol::error::SPENDING_PLACEMENT_CHANGED.into()),
+        provider_details: None,
+        provider_subcode: None,
+        refusal: None,
+        status: None,
+        retry_after_secs: None,
+        resets_at_ms: None,
+        resets_at_source: None,
+        limit_window: None,
+        account_ref: None,
+        credential_id: None,
+        affordable_max_tokens: None,
+        account_continue: None,
+        media_failure: None,
+        pool_reset: None,
+    }
+}
+
+/// Only refusals that end an admitted run are converted here. Other admission failures
+/// return to the actor, which handles them according to the kind of pause.
+pub(super) fn resume_refusal(
+    error: broca_core::RunError,
+    budget: Option<&broca_session_loop::spend_limit::RunBudget>,
+) -> Result<ProviderError, StoreRunError> {
+    match error {
+        broca_core::RunError::CatalogWithdrawn(refusal) => {
+            Ok(super::next_request_withdrawn(refusal.cause.as_deref()))
+        }
+        broca_core::RunError::AccountSelectionRefused(refusal)
+            if refusal.spending_placement_changed() =>
+        {
+            Ok(placement_changed(budget))
+        }
+        other => Err(StoreRunError::Admission(other)),
+    }
+}
+
 /// Whether the run was cancelled before it could be carried on.
 pub(super) fn is_cancelled_resume(mode: StoreRunMode, control: &RunControl) -> bool {
     let resumes = matches!(

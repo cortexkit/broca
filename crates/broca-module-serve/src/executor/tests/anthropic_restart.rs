@@ -6,6 +6,8 @@ use broca_session_store::record::Record;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod selected_refusal;
+
 const SUBMIT_REPLY: &str = concat!(
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"resume\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\n",
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_resume\",\"name\":\"submit_result\",\"input\":{}}}\n\n",

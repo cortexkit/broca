@@ -122,6 +122,19 @@ impl FeedRoutes {
 
 #[async_trait::async_trait]
 impl LateResultsFeed for FeedRoutes {
+    async fn confirmed_later_epoch(
+        &self,
+        scope: &broca_protocol::SessionScope,
+        entry_owner: &str,
+    ) -> Result<Option<u64>, String> {
+        broca_subc::subc_plane::confirm_late_scope(
+            self.scope_describer.as_ref(),
+            scope,
+            entry_owner,
+        )
+        .await
+    }
+
     async fn pull(
         &self,
         module: &str,
@@ -165,6 +178,22 @@ impl WithdrawTransport for FeedRoutes {
             self.scope_describer.as_ref(),
             call,
             session_identity,
+        )
+        .await
+    }
+
+    async fn withdraw_with_reason(
+        &self,
+        call: &broca_core::tool_plane::LateResultRegistration,
+        session_identity: bool,
+        reason: Option<&str>,
+    ) -> Withdrawal {
+        broca_subc::late_results::withdraw_held_call_with_reason(
+            &self.conn,
+            self.scope_describer.as_ref(),
+            call,
+            session_identity,
+            reason,
         )
         .await
     }

@@ -100,6 +100,7 @@ impl KeyRig {
             setup: broca_module::store_open::StoreRuntimeSetup {
                 outgoing_receipts: None,
                 state_root: self.root.clone(),
+                run_index: None,
                 executor: Arc::new(NeverRuns),
                 idle_ttl: Duration::from_secs(600),
                 import_roots: None,
@@ -181,6 +182,7 @@ impl KeyLogs {
     /// single-threaded, so the loader's events are among them.
     fn capture(&self) -> tracing::subscriber::DefaultGuard {
         use tracing_subscriber::prelude::*;
+        broca_test_support::keep_log_interest();
         tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
     }
 

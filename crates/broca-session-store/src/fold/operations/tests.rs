@@ -14,6 +14,7 @@ use broca_protocol::Usage;
 mod answer_check;
 mod billing_binding;
 mod display_outcomes;
+mod model_wait;
 mod session_hold;
 
 fn start() -> Record {

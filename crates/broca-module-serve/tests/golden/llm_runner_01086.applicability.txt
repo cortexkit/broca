@@ -1,0 +1,5 @@
+PASS adopt_import_gives_the_plan
+PASS adopt_import_admits_the_senders
+PASS adopt_import_refusal_writes_nothing
+PASS adopt_import_repeat_and_drift
+PASS adopt_import_non_owner_refused

@@ -2,7 +2,8 @@ use serde_json::json;
 
 use super::*;
 use crate::record::tests::one_of_each;
-use crate::record::{SessionAdopted, SessionOpening};
+use crate::record::{ModelChange, ModelChangePhase, RunSettings, SessionAdopted, SessionOpening};
+use broca_protocol::request::ModelHandle;
 
 fn part(kind: PartKind, digest: u8) -> PartRef {
     PartRef {
@@ -28,6 +29,7 @@ fn every_typed_reference_to_a_part_is_known() {
             "QueuedSend.setup",
             "SessionRefresh.setup",
             "SessionAdopted.opening.setup",
+            "ModelChange.settings.setup",
         ]
     );
 }
@@ -112,10 +114,51 @@ fn every_field_that_could_hide_a_reference_was_looked_at() {
         "HarnessHeldResult.hooked.hooks",
         // Only a count and an optional reset time and window. None can name a stored part.
         "AccountWait.pool_reset",
+        // Request identity, account selection and refusal state carry no setup part names.
+        "ModelChange.settings.render_identity",
+        "ModelChange.settings.auth_selection",
+        "ModelChange.settings.refusal_schedule",
+        // Only model config and transport choices are allowed, not the run's hooks manifest.
+        "ModelChange.settings.choices",
+        // Diagnostic causes, not inputs to the request or routing replay.
+        "ModelChange.causes",
     ];
     assert_eq!(
         Record::places(<serde_json::Value as crate::codec::Value>::NAME),
         looked_at
+    );
+}
+
+#[test]
+fn a_sending_model_change_keeps_its_ordered_setup_parts() {
+    let parts = vec![part(PartKind::RenderConfig, 51), part(PartKind::Tools, 52)];
+    let change = Record::ModelChange(Box::new(ModelChange {
+        run_id: "r".into(),
+        generation: 1,
+        phase: ModelChangePhase::Sending,
+        step_id: 2,
+        attempt: 0,
+        at_ms: 10,
+        question: None,
+        settings: Some(Box::new(RunSettings {
+            model: ModelHandle::new("provider", "model"),
+            setup: parts.clone(),
+            renderer_version: 1,
+            render_identity: None,
+            context_limit: None,
+            service_tier: None,
+            auth_selection: None,
+            refusal_schedule: None,
+            choices: None,
+            admission_id: None,
+            render_key: Digest([53; 32]),
+        })),
+        causes: Vec::new(),
+    }));
+    let stored = Record::decode(change.kind(), &change.encode_body()).unwrap();
+    assert_eq!(
+        stored.setup_parts(),
+        SetupParts::Kept(Cow::Borrowed(&parts))
     );
 }
 

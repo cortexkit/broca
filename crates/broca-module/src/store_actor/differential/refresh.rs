@@ -19,6 +19,8 @@ use super::Module;
 use crate::actor::{SendOutcome, SendPlan};
 use crate::serve::ServeHandler;
 
+mod adopt;
+
 cipher_tests!(
     a_refreshed_sender_policy_refuses_a_module_it_doesnt_name_alike,
     only_the_new_storage_takes_a_refresh_that_adds_a_compaction_provider,

@@ -1,5 +1,6 @@
 use super::*;
-use crate::store_replacement::command::{confirmed, from_service};
+use crate::store_replacement::command::confirmed;
+use crate::store_replacement::transaction_tests::receive_reply;
 use cortexkit_restore::answer::AnswerResult;
 
 fn unexpected() -> std::future::Ready<CheckResult<RestoreRunReply>> {
@@ -20,6 +21,7 @@ async fn here_can_run_with_a_held_lock_without_claiming_unreadable_data_is_absen
     let answer = confirmed(
         &call,
         &decode(&reply),
+        None,
         100,
         &mut |_| panic!(),
         unexpected,
@@ -36,6 +38,7 @@ async fn here_can_run_with_a_held_lock_without_claiming_unreadable_data_is_absen
         confirmed(
             &call,
             &decode(&rig.reply),
+            None,
             100,
             &mut |_| panic!(),
             unexpected,
@@ -50,6 +53,7 @@ async fn here_can_run_with_a_held_lock_without_claiming_unreadable_data_is_absen
     assert!(confirmed(
         &call,
         &decode(&reply),
+        None,
         100,
         &mut |_| panic!(),
         unexpected,
@@ -92,6 +96,7 @@ async fn measured_space_is_checked_on_the_destination_before_the_first_write() {
     let answer = confirmed(
         &call,
         &decode(&reply),
+        None,
         100,
         &mut |_| Ok(()),
         unexpected,
@@ -108,6 +113,7 @@ async fn measured_space_is_checked_on_the_destination_before_the_first_write() {
     let room = confirmed(
         &rig.call(),
         &decode(&rig.reply),
+        None,
         100,
         &mut |_| Ok(()),
         unexpected,
@@ -127,6 +133,7 @@ async fn measured_space_is_checked_on_the_destination_before_the_first_write() {
     let answer = confirmed(
         &rig.call(),
         &reply,
+        None,
         101,
         &mut |_| Ok(()),
         || ready(Ok(decode(&rig.reply))),
@@ -141,6 +148,7 @@ async fn measured_space_is_checked_on_the_destination_before_the_first_write() {
     let repeated = confirmed(
         &rig.call(),
         &reply,
+        None,
         102,
         &mut |_| Ok(()),
         unexpected,
@@ -168,7 +176,7 @@ async fn only_the_services_undo_step_can_withdraw_a_staged_restore() {
     .await
     .unwrap();
     rig.seal();
-    let placed = from_service(&rig.call(), 400, &mut |_| Ok(()), || {
+    let placed = receive_reply(&rig.call(), 400, &mut |_| Ok(()), || {
         ready(Ok(decode(&rig.reply)))
     })
     .await
@@ -176,19 +184,19 @@ async fn only_the_services_undo_step_can_withdraw_a_staged_restore() {
     assert_eq!(placed.result, AnswerResult::Placed);
     let undo = Call::parse(["--undo", rig.undo.to_str().unwrap(), "--run", RUN, "--json"]).unwrap();
     let before = snapshot(&rig.root);
-    assert_eq!(
-        from_service(&undo, 401, &mut |_| Ok(()), || ready(Ok(decode(
-            &rig.reply
-        ))))
-        .await,
-        Err(UNKNOWN)
-    );
+    let refused = receive_reply(&undo, 401, &mut |_| Ok(()), || {
+        ready(Ok(decode(&rig.reply)))
+    })
+    .await
+    .unwrap();
+    assert_eq!(refused.result, AnswerResult::Refused);
+    assert_eq!(refused.code, "run_unknown");
     assert_eq!(snapshot(&rig.root), before);
     let mut reply = rig.reply.clone();
     reply["step"] = json!({"phase":"undo", "module":MODULE, "undo":rig.undo, "storage":rig.reply["step"]["storage"]});
     for now in [402, 403] {
         let count = Cell::new(0);
-        let answer = from_service(&undo, now, &mut |_| Ok(()), || {
+        let answer = receive_reply(&undo, now, &mut |_| Ok(()), || {
             count.set(count.get() + 1);
             ready(Ok(decode(&reply)))
         })

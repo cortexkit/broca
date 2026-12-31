@@ -202,6 +202,7 @@ pub struct StoreActor<B: SessionBackend> {
     held_release_pending: Option<broca_core::tool_plane::SteerYield>,
     key: BindIdentity,
     session: Session<B>,
+    payer_fence: Option<broca_session_loop::payer_fence::PayerFence>,
     outgoing_receipts: Option<(
         Arc<crate::store_status::outgoing::Snapshot>,
         crate::store_status::outgoing::Selected,
@@ -247,7 +248,10 @@ pub struct StoreActor<B: SessionBackend> {
     account_limit_timer: Option<account_limit_pause::TimedPause>,
     account_limit_retry: Option<account_limit_pause::WakeRetry>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
+    spend_roster: Option<tokio::sync::watch::Receiver<()>>,
     queued_send_wait: Option<queued_send_wait::QueuedSendWait>,
+    #[cfg(all(test, feature = "test-clock"))]
+    test_waits_for_spending_checks: bool,
     held_queued_send: Option<queue_identity::HeldQueuedSend>,
     retry_original_for_command: bool,
     /// Changes when a storage key arrives. `None` for an actor whose keys can't arrive later.
@@ -278,6 +282,7 @@ pub struct StoreActor<B: SessionBackend> {
     ended_spend_pause: Option<crate::spend_card::Abandoned>,
     terminal_spending: crate::spend_card::terminal::State,
     terminal_retry: Option<terminal_retry::Pending>,
+    model_release: Option<model_change::Release>,
     /// The session's retention deadline and the older retention seconds its sends are held to.
     /// A closing actor keeps the deadline with its head (see `keep_closing_head`).
     retention_timer: expiry::Timer,
@@ -468,6 +473,7 @@ struct ActiveRun {
     /// the sender hears `active` only for a run that exists. A run drained from the queue has no
     /// sender waiting.
     admitting: Option<oneshot::Sender<SendOutcome>>,
+    deferred_spending: Option<Box<immediate_spending::Deferred>>,
     list_wait: Option<crate::SendListWait>,
     /// Whether the run's start is in the session yet. Until it is, commands wait.
     started: bool,
@@ -478,6 +484,7 @@ struct ActiveRun {
     /// and without an end when the send can only be taken back meanwhile. With either, the run
     /// may start only while the send is still queued.
     start_by: Option<u64>,
+    selected_start: Option<crate::store_media::SelectedStart>,
     account_attempt: Option<account_refusal::AccountAttempt>,
     done: JoinHandle<StoreRunEnd>,
     /// The run's in-flight model step, which the run loop keeps current and `run.status`
@@ -499,6 +506,7 @@ struct ActiveRun {
 }
 
 /// A run to start: the send's request and what the run's start records about the send.
+#[derive(Clone)]
 struct Start {
     conversation_key: Option<String>,
     run_id: RunId,
@@ -528,8 +536,10 @@ struct Start {
 }
 
 /// What happened to a run's input before the run, which the run's control hands the loop.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Prepared {
+    /// The caller's model and tier provenance, before defaults are resolved.
+    model_follow: Option<broca_session_store::record::ModelFollow>,
     /// For a send that was admitted under the model list: a new one (see `check_send_list`), or a
     /// queued one when its turn came (see `due_list`).
     list_wait: Option<crate::SendListWait>,
@@ -563,6 +573,7 @@ struct Prepared {
 struct Drained {
     submission: broca_protocol::SubmissionId,
     account_attempt: Option<account_refusal::AccountAttempt>,
+    selected_model: Option<cortexkit_role_llm_runner::head_selection::PlanModel>,
     /// The queued record selected a fresh-turn level, possibly Standard by omission.
     frozen_tier: bool,
     /// When the queued send's message was accepted, which the message keeps.
@@ -604,6 +615,7 @@ enum Event {
     SignInsChanged,
     RoutingChanged,
     SpendLimit,
+    SpendRosterChanged,
     /// The run of a queued send that waits is asked for again.
     QueuedSend,
     QueuedExpiry,
@@ -618,6 +630,7 @@ enum Event {
     /// A restart pause refused for the moment is tried again.
     RestartRetry,
     TerminalRetry,
+    ModelReleased(bool),
 }
 
 /// The next record of a warm the active run's keep-warm sent, or never when it keeps none.
@@ -708,9 +721,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Self {
         let media = crate::store_media::SessionIndex::new::<B, B>(&session, None);
         let request_shapes = REQUEST_SHAPES.for_session(session.head().incarnation.0);
+        let payer_fence = first_payer::fence(&session);
         Self {
             key,
             session,
+            payer_fence,
             outgoing_receipts: None,
             deletion_generation: 0,
             forgotten_generation: None,
@@ -734,7 +749,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             account_limit_timer: None,
             account_limit_retry: None,
             spend_limit_timer: None,
+            spend_roster: None,
             queued_send_wait: None,
+            #[cfg(all(test, feature = "test-clock"))]
+            test_waits_for_spending_checks: false,
             held_queued_send: None,
             retry_original_for_command: false,
             keys_loaded: None,
@@ -759,6 +777,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             ended_spend_pause: None,
             terminal_spending: Default::default(),
             terminal_retry: None,
+            model_release: None,
             retention_timer: Default::default(),
             sign_in_check: None,
             sign_in_in_flight: None,
@@ -1014,6 +1033,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         if let Some(reason) = stop_reason {
             life.registry.stop_idle_warm(&self.key, reason);
+            life.registry.cancel_linked_releases(&self.key);
             self.close_session_releases();
         }
         let close = match &exit {
@@ -1167,6 +1187,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .registry
             .as_ref()
             .map(|registry| registry.sign_in_waits().changes());
+        self.settle_billing_lock().await;
+        self.release_unstarted_model();
         self.recover().await;
         if !self.sign_in_open_owed {
             self.sign_in_open_deadline = None;
@@ -1294,6 +1316,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let list_checked = due_turn::list_checked(&mut self.due_turn);
             let stop_all_over = stop_all::over(&mut self.stop_alls);
             let summarized = apply_view::summary_built(&mut self.summary_build);
+            let model_released = model_change::released(&mut self.model_release);
             let probe_wake = self
                 .sign_in_open_deadline
                 .filter(|_| self.sign_in_open_owed && !holds_runs)
@@ -1332,7 +1355,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             };
             let event = match self.run.as_mut() {
                 _ if stop.is_some() => {
-                    drop((built, list_checked, stop_all_over, summarized, warmed));
+                    drop((
+                        built,
+                        list_checked,
+                        stop_all_over,
+                        summarized,
+                        warmed,
+                        model_released,
+                    ));
                     Event::Command(stop)
                 }
                 // Until the run's start is durable, commands wait while its admission is in
@@ -1362,6 +1392,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     summarized = summarized => Event::SummaryBuilt(summarized),
                     () = list_checked => Event::ListChecked,
                     () = stop_all_over => Event::StopAllOver,
+                    done = model_released => Event::ModelReleased(done),
                     command = commands.recv_beside(active.started), if serves_commands => {
                         Event::Command(command)
                     }
@@ -1372,6 +1403,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = terminal_retry::wait(terminal_retry_at) => Event::TerminalRetry,
                     _ = saved_wake.wait(self.registry.as_ref()), if wait_for_saved_readiness => continue,
                     _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } } => Event::SpendLimit,
+                    () = queued_send_wait::changed(&mut self.spend_roster), if spend_deadline.is_some() => Event::SpendRosterChanged,
                     _ = clock_changes.changed() => continue,
                     () = queued_send_wait::changed(&mut self.sign_ins), if waits_for_sign_in || watches_account => Event::SignInsChanged,
                     _ = async {
@@ -1385,6 +1417,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     built = built => Event::MediaBuilt(built),
                     summarized = summarized => Event::SummaryBuilt(summarized),
                     () = stop_all_over => Event::StopAllOver,
+                    done = model_released => Event::ModelReleased(done),
                     command = commands.recv() => Event::Command(command),
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
@@ -1474,6 +1507,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     self.account_dependencies_changed().await
                 }
                 Event::SpendLimit => self.wake_spend_limit().await,
+                Event::SpendRosterChanged => self.spend_roster_changed().await,
                 Event::QueuedSend => self.wake_queued_send().await,
                 Event::QueuedExpiry => self.wake_queued_expiry().await,
                 Event::KeyLoaded => self.key_loaded_for_queued_send().await,
@@ -1482,6 +1516,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::VaultDeadline => self.vault_deadline_passed().await,
                 Event::RestartRetry => self.retry_restart_resume().await,
                 Event::TerminalRetry => self.retry_terminal().await,
+                Event::ModelReleased(answered) => self.model_release_finished(answered).await,
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
                     // A command may replace a waiting occurrence of the same submission ID.
@@ -1616,6 +1651,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 request = active.link.next(), if !active.writer_gone => Event::Request(request),
                 end = &mut active.done => Event::Done(end),
                 built = media_built(&mut self.media_build) => Event::MediaBuilt(built),
+                answered = model_change::released(&mut self.model_release) => Event::ModelReleased(answered),
             };
             match event {
                 Event::Request(Some(request)) => self.serve_request(request).await,
@@ -1627,6 +1663,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::Done(end) => return self.finish_run(end).await,
                 Event::MediaBuilt(built) => self.media_built(built).await,
                 Event::KeptWarm(record) => self.record_kept_warm(*record).await,
+                Event::ModelReleased(answered) => self.model_release_finished(answered).await,
                 Event::Command(_)
                 | Event::SummaryBuilt(_)
                 | Event::Warmed(_)
@@ -1634,6 +1671,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::Collect
                 | Event::AccountLimit(_)
                 | Event::SpendLimit
+                | Event::SpendRosterChanged
                 | Event::QueuedSend
                 | Event::QueuedExpiry
                 | Event::RoutingChanged
@@ -1693,8 +1731,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> bool {
+        let (command, first_payer) = match command {
+            LineageCmd::SendWithFirstPayer {
+                send,
+                first_payer,
+                reply,
+            } => (LineageCmd::Send { send: *send, reply }, Some(first_payer)),
+            command => (command, None),
+        };
         if let LineageCmd::Send { send, .. } = &command {
-            let delivery = if send.order.is_some() {
+            let delivery = if matches!(send.key, crate::session_cmd::SendKey::SelectedTurn(_)) {
+                "selected_turn"
+            } else if send.order.is_some() {
                 "ordered"
             } else {
                 send.delivery.as_str()
@@ -1713,10 +1761,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let harness_frozen = self.harness_frozen();
         if waits_for_probe && !harness_frozen && self.sign_in_probing() {
             phases.details.branch = Some("parked_probe");
-            self.awaiting_probe.push(command);
+            self.awaiting_probe
+                .push(first_payer::keep_evidence(command, first_payer));
             return false;
         }
         match command {
+            LineageCmd::SendWithFirstPayer { .. } => unreachable!("creation sends are unpacked"),
             LineageCmd::ObserveOwnerPayer { request, reply } => {
                 let _ = reply.send(self.observe_owner_payer(*request).await);
                 false
@@ -1727,6 +1777,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 retire
             }
             LineageCmd::Send { send, mut reply } => {
+                if matches!(send.key, crate::session_cmd::SendKey::SelectedTurn(_)) {
+                    Box::pin(self.accept_selected_turn(send, reply, mailbox, phases)).await;
+                    return false;
+                }
                 let crate::session_cmd::ActorSend {
                     list_wait,
                     session_class,
@@ -2388,6 +2442,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // a run is running keeps that run's model.
                 let joins = order.as_ref().is_some_and(ordered::joins_a_run);
                 let mut takes_choice = false;
+                let model_follow = model_choice::model_follow(&request);
                 if !(steering && joins_run) && session_model::leaves_model(&request) {
                     let selection = match self.session_choice(manifest.as_deref()) {
                         Ok(selection) => selection,
@@ -2559,6 +2614,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                 }
+                if self.payer_locked() {
+                    let _ = reply.send(SendOutcome::BillingOwner(
+                        broca_core::payer_observation::PayerFailure::Changed,
+                    ));
+                    return false;
+                }
                 let order_ref = order.as_ref();
                 if let Some(busy) = self.adoption_needs_a_run(order_ref, scope.as_ref()) {
                     phases.details.branch = Some("waiting_scope_busy");
@@ -2577,6 +2638,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         return false;
                     }
                 };
+                if let Err(outcome) = self.save_first_payer(scope.as_ref(), first_payer).await {
+                    let _ = reply.send(outcome);
+                    return false;
+                }
                 let start = Start {
                     conversation_key,
                     run_id,
@@ -2595,6 +2660,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         retention,
                         retention_policy,
                         list_wait,
+                        model_follow,
                         ..Prepared::default()
                     },
                     message_marks,
@@ -2630,6 +2696,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         if let Some(active) =
                             self.run.as_ref().filter(|run| run.terminal_retry.is_none())
                         {
+                            let reason = self
+                                .unfinished_run()
+                                .filter(|run| run.cancel == Some(CancelPoint::Now))
+                                .and_then(|run| run.cancel_reason.clone());
+                            active
+                                .steer_yields
+                                .send_modify(|signal| signal.note_cancel_reason(reason));
                             send_phase!(phases, InterruptSignal, active.cancel.cancel());
                         }
                     }
@@ -2742,12 +2815,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             LineageCmd::CancelFrom {
                 run_id,
                 at,
+                reason,
                 principal,
                 scope,
                 reply,
             } => {
                 let _ = reply.send(
-                    self.cancel_from(&run_id, at, principal.as_ref(), &scope)
+                    self.cancel_from(&run_id, at, reason, principal.as_ref(), &scope)
                         .await,
                 );
                 false
@@ -2788,11 +2862,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 manifest,
                 refetch,
                 system_note,
+                model_change,
                 reply,
             } => {
                 let _ = reply.send(
-                    self.session_refresh(generation, policy, manifest, refetch, system_note)
-                        .await,
+                    self.session_refresh(
+                        generation,
+                        policy,
+                        manifest,
+                        refetch,
+                        system_note,
+                        model_change,
+                    )
+                    .await,
                 );
                 false
             }
@@ -2862,6 +2944,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             LineageCmd::StoreRead { request, reply } => {
                 let _ = reply.send(self.store_read(&request).await);
+                false
+            }
+            LineageCmd::HeadAfterStart { reply } => {
+                let _ = reply.send(
+                    self.store_read(&crate::store_reads::StoreReadRequest::Head)
+                        .await,
+                );
                 false
             }
             LineageCmd::ResumeRestart { reply } => {
@@ -3818,6 +3907,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|start| start.run_id == active.run_id.0);
         if started {
             active.started = true;
+            active.deferred_spending = None;
             if let Some(wait) = active.list_wait.take() {
                 wait.leave_line();
             }
@@ -4055,7 +4145,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             _ => None,
         };
         let mut drain = true;
-        let due_again = result.is_err() && !started && self.is_due_again(&active);
+        let selection_changed = !started
+            && active.selected_start.as_ref().is_some_and(|selected| {
+                selected.changed
+                    || matches!(self.check_selected_turn_choice(&selected.model), Ok(false))
+            });
+        let due_again =
+            !selection_changed && result.is_err() && !started && self.is_due_again(&active);
         // Keep any request to check again during the list wait until the account refusal settles.
         if !due_again && (started || result.is_ok() || active.account_attempt.is_none()) {
             self.due_turn = None;
@@ -4072,15 +4168,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 StoreRunError::Admission(error) => error.clone(),
                 StoreRunError::Loop(error) => self.unstarted_run_refusal(error),
             };
-            let settled = self
-                .settle_refused_send(
+            let settled = if selection_changed {
+                self.due_turn = None;
+                self.end_selected_turn(submission, &active.run_id).await
+            } else {
+                self.settle_refused_send(
                     submission,
                     &active.run_id,
                     error,
                     active.start_by,
                     active.account_attempt,
                 )
-                .await;
+                .await
+            };
             if let Err(error) = settled {
                 // The send stays queued, and the queue behind it waits: the failed append left
                 // the writer poisoned, so a drain now would start a queued send whose start can't
@@ -4104,7 +4204,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         } else if let Some(reply) = active.admitting {
             let waits = active.list_wait.as_ref();
-            let _ = reply.send(match result {
+            let deferred = if !started && !active.cancel.is_cancelled() {
+                Box::pin(self.queue_if_spending_refused(active.deferred_spending, &result)).await
+            } else {
+                None
+            };
+            let outcome = deferred.unwrap_or_else(|| match result {
                 // The run wasn't started because its list changed or could not be checked.
                 Err(_) if waits.is_some_and(|wait| wait.is_undecided()) => {
                     SendOutcome::WaitsForList
@@ -4132,7 +4237,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     )
                 }
                 // A run refused before its start is answered with the refusal's own code,
-                // detail and class, never as an unclassified open failure.
+                // detail and class, rather than as a generic failure to start the run.
                 Err(StoreRunError::Admission(error)) => {
                     crate::actor::admission_refusal_outcome(error, &self.key, &active.run_id)
                 }
@@ -4146,6 +4251,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     queued::not_started(error, &self.key, &active.run_id)
                 }
             });
+            let _ = reply.send(outcome);
         } else if let Err(error) = result {
             if restart_error.is_none() {
                 tracing::error!(
@@ -4244,6 +4350,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return;
         }
         self.held_resume_owed = self.parked_with_a_result();
+        self.settle_billing_lock().await;
         self.rearm_after_park().await;
         if std::mem::take(&mut self.held_resume_owed) {
             if let Err(error) = self.resume_held().await {
@@ -4271,61 +4378,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Result<(), String> {
         warn_refusal(&self.key, Some(&run_id.0), "admit a queued send", &error);
         let (error, detail) = crate::serve::admission_refusal::queued_admission_error(error);
-        self.end_unstarted(submission, run_id, error, detail, None)
+        let ended = (error.cause.as_deref()
+            == Some(broca_protocol::error::SPENDING_PLACEMENT_CHANGED))
+        .then_some(broca_records::record::SendEndReason::StartRefused);
+        self.end_unstarted(submission, run_id, error, detail, ended.as_ref())
             .await
-    }
-
-    /// Ends a queued send whose run never started, with that run's `error`. With `ended`, the send
-    /// ends undelivered for that reason and its sender can send the words again; without, the
-    /// refused run is its answer.
-    async fn end_unstarted(
-        &mut self,
-        submission: &broca_protocol::SubmissionId,
-        run_id: &RunId,
-        error: broca_protocol::ProviderError,
-        detail: Option<serde_json::Value>,
-        ended: Option<&broca_records::record::SendEndReason>,
-    ) -> Result<(), String> {
-        let failure = broca_records::record::QueuedAdmissionFailure {
-            run_id: run_id.clone(),
-            error,
-        };
-        // Its sender was answered `pending`, so the refusal reaches it only through the send's
-        // status. Logged beside the refusals answered on the send itself (`session.send
-        // refused`), so one search finds every send that ran nothing.
-        tracing::info!(
-            target: "session.send",
-            session_ref = %self.key.session,
-            submission_id = %submission.0,
-            run_id = %run_id.0,
-            refusal_code = failure.error.provider_code.as_deref().unwrap_or(""),
-            class = ?failure.error.class,
-            "queued send ended refused at its run's start"
-        );
-        // One record says both that the send was never delivered and which error its run ended
-        // with, so a restart finds both or neither.
-        let withdrawn = broca_records::record::SendEndReason::CatalogWithdrawn;
-        let ended = ended.or_else(|| {
-            let code = failure.error.provider_code.as_deref();
-            (code == Some(cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN))
-                .then_some(&withdrawn)
-        });
-        let mut failure = serde_json::to_value(failure).map_err(|error| error.to_string())?;
-        if let Some(detail) = detail {
-            failure["error"]["detail"] = detail;
-        }
-        let record = Record::Retraction(Retraction {
-            submission_id: submission.0.clone(),
-            failure: Some(failure),
-            ended: match ended {
-                Some(reason) => Some(QueueEnd {
-                    reason: serde_json::to_value(reason).map_err(|error| error.to_string())?,
-                    at_ms: (self.now_ms)(),
-                }),
-                None => None,
-            },
-        });
-        self.append_own(record).await
     }
 
     /// Appends `record`, which this actor decided on its own, durable before it returns, and
@@ -4348,104 +4405,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         send_id: Option<&str>,
     ) -> Result<crate::plan_change::ChangeFacts, String> {
         crate::store_plan_change::facts(&self.session, &self.parts, generation, send_id).await
-    }
-
-    /// Accepts a plan refresh fetched by the serve layer, checking it with
-    /// `crate::plan_change::accept_refresh`: an identical repeat is answered with its original
-    /// flags, and a new refresh is answered once its record, with the fetched manifest's parts,
-    /// is durable.
-    async fn session_refresh(
-        &mut self,
-        generation: u64,
-        policy: String,
-        manifest: Box<broca_records::record::PlanManifest>,
-        refetch: Vec<String>,
-        system_note: Option<String>,
-    ) -> crate::actor::SessionRefreshOutcome {
-        use crate::actor::SessionRefreshOutcome;
-        use crate::plan_change::RefreshAcceptance;
-        let facts = match self.change_facts(Some(generation), None).await {
-            Ok(facts) => facts,
-            Err(error) => return SessionRefreshOutcome::Error(error),
-        };
-        let (run_in_progress, applies_from_next_run) = match crate::plan_change::accept_refresh(
-            &facts,
-            generation,
-            &policy,
-            &manifest,
-            &refetch,
-            system_note.as_deref(),
-            self.run.is_some(),
-        ) {
-            RefreshAcceptance::Repeat {
-                run_in_progress,
-                applies_from_next_run,
-            } => {
-                return SessionRefreshOutcome::Accepted {
-                    run_in_progress,
-                    applies_from_next_run,
-                }
-            }
-            RefreshAcceptance::Refused(refusal) => return SessionRefreshOutcome::Refused(refusal),
-            RefreshAcceptance::Accept {
-                run_in_progress,
-                applies_from_next_run,
-            } => (run_in_progress, applies_from_next_run),
-        };
-        // A note sent with system text that didn't change is ignored, as if absent.
-        let system_note = system_note.filter(|_| {
-            crate::plan_change::system_text_changed(facts.latest_manifest(), &manifest)
-        });
-        let mut setup = Vec::new();
-        let rest =
-            match broca_session_loop::run::manifest_parts(&manifest, &mut self.parts, &mut setup) {
-                Ok(rest) => rest,
-                Err(error) => return SessionRefreshOutcome::Error(format!("{error:?}")),
-            };
-        let record = Record::SessionRefresh(broca_session_store::record::SessionRefresh {
-            generation,
-            policy,
-            run_in_progress,
-            applies_from_next_run,
-            setup,
-            manifest: rest,
-            selection: broca_session_loop::plan::recorded_selection(&manifest),
-            refetch,
-            system_note,
-            accepted_at_ms: Some((self.now_ms)()),
-            model_timing: None,
-        });
-        if service_tier::manifest_has_tier(&manifest) {
-            if let Err(error) = self.require_tier_floor().await {
-                return SessionRefreshOutcome::Error(error.into());
-            }
-        }
-        let before = self.account_model_before_refresh().await;
-        match self.append_own(record).await {
-            Ok(()) => {
-                // What the new plan takes from a module counts at the running run's next hook call.
-                if let Err(error) = self.accepted_plan.set(Some(&manifest)) {
-                    return SessionRefreshOutcome::Error(error);
-                }
-                self.account_model_refreshed(before);
-                if manifest
-                    .plan
-                    .as_json_text()
-                    .parse::<serde_json::Value>()
-                    .ok()
-                    .is_some_and(|plan| plan.get("readers").is_some())
-                {
-                    if let Some(fanout) = &self.fanout {
-                        fanout.recheck_read_access();
-                    }
-                }
-                SessionRefreshOutcome::Accepted {
-                    run_in_progress,
-                    applies_from_next_run,
-                }
-            }
-            Err(error) => SessionRefreshOutcome::Error(error),
-        }
     }
 
     /// Changes the pending refresh's policy using `crate::plan_change::check_policy`: a repeat
@@ -4512,10 +4471,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         run_id: &RunId,
         at: broca_records::record::RunCancelAt,
     ) -> CancelOutcome {
+        self.cancel_with_reason(run_id, at, None).await
+    }
+
+    async fn cancel_with_reason(
+        &mut self,
+        run_id: &RunId,
+        at: broca_records::record::RunCancelAt,
+        reason: Option<String>,
+    ) -> CancelOutcome {
         if self.terminal_quarantined(&run_id.0) {
             return CancelOutcome::Error(crate::spend_card::terminal::REFUSAL.to_owned());
         }
-        if let Some(outcome) = self.stop_pending_terminal(run_id, at).await {
+        if let Some(outcome) = self
+            .stop_pending_terminal(run_id, at, reason.as_deref())
+            .await
+        {
             return outcome;
         }
         // The run's task can still be withdrawing held tool calls after its terminal is durable.
@@ -4543,13 +4514,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 broca_records::record::RunCancelAt::Now => CancelPoint::Now,
                 broca_records::record::RunCancelAt::StepBoundary => CancelPoint::StepBoundary,
             };
-            let already = self.terminal_held()
+            let adds_reason = run.cancel_reason.is_none() && reason.is_some();
+            let already = !adds_reason
+                && self.terminal_held()
                 && (run.cancel == Some(CancelPoint::Now) || run.cancel == Some(point));
             if !already {
                 if let Err(error) = self
                     .append_own(Record::CancelRequest(CancelRequest {
                         run_id: run_id.0.clone(),
                         at: point,
+                        reason,
                     }))
                     .await
                 {
@@ -4569,15 +4543,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             broca_records::record::RunCancelAt::Now => CancelPoint::Now,
             broca_records::record::RunCancelAt::StepBoundary => CancelPoint::StepBoundary,
         };
-        // A stop the run already owes is acknowledged again without writing: one asked for now,
-        // or one at the same point. Only a stop now after one at the step boundary moves it.
-        let owed = self
+        // A repeated stop needs no record unless it supplies a missing reason or moves a
+        // cancellation at the step boundary to now.
+        let run = self
             .session
             .operations()
             .run
             .as_ref()
-            .filter(|run| run.run_id == run_id.0 && run.finished.is_none())
-            .and_then(|run| run.cancel);
+            .filter(|run| run.run_id == run_id.0 && run.finished.is_none());
+        let owed = run.and_then(|run| run.cancel);
+        let adds_reason = reason.is_some() && run.is_some_and(|run| run.cancel_reason.is_none());
         // A job that still owns a durable pause has no step boundary left to wait for.
         let paused = self
             .unfinished_run()
@@ -4586,12 +4561,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(active) = self.run.as_mut().filter(|active| &active.run_id == run_id) else {
             return CancelOutcome::NotActive;
         };
-        if already {
+        if already && !adds_reason {
             return CancelOutcome::Ack;
         }
         let record = Record::CancelRequest(CancelRequest {
             run_id: run_id.0.clone(),
             at: point,
+            reason,
         });
         // The writer is built from its fields here, not by `durable`, because `active` still
         // borrows the run.
@@ -4605,7 +4581,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(seq) => active.link.note_own(seq, &[record]),
             Err(error) => return CancelOutcome::Error(format!("{error:?}")),
         }
-        if point == CancelPoint::Now || paused {
+        if point == CancelPoint::Now || paused || owed == Some(CancelPoint::Now) {
+            let reason = self
+                .session
+                .operations()
+                .run
+                .as_ref()
+                .and_then(|run| run.cancel_reason.clone());
+            active
+                .steer_yields
+                .send_modify(|signal| signal.note_cancel_reason(reason));
             active.cancel.cancel();
         }
         self.close_releases_of_closing_run();
@@ -4680,6 +4665,7 @@ mod collect;
 mod drain;
 mod due_turn;
 mod expiry;
+mod first_payer;
 mod harness_export;
 mod harness_freeze;
 mod harness_move;
@@ -4687,6 +4673,7 @@ mod held;
 mod held_release;
 mod hook_plans;
 mod idle_warm;
+mod immediate_spending;
 mod import;
 mod inert_guard;
 mod inline_import;
@@ -4694,11 +4681,13 @@ mod keep_warm;
 mod late_hooks;
 mod memory;
 mod mid_run_apply;
+mod model_choice;
 mod move_in;
 mod moved_here;
 mod ordered;
 mod park;
 mod pauses;
+mod payer_lock;
 mod payer_observation;
 mod pending_reply;
 mod plan_prefix;
@@ -4706,6 +4695,7 @@ pub(crate) mod preview_warm;
 mod promote;
 mod queue_identity;
 mod queued;
+mod queued_end;
 mod terminal_close;
 mod terminal_retry;
 #[cfg(test)]
@@ -4734,6 +4724,7 @@ mod session_model;
 mod shutdown;
 #[cfg(test)]
 pub(crate) use shutdown::withdraw_stopped_display;
+mod model_change;
 mod spend_limit_pause;
 mod steer;
 mod stop_all;

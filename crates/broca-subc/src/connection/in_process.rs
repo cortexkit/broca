@@ -42,6 +42,16 @@ impl SubcConnection {
             .insert(channel, epoch);
     }
 
+    /// End a route as the daemon's GOODBYE does, leaving the calls on it waiting. The reader fails
+    /// those calls itself, just after it takes the route away.
+    pub(crate) fn end_test_route(&self, route: &RouteHandle) {
+        let runtime = Arc::clone(&self.shared.current.lock().unwrap().runtime);
+        assert_eq!(
+            runtime.route_epochs.lock().unwrap().remove(&route.channel),
+            Some(route.epoch)
+        );
+    }
+
     /// Make `(channel, epoch)` a live route on this in-process connection, and its handle.
     pub(crate) fn test_route(&self, channel: u16, epoch: u32) -> RouteHandle {
         self.allow_test_route(channel, epoch);
@@ -113,7 +123,7 @@ impl SubcConnection {
                 reconnect_attempts: AtomicU64::new(0),
                 probe_windows_started: AtomicU64::new(0),
             }),
-            module_gates: ModuleGates::default(),
+            module_gates: Arc::default(),
             #[cfg(feature = "test-clock")]
             route_open_attempts: None,
         };

@@ -239,6 +239,31 @@ pub(super) async fn end_with_error<W: Writer, P, T>(
     .await
 }
 
+pub(super) async fn end_spend_check<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    run_id: &str,
+    error: &ProviderError,
+    causes: Option<Value>,
+) -> Result<Finished, LoopError> {
+    if seams.cancel.is_cancelled() {
+        return finish(writer, seams, run_id, RunFinishReason::Cancelled).await;
+    }
+    let now = (seams.now_ms)();
+    let reason = RunFinishReason::Error;
+    let mut record = run_end(writer, run_id, reason, now);
+    if let Record::RunEnd(end) = &mut record {
+        let mut detail =
+            serde_json::to_value(error).map_err(|error| LoopError::Parts(error.to_string()))?;
+        if let Some(causes) = causes {
+            detail["detail"] = serde_json::json!({"causes": causes});
+        }
+        end.error = Some(detail.into());
+    }
+    end_closing_turn(writer, run_id, reason, now, record, seams.held).await?;
+    Ok(finished(writer, reason))
+}
+
 /// Tells the held calls' lifecycle that each of `closed` has its close result durably, so a
 /// late result already deposited for one is released rather than kept waiting for a run that
 /// will never take it.

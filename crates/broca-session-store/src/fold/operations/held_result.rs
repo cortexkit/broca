@@ -67,7 +67,7 @@ impl Run {
             let Some(saved) = &call.saved_held_result else {
                 continue;
             };
-            // A thaw changes the freeze marker, not the identity or lifetime of a saved result.
+            // Thawing or lifting a session hold does not settle a saved result.
             if self.finished.is_some() || self.run_id != saved.run_id {
                 return Err(invalid("the saved result does not name an unfinished run"));
             }
@@ -84,11 +84,24 @@ impl Operations {
         &mut self,
         saved: &Arc<HarnessHeldResult>,
     ) -> Result<(), FoldError> {
-        if self.harness_freeze.is_none() {
-            return Err(FoldError::HarnessHeldResult("the session is not frozen"));
+        let hold_on = self.session_hold().is_some_and(|hold| hold.on);
+        if !hold_on {
+            if self.harness_freeze.is_none() {
+                return Err(FoldError::HarnessHeldResult(
+                    "the session is neither frozen nor on hold",
+                ));
+            }
+            if !saved.media.is_empty() {
+                return Err(FoldError::HarnessHeldResult(
+                    "saving media requires an active session hold",
+                ));
+            }
         }
-        validate_held_result(saved).map_err(|_| {
-            FoldError::HarnessHeldResult("result tool call id does not match the saved call")
+        validate_held_result(saved).map_err(|error| {
+            let DecodeErrorKind::BadValue(why) = error.kind else {
+                return FoldError::HarnessHeldResult("the saved result is invalid");
+            };
+            FoldError::HarnessHeldResult(why)
         })?;
         let batch = self
             .run

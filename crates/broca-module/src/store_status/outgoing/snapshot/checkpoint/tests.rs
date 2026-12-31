@@ -60,7 +60,7 @@ fn outgoing_checkpoint_rejects_malformed_payloads() {
     assert_eq!(encode(&decode(&valid).unwrap()), valid);
 
     let mut unknown_version = valid.clone();
-    unknown_version[7] = b'2';
+    unknown_version[7] = b'3';
     let mut zero_exchange = valid.clone();
     zero_exchange[8..24].fill(0);
     let mut group_count_overflow = valid.clone();
@@ -113,6 +113,32 @@ fn outgoing_checkpoint_rejects_malformed_payloads() {
         Some(CheckpointError::TrailingData)
     );
     assert_eq!(reader.position(), expected_len + 1, "one-byte EOF probe");
+}
+
+#[test]
+fn outgoing_checkpoint_keeps_unknown_addresses_separate_from_receipts() {
+    let predecessor = Snapshot::for_exchange(EXCHANGE, []).with_unknown_addresses(["z", "a"]);
+    let current_id = NonZeroU128::new(EXCHANGE.get() + 1).unwrap();
+    let current = Snapshot::for_exchange(current_id, []).with_unknown_addresses(["b", "a"]);
+    let bytes = encode(&predecessor.union(&current).unwrap());
+    assert_eq!(&bytes[..8], b"BRCPT002");
+    assert_eq!(u64::from_le_bytes(bytes[32..40].try_into().unwrap()), 3);
+    let reopened = decode(&bytes).unwrap();
+    for known in ["a", "b", "z"] {
+        assert!(reopened.unknown_address(|| known.into()));
+    }
+    assert!(!reopened.unknown_address(|| "unrelated".into()));
+    assert!(reopened.is_empty(), "the addresses are not receipt groups");
+    let expired = Snapshot::for_expired_exchange(current_id);
+    assert!(!expired.unknown_address(|| "a".into()));
+
+    let mut repeated = bytes.clone();
+    repeated.copy_within(40..72, 72);
+    assert_eq!(decode(&repeated).err(), Some(CheckpointError::Order));
+    assert_eq!(
+        decode(&bytes[..bytes.len() - 1]).err(),
+        Some(CheckpointError::Length)
+    );
 }
 
 #[tokio::test]

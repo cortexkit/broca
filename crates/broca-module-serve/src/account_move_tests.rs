@@ -874,6 +874,7 @@ async fn admit_chatgpt_resume_capturing_requests(
     .unwrap();
     let history = EpisodeHistory {
         prior_folded_run: None,
+        first_step: None,
         prior_run: Some(PriorRunView {
             run_id: req.run_id.clone(),
             config: config.clone(),
@@ -894,6 +895,7 @@ async fn admit_chatgpt_resume_capturing_requests(
     let admitted = executor
         .admit_episode(
             EpisodeJob {
+                payer: &Default::default(),
                 model_list: &Default::default(),
                 req: &req,
                 kind: RunKind::FreshOrResume,
@@ -914,6 +916,7 @@ async fn admit_chatgpt_resume_capturing_requests(
                 saved_admission: None,
                 moved_here: false,
                 send_disabled_tools: false,
+                selected_turn: false,
             },
             &history,
         )
@@ -1815,6 +1818,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
     .unwrap();
     let history = EpisodeHistory {
         prior_folded_run: None,
+        first_step: None,
         prior_run: Some(PriorRunView {
             run_id: broca_protocol::RunId("earlier-run".into()),
             config: config.clone(),
@@ -1835,6 +1839,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
     executor
         .admit_episode(
             EpisodeJob {
+                payer: &Default::default(),
                 model_list: &Default::default(),
                 req: &req,
                 kind: RunKind::FreshOrResume,
@@ -1852,6 +1857,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
                 saved_admission: None,
                 moved_here,
                 send_disabled_tools: false,
+                selected_turn: false,
             },
             &history,
         )

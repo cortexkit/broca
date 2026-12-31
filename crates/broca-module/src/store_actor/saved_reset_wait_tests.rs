@@ -17,6 +17,8 @@ use super::tests::{
 use super::*;
 use crate::session_cmd::SendKey;
 
+mod immediate_spending_tests;
+
 /// When every test starts.
 pub(super) const START: u64 = 1_000_000;
 
@@ -48,6 +50,11 @@ impl Routed {
     /// Refuses the next runs with `refusals` instead of what is left of the script.
     pub(super) fn refuse(&self, refusals: Vec<Option<broca_core::RunError>>) {
         *self.refusals.lock().unwrap() = refusals.into();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn model_calls(&self) -> usize {
+        self.inner.provider.inner.calls().len()
     }
 }
 
@@ -113,6 +120,7 @@ pub(super) struct Fixture {
     pub(super) clock: broca_core::Clock,
     pub(super) backend: &'static MemoryBackend,
     pub(super) parts: SharedParts,
+    pub(super) cipher: broca_session_store::keys::Cipher,
 }
 
 pub(super) struct Serving {
@@ -142,6 +150,7 @@ impl Fixture {
             root,
             backend: Box::leak(Box::default()),
             parts: SharedParts::new(Box::new(MemoryParts::default())),
+            cipher: broca_session_store::keys::Cipher::XChaCha20Poly1305,
         }
     }
 
@@ -181,9 +190,15 @@ impl Fixture {
                 .await
                 .unwrap()
         } else {
-            Session::create(self.backend, addr, triple(), &deployment(), false)
-                .await
-                .unwrap()
+            Session::create(
+                self.backend,
+                addr,
+                triple(),
+                &deployment().creating(self.cipher),
+                false,
+            )
+            .await
+            .unwrap()
         };
         let backend = self.backend;
         let actor = StoreActor::new(
@@ -259,6 +274,10 @@ impl Serving {
 
     /// An ordered send that may start a run on an idle session, as an agent's message is sent.
     pub(super) async fn order(&self, run_id: &str, text: &str, order: Value) -> SendOutcome {
+        self.send(run_id, text, Some(order)).await
+    }
+
+    async fn send(&self, run_id: &str, text: &str, order: Option<Value>) -> SendOutcome {
         let key = SendKey::SendId(format!("key-{run_id}"));
         let request = self.commands.caller().shape(run_id, &key, request(text));
         let (reply, answer) = oneshot::channel();
@@ -279,7 +298,7 @@ impl Serving {
                     skip_materialization: false,
                     delivery: broca_protocol::Delivery::Queue,
                     plan: None,
-                    order: Some(Box::new(serde_json::from_value(order).unwrap())),
+                    order: order.map(|order| Box::new(serde_json::from_value(order).unwrap())),
                 },
                 reply,
             })

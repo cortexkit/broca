@@ -3,6 +3,7 @@
 use super::*;
 use broca_core::tool_plane::LateResultRegistration;
 use broca_module::executor::RunExecutor;
+use broca_module::late_results_puller::{HeldDeliveryOutcome, LateAnswer};
 use broca_module::late_results_store::REBUILD_REQUIRED_MARKER;
 use broca_module::registry::{
     ActorHandle, LineageOpener, LineageRegistry, OpenError, RegistryHandle,
@@ -87,14 +88,14 @@ impl LateResultsFeed for Provider {
 
 #[async_trait::async_trait]
 impl HeldDelivery for Provider {
-    async fn deliver(
+    async fn deliver_outcome(
         &self,
         call: &LateResultRegistration,
         _: &ToolCallId,
-        _: &LateEntry,
-    ) -> Result<(), String> {
+        _: LateAnswer<'_>,
+    ) -> Result<HeldDeliveryOutcome, String> {
         self.delivered.lock().unwrap().push(call.call_key.clone());
-        Ok(())
+        Ok(HeldDeliveryOutcome::Delivered)
     }
 }
 

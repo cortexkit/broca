@@ -29,6 +29,52 @@ async fn a_routed_batch_returns_its_hold_once_and_a_replay_returns_nothing() {
     assert_eq!(tracker.released(), ["batch-hold"]);
 }
 
+/// Another spending service can use the same number for a hold of its own, so a hold waits for the
+/// service that issued it, also after a restart.
+#[tokio::test]
+async fn a_routed_batch_returns_its_hold_only_to_the_service_that_issued_it() {
+    let root =
+        broca_test_support::scratch_root().join(format!("routed-issuer-{}", std::process::id()));
+    broca_owner_only::create_dir_all(&root).unwrap();
+    let path = root.join("system-one.db");
+    let router = Router::new(true, true);
+    *router.budget_hold.lock().unwrap() = Some("batch-hold");
+    *router.hold_owner.lock().unwrap() = Some("other-tracker");
+    let open = |tracker: &Arc<Tracker>| {
+        let store = Arc::new(SystemOneStore::open(&path).unwrap());
+        let mut rig = routed_rig_with_store(store, router.clone());
+        Arc::get_mut(&mut rig.service).unwrap().spend_budget = Some(tracker.clone());
+        rig
+    };
+    let pending = |rig: &RoutedRig| {
+        let row = rig.store.routing(STORE_ROLE, "routed").unwrap().unwrap();
+        row.pending
+    };
+
+    let replacement = Tracker::new(Says::Allow);
+    {
+        let rig = open(&replacement);
+        rig.provider
+            .script("one", vec![Script::Answer(answered(Some(10)))]);
+        call(&rig, &routed_request(&["one"])).await.unwrap();
+        assert!(pending(&rig));
+    }
+    {
+        let rig = open(&replacement);
+        rig.service.recover_routing().await.unwrap();
+        assert!(pending(&rig));
+        assert!(replacement.released().is_empty());
+    }
+    let issuer = Tracker::named(Says::Allow, "other-tracker");
+    let rig = open(&issuer);
+    rig.service.recover_routing().await.unwrap();
+    assert_eq!(issuer.released(), ["batch-hold"]);
+    assert!(!pending(&rig));
+    assert!(replacement.released().is_empty());
+    drop(rig);
+    broca_test_support::remove_rig_dir(&root);
+}
+
 #[tokio::test]
 async fn a_routed_batch_retries_a_lost_release_after_reopen_without_resending() {
     let root =

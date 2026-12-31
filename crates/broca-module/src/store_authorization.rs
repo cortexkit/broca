@@ -63,6 +63,7 @@ pub(crate) struct AuthorizationFacts {
 pub struct OwnershipChecks {
     pub(crate) owner: SessionOwnershipV1,
     pub(crate) has_first_episode: bool,
+    pub(crate) pending_import: Option<broca_session_store::codec::Id128>,
     pub(crate) first_plan_identity: Option<String>,
     pub(crate) requires_hooks: bool,
     pub(crate) requires_approval: bool,
@@ -107,6 +108,13 @@ pub(crate) fn owner_lost<B: SessionBackend>(session: &Session<B>) -> bool {
 }
 
 impl OwnershipChecks {
+    pub(crate) fn from_fold(ownership: SessionOwnershipV1, operations: &Operations) -> Self {
+        Self {
+            pending_import: operations.pending_import_generation(),
+            ..Self::project(ownership)
+        }
+    }
+
     /// These checks, for an operation that only the session's owner may ask for.
     pub(crate) fn with_known_owner(self) -> Result<Self, crate::registry::OpenError> {
         if self.owner_lost {
@@ -157,6 +165,7 @@ impl OwnershipChecks {
         Self {
             owner,
             has_first_episode: first.is_some(),
+            pending_import: None,
             first_plan_identity: frozen.map(|frozen| frozen.plan_identity.clone()),
             requires_hooks: transforms.is_some_and(|items| !items.is_empty()),
             requires_approval,
@@ -203,6 +212,12 @@ impl AuthorizationFacts {
             StoreReadRequest::AuthorizationChecks => Some(StoreReadReply::AuthorizationChecks(Ok(
                 Box::new(self.ownership.as_ref()?.clone()),
             ))),
+            StoreReadRequest::LinkedScope => Some(StoreReadReply::LinkedScope(
+                crate::registry::linked_scope::linked_scope(
+                    self.payer.as_ref()?.binding.as_ref(),
+                    self.ownership.as_ref()?.owner.scope.as_ref(),
+                ),
+            )),
             StoreReadRequest::AuthorizationRead(access) => {
                 let policy = self.read_policy.as_ref()?;
                 let decision = reader_admission::decide(session, policy, access, None)?;
@@ -336,7 +351,11 @@ impl AuthorizationCache {
             ownership: previous
                 .as_ref()
                 .and_then(|facts| facts.ownership.clone())
-                .or_else(|| full_ownership.clone().map(OwnershipChecks::project)),
+                .or_else(|| {
+                    full_ownership
+                        .clone()
+                        .map(|owner| OwnershipChecks::from_fold(owner, operations))
+                }),
             full_ownership,
             read_policy: previous
                 .as_ref()

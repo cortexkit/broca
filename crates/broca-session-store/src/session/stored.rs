@@ -909,6 +909,22 @@ pub(super) fn apply_head_floors(head: &Head, operations: &mut Operations) {
 /// itself doesn't say of the session.
 pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, DecodeError> {
     let mut checkpoint = Checkpoint::decode(body)?;
+    let boundaries = &checkpoint.conversation.copied_model_boundaries;
+    if !boundaries.is_empty()
+        && (!head.names(broca_records::floor::MODEL_CHANGE_FEATURE)
+            || boundaries.windows(2).any(|pair| pair[0].seq <= pair[1].seq)
+            || boundaries.iter().any(|boundary| {
+                boundary.seq > checkpoint.covers_through
+                    || checkpoint
+                        .transcript_base
+                        .is_some_and(|base| boundary.seq <= base)
+            }))
+    {
+        return Err(DecodeError::new(
+            "Checkpoint",
+            DecodeErrorKind::BadValue("invalid copied model boundaries"),
+        ));
+    }
     if checkpoint.covers_through == 0 && checkpoint.operational.owner.opening_agent_id.is_some() {
         return Err(DecodeError::new(
             "Checkpoint",

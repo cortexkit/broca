@@ -6,6 +6,7 @@ struct CancelAdmissionProbe {
     move_unreadable: bool,
     /// Whether a request to stop everything has its turn on record.
     recorded: bool,
+    migration_live: bool,
     migration_reads: std::sync::atomic::AtomicUsize,
 }
 
@@ -35,7 +36,9 @@ impl ServeHandler for CancelAdmissionProbe {
     }
     async fn check_migration(&self, _: &BrocaBindIdentity, _: bool) -> Result<(), ServeError> {
         self.migration_reads.fetch_add(1, Ordering::SeqCst);
-        if self.move_unreadable {
+        if self.migration_live {
+            Ok(())
+        } else if self.move_unreadable {
             Err(ServeError::Transient("the fence is unreadable".into()))
         } else if self.pending_release {
             Err(ServeError::SessionMoving {
@@ -220,6 +223,28 @@ async fn cancel_authorized_owner_retains_moved_and_moving_fences() {
             },
             "{body}"
         );
+        assert_eq!(reads, 1);
+    }
+}
+
+#[tokio::test]
+async fn run_cancel_rejects_malformed_reason_by_field() {
+    use serde_json::json;
+    for reason in [
+        json!(null),
+        json!(false),
+        json!(1),
+        json!(""),
+        json!("Not-Snake"),
+    ] {
+        let probe = CancelAdmissionProbe {
+            migration_live: true,
+            ..Default::default()
+        };
+        let request = json!({"method":"run.cancel","params":{"run_id":"r1", "reason":reason}});
+        let (body, reads) = admission_probe(probe, true, request).await;
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        assert_eq!(body["detail"]["field"], "reason", "{body}");
         assert_eq!(reads, 1);
     }
 }

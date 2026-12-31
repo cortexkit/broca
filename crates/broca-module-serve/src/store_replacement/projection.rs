@@ -14,7 +14,7 @@ use broca_store::{
     SqliteStore,
 };
 
-use super::checks::{occupied, stored_head};
+use super::checks::{move_pending, stored_head};
 use super::evidence::{Receipt, UndoDisposition, UndoState};
 use super::paths::{metadata, real_dir};
 use super::{CheckError::NotFinished, CheckResult};
@@ -54,11 +54,14 @@ pub(super) fn rebuild(
             let Some((bind, bytes)) = stored_head(&backend, &class, &heads, &addr)? else {
                 continue;
             };
-            for earlier in head::stored_earlier(&bytes).map_err(|_| NotFinished)? {
-                if earlier.store == PART_STORE {
-                    let part = PartSession::of(&earlier.part.locator, &earlier.part.incarnation)
-                        .map_err(|_| NotFinished)?;
-                    protect(state, &part.addr().0, &addr.0)?;
+            if !backend.restore_key_absent(&addr)? {
+                for earlier in head::stored_earlier(&bytes).map_err(|_| NotFinished)? {
+                    if earlier.store == PART_STORE {
+                        let part =
+                            PartSession::of(&earlier.part.locator, &earlier.part.incarnation)
+                                .map_err(|_| NotFinished)?;
+                        protect(state, &part.addr().0, &addr.0)?;
+                    }
                 }
             }
             batch.push(bind);
@@ -72,9 +75,8 @@ pub(super) fn rebuild(
         write(&mut batch)?;
     }
 
-    // Before installation each incoming name was proven free. No such proof exists
-    // for other absent names. An app can reserve a name for a project before it
-    // sends the first message, so a missing chat file alone proves nothing.
+    // Only the names newly installed by Place were proven free. An absent local chat may
+    // still hold its name, including a chat deleted by a move since Place.
     if let (
         Some(index),
         UndoState::Undoing(UndoDisposition::TakeBack | UndoDisposition::TakeBackAndReturn),
@@ -82,13 +84,21 @@ pub(super) fn rebuild(
     {
         for addresses in receipt.binding.addresses.chunks(BATCH) {
             replacement_index::project_chats(index, run, &[], addresses, |addr, bind| {
-                if session_storage_class(state, &addr.0)
-                    .map_err(|_| IndexError::Io)?
-                    .is_some()
+                if receipt.binding.kept.binary_search(addr).is_ok()
+                    || receipt.binding.replaced.binary_search(addr).is_ok()
+                    || receipt.binding.reserved.binary_search(addr).is_ok()
+                    || session_storage_class(state, &addr.0)
+                        .map_err(|_| IndexError::Io)?
+                        .is_some()
                 {
                     return Ok(true);
                 }
-                occupied(state, addr, bind).map_err(|_| IndexError::Io)
+                if broca_records::move_fence::has_moved(state, &addr.0)
+                    .map_err(|_| IndexError::Io)?
+                {
+                    return Ok(true);
+                }
+                move_pending(state, addr, bind).map_err(|_| IndexError::Io)
             })
             .map_err(|_| NotFinished)?;
             worked(addresses.len() as u64)?;

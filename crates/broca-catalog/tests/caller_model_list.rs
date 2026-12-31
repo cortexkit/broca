@@ -57,7 +57,8 @@ fn list_with(trust_id: &str, model: &str, extra: Value) -> Arc<CatalogCache> {
 
 /// The process has moved on to a list without the model. An endpoint of the operator's own and a
 /// sign-in that changes the wire still find the model in the caller's list and name that list. An
-/// endpoint serving a model no list knows was judged by none, so it names none.
+/// endpoint serving a model that no list knows takes no setting from the list, but names it, too:
+/// its run was admitted under that list and ends with it.
 #[test]
 fn an_episode_names_the_list_its_caller_passed_however_it_is_resolved() {
     broca_catalog::install_global_catalog_cache(list("list-b", "openai/another"));
@@ -102,11 +103,7 @@ fn an_episode_names_the_list_its_caller_passed_however_it_is_resolved() {
             None => resolve_catalog_episode_with_client(model, None, &auth, &opts, client, render),
         }
         .unwrap_or_else(|error| panic!("{case}: {error}"));
-        assert_eq!(
-            resolved.trust_id.as_deref(),
-            listed.then_some("list-a"),
-            "{case}"
-        );
+        assert_eq!(resolved.trust_id.as_deref(), Some("list-a"), "{case}");
         assert_eq!(resolved.context_limit, listed.then_some(200_000), "{case}");
     }
 }

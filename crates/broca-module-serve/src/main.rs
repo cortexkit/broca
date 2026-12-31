@@ -11,10 +11,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use broca_module::LineageRegistry;
-use broca_module_serve::{
-    spawn_catalog_poll, CatalogPoller, ConsumerRoutes, ServeEnd, ServeIoError,
+use broca_module::{
+    chat_parts::PartFolder, executor::RunExecutor, store_open::StoreRuntimeSetup, LineageRegistry,
 };
+use broca_module_serve::{
+    bus_events::StoreRunEvents, settings::Settings, spawn_catalog_poll, CatalogPoller,
+    ConsumerRoutes, ServeEnd, ServeIoError,
+};
+use broca_store::SqliteStore;
 use broca_subc::{SubcConnection, SubcToolPlane};
 use cortexkit_cli_output::{errln, out, outln};
 use subc_protocol::SUBC_MODULE_ID_ENV;
@@ -26,6 +30,8 @@ mod log_crate_policy;
 mod restore_command;
 mod restore_start;
 mod state_format;
+#[cfg(all(test, feature = "test-clock"))]
+mod store_runtime_wiring_tests;
 
 const DEFAULT_MODULE_ID: &str = "broca";
 const AUTH_DEADLINE: Duration = Duration::from_secs(2);
@@ -82,8 +88,11 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             return Ok(ExitCode::SUCCESS);
         }
         Some("restore") => {
-            let call = cortexkit_restore::call::Call::parse_or_exit(args);
-            return Ok(run_runtime(restore_command::run(&call))?);
+            let (call, since_ms) = match cortexkit_restore::call::Call::parse_with_since(args) {
+                Ok(parsed) => parsed,
+                Err(error) => error.exit_process(),
+            };
+            return Ok(run_runtime(restore_command::run(&call, since_ms))?);
         }
         _ => (),
     }
@@ -530,7 +539,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     startup.finished("late_results_io_install");
     let index =
         Arc::new(state_format::open_run_index(&state_root, &databases).map_err(ServeIoError)?);
-    let run_index = Some(index);
+    let run_index = Some(Arc::clone(&index));
     startup.finished("run_index");
     // Load the last-known-good before any admission is possible. The fetch leg gets its own
     // consumer connection, but construction performs no fusiform route.open; only the detached
@@ -645,7 +654,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         scope_describer.clone(),
         listing_cache.clone(),
     );
-    let spend_budget = Arc::new(if broca_module::spend_card::WAITS_FOR_SPENDING_CHECKS {
+    let waits_for_spending_checks = broca_module::spend_card::waits_for_spending_checks();
+    let spend_budget = Arc::new(if waits_for_spending_checks {
         budget_client.start_locked(&state_root).await?
     } else {
         budget_client
@@ -885,30 +895,17 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     });
     broca_module_serve::store_key::publish(Arc::clone(&store_slot));
     // Session writers hand durable run events to the bus service, which queues them for publication.
-    let store_run_events =
-        broca_module_serve::bus_events::StoreRunEvents::new(run_index.as_ref().unwrap().clone());
-    let store_setup = broca_module::store_open::StoreRuntimeSetup {
-        state_root: state_root.clone(),
-        outgoing_receipts: outgoing_receipts.map(Arc::new),
-        executor: executor.clone(),
-        idle_ttl: idle_ttl.unwrap_or(broca_module::actor::IDLE_TTL),
-        import_roots: broca_module_serve::config::ImportConfig::from_settings(&settings)
-            .map_err(ServeIoError)?
-            .roots,
-        omp_agent_folders: broca_module::store_import::OmpAgentFolders::from_home(
-            std::env::var_os("HOME").as_deref().map(Path::new),
-            std::env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
-        ),
-        // A run that ends on a session in the session store is billed into the usage export.
-        billing: run_index
-            .as_ref()
-            .map(|legacy| broca_module::store_billing::StoreBilling {
-                index: legacy.clone(),
-            }),
-        run_events: Some(store_run_events.clone()),
-        send_states: Some(store_run_events.clone()),
+    let store_run_events = StoreRunEvents::new(index.clone());
+    let mut store_setup = serving_store_setup(
+        &state_root,
+        &settings,
+        executor.clone(),
+        idle_ttl.unwrap_or(broca_module::actor::IDLE_TTL),
+        index,
+        &store_run_events,
         part_folders,
-    };
+    )?;
+    store_setup.outgoing_receipts = outgoing_receipts.map(Arc::new);
     if let Err(error) = store_slot.open_without_key(&store_setup).await {
         // Plain sessions stay unserved until the key loads, which opens the runtime again.
         tracing::warn!(
@@ -1506,7 +1503,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 // exists to remove. Do not demote it while that grep is part of the placement.
             log_serve_return_shutdown(sealed, cause, in_flight_at_goodbye, &report);
             let end = result?;
-            if broca_module::spend_card::WAITS_FOR_SPENDING_CHECKS
+            if waits_for_spending_checks
                 && matches!(end, ServeEnd::Goodbye) && sealed && report.complete
             {
                 spend_budget.save_after_drain().await;
@@ -1523,6 +1520,36 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         }
     }
     Ok(())
+}
+
+fn serving_store_setup(
+    state_root: &Path,
+    settings: &Settings,
+    executor: Arc<dyn RunExecutor>,
+    idle_ttl: Duration,
+    index: Arc<SqliteStore>,
+    store_run_events: &Arc<StoreRunEvents>,
+    part_folders: Vec<PartFolder>,
+) -> Result<StoreRuntimeSetup, ServeIoError> {
+    Ok(StoreRuntimeSetup {
+        state_root: state_root.to_path_buf(),
+        run_index: Some(Arc::clone(&index)),
+        outgoing_receipts: None,
+        executor,
+        idle_ttl,
+        import_roots: broca_module_serve::config::ImportConfig::from_settings(settings)
+            .map_err(ServeIoError)?
+            .roots,
+        omp_agent_folders: broca_module::store_import::OmpAgentFolders::from_home(
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            std::env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
+        ),
+        // A run that ends on a session in the session store is billed into the usage export.
+        billing: Some(broca_module::store_billing::StoreBilling { index }),
+        run_events: Some(store_run_events.clone()),
+        send_states: Some(store_run_events.clone()),
+        part_folders,
+    })
 }
 
 #[cfg(test)]

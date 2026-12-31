@@ -11,7 +11,9 @@ use broca_session_store::backend::SessionAddr;
 use super::super::evidence::return_record::{
     ReturnExchange, ReturnPhase, ReturnRecord, SettledCopy,
 };
-use super::super::evidence::{Evidence, Receipt, SendCheckpointPredecessor, SendCheckpointSeal};
+use super::super::evidence::{
+    Evidence, ExchangeState, Receipt, SendCheckpointPredecessor, SendCheckpointSeal,
+};
 use super::super::intent::{floors, sync, verify_floors};
 use super::super::{CheckError, CheckResult, KeyRequirements, StateRootLock};
 use super::checkpoint::{Checkpoint, CheckpointDigests, CheckpointSide};
@@ -254,7 +256,25 @@ where
     let keys = keys(requirements).await?;
     recheck_sources(lock, &sources, &inventories)?;
     inventories.check_keys(sources.staged(), &keys)?;
-    let outgoing = outgoing::read(sources.staged().live().0, &inventories.outgoing, &keys).await?;
+    let staged = sources.staged();
+    let (ExchangeState::Complete(forward) | ExchangeState::Exchanging(forward)) =
+        &staged.receipt().exchange
+    else {
+        return Err(DAMAGED);
+    };
+    let outgoing = outgoing::read(
+        staged.live().0,
+        &inventories.outgoing,
+        &keys,
+        |addr, residence| {
+            crate::store_replacement::closed::same_closure(
+                &forward.closed_at_place,
+                &addr.0,
+                residence,
+            )
+        },
+    )
+    .await?;
     let mut report = |units| {
         worked(units).map_err(|_| STOPPED)?;
         recheck_sources(lock, &sources, &inventories)

@@ -208,6 +208,10 @@ pub trait AccountContinue<P>: Send + Sync {
     fn spend_budget(&self) -> Option<&crate::spend_limit::RunBudget> {
         None
     }
+    fn payer_fence(&self) -> Option<&crate::payer_fence::PayerFence> {
+        None
+    }
+
     /// What to ask right before each attempt at sending `sending`, or `None` when nothing about
     /// it can have changed since it was frozen.
     fn before_attempt(

@@ -801,6 +801,7 @@ async fn concurrent_identical_refreshes_fetch_and_write_once() {
             1,
             Vec::new(),
             None,
+            Default::default(),
         ),
         registry.session_refresh(
             &rig.session,
@@ -811,6 +812,7 @@ async fn concurrent_identical_refreshes_fetch_and_write_once() {
             1,
             Vec::new(),
             None,
+            Default::default(),
         ),
     );
     assert_eq!(one, two);

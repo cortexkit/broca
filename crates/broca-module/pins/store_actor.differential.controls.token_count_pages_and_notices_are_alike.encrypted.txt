@@ -19,7 +19,7 @@ sha256:a3fc83b46ed37bdc84dab999bf7e28606f0f88da860f65abe45febafca3132f4 (3523 by
 == full count-bearing page
 sha256:c144ee0326ab879afd6c583933100c59f78d9cb07e583fd195818b01868a39ed (3279 bytes)
 == the notices
-sha256:b4f2c7592b29c354e19c33035552e5987907151b25ca2e79f4fcfa9f51bdc162 (6858 bytes)
+sha256:b5f426083930ea159050e7dcdae88107daa666d94aa4ac5e6aaff0a1354a678d (6702 bytes)
 == the conversation
 [
     "count these parts",

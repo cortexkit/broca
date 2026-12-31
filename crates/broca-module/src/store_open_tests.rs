@@ -31,6 +31,9 @@ mod outgoing_receipts;
 #[cfg(feature = "test-clock")]
 #[path = "store_open_tests/receipt_cache.rs"]
 mod receipt_cache;
+#[cfg(all(debug_assertions, feature = "test-clock"))]
+#[path = "store_open_tests/selected_turn.rs"]
+mod selected_turn;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;
@@ -1578,6 +1581,7 @@ async fn record_fields_floor_raise_failure_keeps_the_store_unavailable() {
     let setup = super::StoreRuntimeSetup {
         outgoing_receipts: None,
         state_root: root.clone(),
+        run_index: None,
         executor: Arc::new(NoRuns),
         idle_ttl: Duration::from_secs(60),
         import_roots: None,

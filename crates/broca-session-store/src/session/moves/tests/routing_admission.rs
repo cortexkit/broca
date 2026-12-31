@@ -165,6 +165,133 @@ fn a_visible_format_marker_after_a_failed_directory_sync_is_not_durable() {
 }
 
 #[test]
+fn backup_floor_recovery_checks_the_number_used_by_the_installer() {
+    use broca_records::floor::FORMAT_FLOOR_FILENAME;
+    use std::fs;
+
+    block_on(async {
+        for case in [
+            "intact",
+            "name",
+            "number",
+            "lower",
+            "higher",
+            "other",
+            "malformed",
+            "cached",
+        ] {
+            let root = Root::new();
+            let store = LocalBackend::new(&root.0);
+            let key = deployment();
+            let (mut session, _) = history(&store, &key).await;
+            let seq = session
+                .append(&[Record::Pause(golden_pause())], true)
+                .await
+                .unwrap();
+            drop(session);
+            let before = store.read_stored_head(&addr()).unwrap().unwrap();
+            assert!(store.has_feature(FEATURE).unwrap());
+            drop(store);
+
+            // A fresh path makes this an independent restore. Keep the original
+            // path in one case to exercise the check after a cached raise.
+            let backup = Root::new();
+            let path = if case == "cached" {
+                &root.0
+            } else {
+                fs::rename(&root.0, &backup.0).unwrap();
+                &backup.0
+            };
+            let numeric = path.join(FORMAT_FLOOR_FILENAME);
+            let named = path.join(FEATURE_FLOOR_FILENAME);
+            let read = || {
+                serde_json::from_slice::<serde_json::Value>(&fs::read(&numeric).unwrap()).unwrap()
+            };
+            assert_eq!(read()["floors"]["sessions"], 13);
+            match case {
+                "name" => fs::remove_file(&named).unwrap(),
+                "number" | "cached" => fs::remove_file(&numeric).unwrap(),
+                "lower" => fs::write(&numeric, br#"{"floors":{"sessions":1}}"#).unwrap(),
+                "higher" => fs::write(&numeric, br#"{"floors":{"sessions":999}}"#).unwrap(),
+                "other" => fs::write(&numeric, br#"{"floors":{"other":3}}"#).unwrap(),
+                "malformed" => fs::write(&numeric, b"{").unwrap(),
+                "intact" => (),
+                _ => unreachable!(),
+            }
+            let store = LocalBackend::new(path);
+            let files = || (fs::read(&numeric).ok(), fs::read(&named).ok());
+            let prior = files();
+            let finding = restore::check(&store, &addr(), &key).await;
+            assert_eq!(prior, files());
+            let repaired = restore::restore(&store, &addr(), &key, 200).await;
+            assert_eq!(store.read_stored_head(&addr()).unwrap().unwrap(), before);
+            assert!(store.has_feature(FEATURE).unwrap());
+            match case {
+                "malformed" => {
+                    assert!(matches!(
+                        finding,
+                        Err(RestoreError::Backend(BackendError::Io(_)))
+                    ));
+                    assert!(matches!(
+                        repaired,
+                        Err(RestoreError::Backend(BackendError::Io(_)))
+                    ));
+                    assert_eq!(files(), prior);
+                    continue;
+                }
+                "cached" => {
+                    assert!(matches!(finding.unwrap(), Some(Finding::Lacks(_))));
+                    assert!(matches!(
+                        repaired,
+                        Err(RestoreError::Backend(BackendError::Corrupt(_)))
+                    ));
+                    assert_eq!(files(), prior);
+                    continue;
+                }
+                "higher" | "intact" => {
+                    assert_eq!(finding.unwrap(), None);
+                    assert!(matches!(repaired.unwrap(), Restored::Kept { .. }));
+                    assert_eq!(files(), prior);
+                }
+                _ => {
+                    assert!(
+                        matches!(finding.unwrap(), Some(Finding::Lacks(_))),
+                        "{case}"
+                    );
+                    assert!(
+                        matches!(
+                            repaired.unwrap(),
+                            Restored::Repaired {
+                                written: None,
+                                cut: None,
+                                ..
+                            }
+                        ),
+                        "{case}"
+                    );
+                    assert_eq!(read()["floors"]["sessions"], 13);
+                    if case == "other" {
+                        assert_eq!(read()["floors"]["other"], 3);
+                    }
+                }
+            }
+            assert_eq!(restore::check(&store, &addr(), &key).await.unwrap(), None);
+            let view = Session::view(&store, addr(), &triple(), &key)
+                .await
+                .unwrap();
+            assert_eq!(
+                view.ledger_record(seq)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .encode_body(),
+                golden_bytes()
+            );
+        }
+    });
+}
+
+#[test]
 fn routing_admission_restore_repairs_both_fences_without_rewriting_history() {
     block_on(async {
         for sealed in [false, true] {

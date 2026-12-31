@@ -33,6 +33,8 @@ mod closed_view_slots;
 mod damaged;
 #[path = "retention_store_tests/damaged_requests.rs"]
 mod damaged_requests;
+#[path = "retention_store_tests/folder_retirement.rs"]
+mod folder_retirement;
 #[cfg(feature = "test-clock")]
 #[path = "retention_store_tests/forget.rs"]
 mod forget;
@@ -157,12 +159,20 @@ impl Rig {
         executor: Arc<dyn RunExecutor>,
         set_up: impl FnOnce(StoreRuntime) -> StoreRuntime,
     ) -> Self {
-        let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
-        let service = Arc::new(RetentionService::new(&root, leases.clone()).unwrap());
         let runtime = StoreRuntime::open(&root, deployment(), executor.clone(), idle_ttl)
             .await
             .unwrap();
-        let runtime = Arc::new(set_up(runtime));
+        Self::with_opened_runtime(root, executor, set_up(runtime)).await
+    }
+
+    async fn with_opened_runtime(
+        root: PathBuf,
+        executor: Arc<dyn RunExecutor>,
+        runtime: StoreRuntime,
+    ) -> Self {
+        let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
+        let service = Arc::new(RetentionService::new(&root, leases.clone()).unwrap());
+        let runtime = Arc::new(runtime);
         let opener = Arc::new(DefaultOpener::new(
             leases,
             executor,

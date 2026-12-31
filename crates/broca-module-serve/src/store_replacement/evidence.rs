@@ -28,14 +28,15 @@ mod undo_folder;
 pub use digest::{digest_file, digest_tree, DigestTree, TreeKind};
 pub use markers::MarkerFiles;
 pub use model::{
-    validate_pair, ExchangeIntent, ExchangeState, Journal, JournalPhase, Receipt, RecordedFloors,
-    TransactionBinding, UndoDisposition, UndoState,
+    validate_pair, ClosedHead, ExchangeIntent, ExchangeState, Journal, JournalPhase, MovedFile,
+    Receipt, RecordedFloors, TerminalResidence, TransactionBinding, UndoDisposition, UndoState,
 };
 pub use progress::WorkProgress;
 pub use send_checkpoint::{
     OutgoingSendInventory, SendCheckpointDirection, SendCheckpointExchange,
     SendCheckpointPredecessor, SendCheckpointSeal, VerifiedSendCheckpoint,
 };
+pub(super) use staged_return::has_restore_sentinel;
 pub use staged_return::{read_staged_return, ReturnDirection, StagedReturn};
 pub use undo_folder::{UndoEvidence, UndoFolder};
 
@@ -47,6 +48,7 @@ pub const JOURNAL_TEMP: &str = "journal.tmp";
 pub const RECEIPT_NAME: &str = "receipt.json";
 pub const RECEIPT_TEMP: &str = "receipt.tmp";
 pub const PREVIOUS_NAME: &str = "previous";
+#[cfg(test)]
 pub const TAKEN_BACK_NAME: &str = "taken-back";
 pub const SENTINEL_NAME: &str = "state-format";
 pub(super) const SENTINEL_PREFIX: &str = "broca-restore-pending/v1:";

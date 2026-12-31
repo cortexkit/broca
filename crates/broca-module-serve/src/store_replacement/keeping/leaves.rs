@@ -1,10 +1,13 @@
-//! Reclaim exact leave names only after older histories can no longer return locally.
+//! Reclaim the marks that close a chat only after older histories can no longer return locally.
 
 use super::*;
-use crate::store_replacement::checks::occupied;
+use crate::store_replacement::checks::move_pending;
 use broca_core::{lease_key_for, session_addr, session_leases, LeaseStore, SessionLeaseStore};
 use broca_protocol::BindIdentity;
-use broca_records::{move_fence::left, session_storage::StorageClass};
+use broca_records::{
+    move_fence::{self, left},
+    session_storage::StorageClass,
+};
 use broca_session_store::{
     backend::{LocalBackend, SessionAddr},
     codec::hex,
@@ -38,7 +41,13 @@ pub(super) fn sweep(
     let mount = Mount::for_cleanup(root, true)?;
     mount.check(&folder)?;
     let leases = session_leases(root);
-    for (address, history) in left::left_names(root)? {
+    let leaves = left::left_names(root)?
+        .into_iter()
+        .map(|name| (Mark::Left, name));
+    let moves = move_fence::moved_names(root)?
+        .into_iter()
+        .map(|name| (Mark::Moved, name));
+    for (mark, (address, history)) in leaves.chain(moves) {
         if stop.is_cancelled() {
             break;
         }
@@ -48,11 +57,18 @@ pub(super) fn sweep(
             &leases,
             SessionAddr(address.clone()),
             history.as_deref(),
+            mark,
         ) {
-            tracing::warn!(target: "retention", session = %address, ?error, "an unused leave mark could not be swept");
+            tracing::warn!(target: "retention", session = %address, ?error, "an unused terminal move mark could not be swept");
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Mark {
+    Left,
+    Moved,
 }
 
 fn sweep_one(
@@ -61,13 +77,9 @@ fn sweep_one(
     leases: &SessionLeaseStore,
     addr: SessionAddr,
     history: Option<&str>,
+    kind: Mark,
 ) -> CheckResult<()> {
-    let head = read_head(root, deployment, &addr)?;
-    let mark = left::read_history(root, &addr.0, history);
-    if keep_mark(head.as_ref(), &mark, history) {
-        return Ok(());
-    }
-    let Some(bind) = bind(&head, &mark) else {
+    let Some(bind) = swept_bind(root, deployment, &addr, history, kind)? else {
         return Ok(());
     };
     if session_addr(&bind) != addr.0 {
@@ -77,16 +89,47 @@ fn sweep_one(
         return Ok(());
     };
     // Both the head and the cut may have changed before we took the session's lease.
-    let head = read_head(root, deployment, &addr)?;
-    let mark = left::read_history(root, &addr.0, history);
-    if keep_mark(head.as_ref(), &mark, history)
-        || self::bind(&head, &mark).as_ref() != Some(&bind)
-        || occupied(root, &addr, &bind)?
+    if swept_bind(root, deployment, &addr, history, kind)?.as_ref() != Some(&bind)
+        || move_pending(root, &addr, &bind)?
     {
         return Ok(());
     }
-    left::remove_history(root, &addr.0, history)?;
+    match kind {
+        Mark::Left => left::remove_history(root, &addr.0, history)?,
+        Mark::Moved => move_fence::remove_moved(root, &addr.0, history)?,
+    }
     Ok(())
+}
+
+fn swept_bind(
+    root: &Path,
+    deployment: &DeploymentKey,
+    addr: &SessionAddr,
+    history: Option<&str>,
+    kind: Mark,
+) -> CheckResult<Option<BindIdentity>> {
+    let head = read_head(root, deployment, addr)?;
+    Ok(match kind {
+        Mark::Left => {
+            let mark = left::read_history(root, &addr.0, history);
+            if keep_mark(head.as_ref(), &mark, history) {
+                None
+            } else {
+                bind(&head, &mark)
+            }
+        }
+        Mark::Moved => head
+            .filter(|head| head.history_identity.map(|id| hex(&id.0)).as_deref() != history)
+            .filter(|_| {
+                move_fence::read_moved(root, &addr.0, history).is_ok_and(|mark| mark.is_some())
+            })
+            .map(|head| head_bind(&head)),
+    })
+}
+
+fn head_bind(head: &Head) -> BindIdentity {
+    let triple = &head.triple;
+    BindIdentity::new(&triple.project_root, &triple.harness, &triple.session)
 }
 
 fn keep_mark(
@@ -107,10 +150,7 @@ fn keep_mark(
 }
 
 fn bind(head: &Option<Head>, mark: &std::io::Result<Option<left::Left>>) -> Option<BindIdentity> {
-    let from_head = head.as_ref().map(|head| {
-        let triple = &head.triple;
-        BindIdentity::new(&triple.project_root, &triple.harness, &triple.session)
-    });
+    let from_head = head.as_ref().map(head_bind);
     let from_mark = mark
         .as_ref()
         .ok()

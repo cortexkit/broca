@@ -196,6 +196,34 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         })
     }
 
+    /// Use the queued receipt's display sender, not the run's principal, which may be the owner
+    /// acting for a named sender. Classify the marks the queued send would actually retain. Only an
+    /// interrupt stops anything, so the caller asks this of nothing else.
+    pub(super) fn is_person_interrupt(
+        &self,
+        send: &broca_session_store::record::QueuedSend,
+    ) -> bool {
+        let sender = send.receipt.as_ref().and_then(|receipt| {
+            serde_json::from_value::<BindPrincipal>(receipt.parse().get("sent_by")?.clone()).ok()
+        });
+        self.is_person_queued_sender(sender.as_ref(), send.message_marks.as_ref())
+    }
+
+    pub(super) fn is_person_queued_sender(
+        &self,
+        sender: Option<&BindPrincipal>,
+        marks: Option<&serde_json::Value>,
+    ) -> bool {
+        let marks = match marks
+            .map(|marks| serde_json::from_value(marks.clone()))
+            .transpose()
+        {
+            Ok(marks) => marks,
+            Err(_) => return false,
+        };
+        self.is_person_steer(sender, marks.as_ref())
+    }
+
     /// Called for steer-first deliveries, after the sender has been checked. Urgent hand-back
     /// does not depend on who spoke the message or whether it was marked as a notice.
     pub(super) fn steer_yield(
@@ -293,6 +321,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         order: &DeliveryOrder,
         key: &crate::session_cmd::SendKey,
     ) -> Result<Option<BindPrincipal>, SendOutcome> {
+        self.delivery_sender(request, order.starts_runs(), Some(key))
+    }
+
+    /// Authorize an `idle_start` without turning the request into an ordered delivery.
+    pub(super) fn selected_turn_sender(
+        &self,
+        request: &SubmissionRequest,
+    ) -> Result<Option<BindPrincipal>, SendOutcome> {
+        self.delivery_sender(request, true, None)
+    }
+
+    fn delivery_sender(
+        &self,
+        request: &SubmissionRequest,
+        starts_runs: bool,
+        ordered_key: Option<&crate::session_cmd::SendKey>,
+    ) -> Result<Option<BindPrincipal>, SendOutcome> {
         let ownership = self.sender_ownership()?;
         if broca_core::scope_admission::decide_owner_access(
             &ownership,
@@ -311,9 +356,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(BindPrincipal::Reserved { module_id }) = &request.principal else {
             return Err(refused(
                 errors::SCOPE_OWNER_MISMATCH,
-                "only the session's owner or a module its plan names may send with an ordered \
-                 delivery list"
-                    .into(),
+                if ordered_key.is_some() {
+                    "only the session's owner or a module its plan names may send with an ordered delivery list"
+                } else {
+                    "only the session's owner or a module its plan names may send with selected_turn"
+                }.into(),
             ));
         };
         let senders = self.plan_senders()?.senders;
@@ -327,8 +374,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // scope from its route, so only broca's own code makes one; this one also carries
             // the notice's send id. It never starts a run for a module the plan doesn't name; it
             // waits for the session's next run.
-            if internal_late_notice(&request.scope, key) {
-                if order.starts_runs() {
+            if ordered_key.is_some_and(|key| internal_late_notice(&request.scope, key)) {
+                if starts_runs {
                     return Err(refused(
                         errors::INVALID_PARAMS,
                         format!("the session's plan does not let module {module_id} start runs"),
@@ -341,7 +388,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 format!("the session's plan does not name module {module_id} as a sender"),
             ));
         };
-        if order.starts_runs() && !sender.idle_start {
+        if starts_runs && !sender.idle_start {
             return Err(refused(
                 errors::INVALID_PARAMS,
                 format!("the session's plan does not let module {module_id} start runs"),
@@ -1124,6 +1171,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             retention: run_prepared.retention,
             scope,
             manifest: manifest_kept,
+            answered_pending: (send_id.is_none()
+                && order.starts_runs()
+                && (send_awaits.is_some() || self.run.is_some() || self.holds_queue()))
+            .then_some(true),
             send_awaits: send_awaits.clone(),
             ..queue::Receipt::default()
         };

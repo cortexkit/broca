@@ -199,6 +199,46 @@ async fn a_part_that_another_move_copies_from_here_is_not_replaced() {
     }
 }
 
+#[tokio::test]
+async fn folder_retirement_guards_a_part_before_finishing_the_previous_deletion() {
+    use broca_store::session_folder::FolderRead;
+
+    let chat = switched("folder-retirement-part").await;
+    chat.seal().await;
+    let rig = &chat.home;
+    let session = &chat.lived;
+    let mut mover = Wire::new(rig, entorhinal(), true).await;
+    let request = json!({"cutId": BACK, "refs": [part_ref(session)]});
+    mover.call("import", request.clone()).await.unwrap();
+    let evidence = folder_evidence::plant(rig, session);
+    let before = folder_evidence::read(rig, &evidence);
+    // The part arrives in the durable root, but an interrupted deletion in any root has
+    // to finish before publishing the new head.
+    let deleting = StorageClass::Ephemeral
+        .store_root(&rig.root)
+        .join("heads")
+        .join(addr(session).0)
+        .join("head.deleting");
+    broca_owner_only::create_dir_all(deleting.parent().unwrap()).unwrap();
+    std::fs::write(&deleting, b"unfinished deletion").unwrap();
+    let db = rusqlite::Connection::open(rig.root.join("run-index.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_update BEFORE UPDATE ON session_folder_observations BEGIN SELECT RAISE(ABORT, 'synthetic rejected update'); END;").unwrap();
+
+    let error = assert_code(mover.call("activate", request.clone()).await, "unavailable");
+    assert_eq!(
+        error["message"],
+        "Folder observation retirement could not be stored."
+    );
+    assert_eq!(folder_evidence::read(rig, &evidence), before);
+    assert!(deleting.is_file());
+
+    db.execute_batch("DROP TRIGGER reject_update").unwrap();
+    mover.call("activate", request).await.unwrap();
+    assert!(!deleting.exists());
+    assert!(holds(rig, session));
+    assert_eq!(folder_evidence::read(rig, &evidence), FolderRead::Absent);
+}
+
 /// A chat whose third part is in the store of another module, and that part.
 #[cfg(feature = "test-clock")]
 async fn with_their_part(chat: &Switched) -> (BindIdentity, EarlierPart) {

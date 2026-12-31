@@ -269,7 +269,9 @@ impl<'a> PendingAnswer<'a> {
                                 decision,
                                 view_digest: params.candidates.view_digest.clone(),
                                 service_tier_chosen: pick.service_tier_chosen,
-                                budget_hold: pick.budget_hold,
+                                budget_hold: pick.budget_hold.map(|hold| {
+                                    super::super::RoutedBudgetHold::from_saved(hold, params)
+                                }),
                                 limits: pick.limits,
                             },
                             admission_valid_until_ms: proof.admission_end_ms,

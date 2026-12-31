@@ -22,6 +22,7 @@ impl Chat {
             &self.rig.class,
             std::slice::from_ref(&self.addr),
             &key,
+            true,
             &mut progress,
         )
         .unwrap();
@@ -248,6 +249,7 @@ pub(in crate::store_open::replacement::tests) async fn hold_answer(
         event_id: "saved-answer".into(),
         result: result.clone(),
         hooked: None,
+        media: Vec::new(),
     }));
     dispatch.push(Record::ToolHeld(held));
     session.append(&dispatch, true).await.unwrap();

@@ -114,6 +114,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // RunEnd clears pending prepaid refusal evidence. Remember the restriction before
         // serving the writer, but carry it to spending cleanup only for a committed cancellation.
         let marked_before_write = self.unfinished_run().is_some_and(|run| run.is_marked());
+        let disputed = self
+            .run
+            .as_ref()
+            .is_some_and(|active| self.budget_disputed(&active.run_id));
         let active = self
             .run
             .as_mut()
@@ -137,15 +141,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             !blocked && check.current && check.expires_at.is_none_or(|at| now < at)
         };
         let retry = active.terminal_retry.is_some();
-        let terminal =
-            self.executor
-                .spending_cards()
-                .map(|controller| crate::spend_card::terminal::Writer {
-                    controller,
-                    storage_class,
-                    state: &mut self.terminal_spending,
-                    carried: active.terminal_retry.clone(),
-                });
+        let terminal = self
+            .executor
+            .spending_cards()
+            .filter(|_| !disputed)
+            .map(|controller| crate::spend_card::terminal::Writer {
+                controller,
+                storage_class,
+                state: &mut self.terminal_spending,
+                carried: active.terminal_retry.clone(),
+            });
         let parts = self.parts.clone();
         let start_by = active.start_by.and_then(|latest_ms| {
             let submission = &active.submission.as_ref()?.0;
@@ -163,6 +168,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     ) => queued_start.take(),
                     _ => None,
                 },
+                selected: active.selected_start.as_mut(),
             })
         });
         let mut appends = crate::store_media::RunAppends {
@@ -173,7 +179,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             parts: &parts,
             restart_continued: (self.restart_admitting && !retry)
                 .then_some(&mut self.restart_continued),
-            ended_spend_pause: (!retry).then_some(&mut self.ended_spend_pause),
+            ended_spend_pause: (!retry && !disputed).then_some(&mut self.ended_spend_pause),
             terminal,
             start_by,
         };

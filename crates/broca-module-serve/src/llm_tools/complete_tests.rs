@@ -109,6 +109,8 @@ pub(crate) struct FakeSessions {
     refusals: Mutex<std::collections::VecDeque<ServeError>>,
     /// What the next status read learns about an ended send, instead of seeing a run.
     status_refusal: Mutex<Option<ServeError>>,
+    /// Simulate an existing spending check between the run's first and final status reads.
+    spending_pauses: usize,
 }
 
 #[derive(Default)]
@@ -212,6 +214,8 @@ impl Sessions for FakeSessions {
         };
         let mut end = if reads == 1 {
             json!({"state": "active"})
+        } else if reads - 1 <= self.spending_pauses {
+            json!({"state":"paused", "reason":"spend_check"})
         } else {
             self.ends.lock().unwrap()[index].clone()
         };
@@ -390,6 +394,48 @@ impl Rig {
 
 fn refusal(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap()
+}
+
+#[tokio::test]
+async fn extra_spending_completion_waits_for_the_run_only_when_enabled() {
+    for enabled in [false, true] {
+        let sessions = Arc::new(FakeSessions {
+            ends: Mutex::new(vec![json!({"state":"error", "error":{
+                "class":"transient", "provider_code":"spend_check_unavailable", "message":"The ledger needs repair.",
+                "detail":{"causes":[{"code":"database_damaged"}]},
+            }})]),
+            spending_pauses: 2,
+            ..Default::default()
+        });
+        let mut rig = rig(
+            FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+            sessions.clone(),
+        );
+        Arc::get_mut(&mut rig.complete).unwrap().spending_wait = enabled;
+        let body = rig.call(text_call(), Some("spending")).await.unwrap_err();
+        let error = refusal(&body);
+        if enabled {
+            assert_eq!(error["code"], "spend_check_unavailable");
+            assert_eq!(error["message"], "The ledger needs repair.");
+            assert_eq!(
+                error["detail"]["causes"],
+                json!([{"code":"database_damaged"}])
+            );
+            assert_eq!(error["detail"]["no_spend"], true);
+            assert_eq!(error["detail"]["class"], "permanent");
+            assert!(sessions.cancelled.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(error["code"], "provider_error");
+            assert_eq!(error["detail"]["cost_unknown"], true);
+            assert_eq!(sessions.cancelled.lock().unwrap().len(), 1);
+        }
+        assert_eq!(sessions.sent().len(), 1);
+        assert_eq!(
+            rig.call(text_call(), Some("spending")).await.unwrap_err(),
+            body
+        );
+        assert_eq!(sessions.sent().len(), 1);
+    }
 }
 
 #[tokio::test]

@@ -339,6 +339,14 @@ impl Writer<'_> {
             if self.state.blocked(&run.0) {
                 return Err(refusal());
             }
+            if end.error.as_ref().is_some_and(|error| {
+                let error = error.parse();
+                error["provider_code"] == broca_wire::ACCOUNT_SELECTION_FINAL
+                    && error["cause"] == broca_protocol::error::SPENDING_PLACEMENT_CHANGED
+            }) {
+                // This terminal says nothing about whether the old question is still in use.
+                continue;
+            }
             let previous = old.map(|d| &d.attempt).or(self
                 .state
                 .inherited
@@ -440,11 +448,18 @@ impl Writer<'_> {
         plan: Plan,
     ) -> Result<Pending, SessionError> {
         match self.controller.prepare(plan.identity.clone()).await {
-            Ok(token) => Ok(Pending {
-                plan,
-                token,
-                before: LogPosition::of(session),
-            }),
+            Ok(token) => {
+                // The trial's cut leaves a prepared row whose end was never written.
+                #[cfg(all(debug_assertions, feature = "test-clock"))]
+                if super::cut_here("prepare") {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Pending {
+                    plan,
+                    token,
+                    before: LogPosition::of(session),
+                })
+            }
             Err(error) => {
                 let class = match error {
                     PrepareError::Unavailable => Class::Transient,
@@ -483,7 +498,14 @@ impl Writer<'_> {
         match observed.outcome(&plan, &before) {
             Some(outcome) => self.state.record(plan.attempt, outcome),
             None => {
-                token.confirm();
+                // The trial's cut leaves a synced end whose confirmation is lost.
+                #[cfg(all(debug_assertions, feature = "test-clock"))]
+                let lost = super::cut_here("confirm");
+                #[cfg(not(all(debug_assertions, feature = "test-clock")))]
+                let lost = false;
+                if !lost {
+                    token.confirm();
+                }
                 self.state.applied(records);
                 self.state.verified_end = Some(plan.attempt.end.run);
             }

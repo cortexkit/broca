@@ -160,10 +160,20 @@ impl RetentionService {
             self.export_owed_spend(runtime, class, key, &view, &records)
                 .await?;
         }
+        let prepared = self.prepare_deletion(runtime, key, &records)?;
         if let Some(moved) = &moved {
             // From here on the fence alone holds the name, so it goes first.
-            move_fence::keep_moved(state_root, &runtime.moved_file(key), moved)
-                .map_err(|error| error.to_string())?;
+            let history = head.history_identity.map(|id| hex(&id.0));
+            move_fence::keep_moved_history(
+                state_root,
+                &move_fence::moving_path(state_root, &addr.0),
+                moved,
+                history.as_deref().map(|identity| move_fence::MovedHistory {
+                    incarnation,
+                    identity,
+                }),
+            )
+            .map_err(|error| error.to_string())?;
         }
         self.remove_read_session(
             runtime,
@@ -177,6 +187,7 @@ impl RetentionService {
             view.position().version,
             now_ms,
             true,
+            &prepared,
         )
         .await?;
         match why {

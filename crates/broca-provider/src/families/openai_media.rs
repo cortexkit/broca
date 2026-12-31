@@ -45,7 +45,7 @@ impl Grammar {
             return Err(MediaMarkerReason::Carrier);
         }
         let url = format!("data:{};base64,{base64}", reference.mime);
-        match (self, reference.kind) {
+        let block = match (self, reference.kind) {
             (Self::Chat, MediaKind::Image) => {
                 Ok(json!({"type":"image_url", "image_url":{"url":url}}))
             }
@@ -89,6 +89,8 @@ impl Grammar {
                 Ok(json!({"type":"input_audio", "audio_url":url}))
             }
             (Self::Responses, MediaKind::Video) => Err(MediaMarkerReason::Carrier),
-        }
+        }?;
+        media.carried(reference, base64.len());
+        Ok(block)
     }
 }

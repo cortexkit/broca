@@ -17,6 +17,59 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+use crate::{session_folder::FolderStoreError, sqlite_writer::SqliteDamage};
+
+/// A run-index copy check that did not finish, with any SQLite damage identified separately.
+#[derive(Debug)]
+pub struct CopyCheckError {
+    message: String,
+    damage: Option<&'static str>,
+}
+
+impl CopyCheckError {
+    pub(super) fn ordinary(message: String) -> Self {
+        Self {
+            message,
+            damage: None,
+        }
+    }
+
+    fn sqlite(message: String, error: &rusqlite::Error) -> Self {
+        Self {
+            message,
+            damage: SqliteDamage::from_error(error).map(SqliteDamage::message),
+        }
+    }
+
+    /// Fixed SQLite damage wording, independent of the diagnostic's other details.
+    pub fn damage_message(&self) -> Option<&'static str> {
+        self.damage
+    }
+}
+
+impl std::fmt::Display for CopyCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CopyCheckError {}
+
+impl From<rusqlite::Error> for CopyCheckError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::sqlite(error.to_string(), &error)
+    }
+}
+
+impl From<FolderStoreError> for CopyCheckError {
+    fn from(error: FolderStoreError) -> Self {
+        Self {
+            message: error.to_string(),
+            damage: error.damage_message(),
+        }
+    }
+}
+
 /// The number of one database and of the file beside it.
 pub struct CopyNumber {
     file: PathBuf,
@@ -46,16 +99,22 @@ impl CopyNumber {
 
     /// Gives the database open as `conn` and its file a new number, both durable on return. A stop
     /// between the two leaves them different: the next start then takes a sound database for an
-    /// older copy, which costs it one needless look at the chats.
+    /// older copy.
     pub fn renew(&self, conn: &Connection) -> Result<(), String> {
+        self.renew_checked(conn).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn renew_checked(&self, conn: &Connection) -> Result<(), CopyCheckError> {
         let mut bytes = [0; 4];
-        getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
+        getrandom::fill(&mut bytes).map_err(|error| CopyCheckError::ordinary(error.to_string()))?;
         // Zero is what a database without a number holds.
         let number = match i32::from_le_bytes(bytes) {
             0 => 1,
             number => number,
         };
-        let failed = |error: std::io::Error| format!("write {}: {error}", self.file.display());
+        let failed = |error: std::io::Error| {
+            CopyCheckError::ordinary(format!("write {}: {error}", self.file.display()))
+        };
         let mut file = broca_owner_only::OpenOptions::new()
             .write(true)
             .create(true)
@@ -66,7 +125,9 @@ impl CopyNumber {
             .and_then(|()| broca_session_store::durable::sync(&file))
             .map_err(failed)?;
         conn.pragma_update(None, "application_id", number)
-            .map_err(|error| format!("write the database's copy number: {error}"))
+            .map_err(|error| {
+                CopyCheckError::sqlite(format!("write the database's copy number: {error}"), &error)
+            })
     }
 }
 

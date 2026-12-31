@@ -25,6 +25,87 @@ fn ready(frame: &Frame) -> bool {
         && frame.body == br#"{"op":"module.drain_ready"}"#
 }
 
+#[tokio::test]
+async fn anonymous_progress_never_replaces_readiness() {
+    for (class, kind, tool) in [
+        ("consult", Some("consultation"), false),
+        ("summary", Some("summary"), true),
+        ("untrusted_class", None, false),
+    ] {
+        let mut rig = Rig::reporting_waits(class).await;
+        rig.script
+            .push(&[Step::Call("private-tool-id"), Step::Text("not yet")]);
+        rig.script.hold_model(!tool);
+        rig.script.hold_tool(tool);
+        let active = rig
+            .send_with(
+                "private-send-id",
+                "private prompt",
+                None,
+                json!({"session_class":class,"on_restart":"resume"}),
+            )
+            .await;
+        assert_eq!(
+            active.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&active.body)
+        );
+        rig.wait_entered().await;
+        let started = tokio::time::Instant::now();
+        rig.drain_push(true, now_ms() + 60_000).await;
+        let progress = rig.waiting_report().await;
+        assert_eq!(
+            (
+                progress.header.ty,
+                progress.header.channel,
+                progress.header.epoch
+            ),
+            (FrameType::Request, 0, 0)
+        );
+        let report: Value = serde_json::from_slice(&progress.body).unwrap();
+        let rows = if let Some(kind) = kind {
+            let age = report["waiting"][0]["since_ms"].as_u64().unwrap();
+            assert!(age < 60_000, "not an epoch time");
+            json!([{"kind":kind,"phase":if tool {"tool"} else {"answer"},"since_ms":age}])
+        } else {
+            json!([])
+        };
+        assert_eq!(report, json!({"op":"module.drain_waiting", "waiting":rows}));
+        if !tool {
+            rig.drain_frame(FrameType::Error, progress.header.corr, b"{}".to_vec())
+                .await;
+            let next = rig.waiting_report().await;
+            assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+            assert_ne!(next.header.corr, progress.header.corr);
+            rig.drain_frame(
+                FrameType::Response,
+                next.header.corr,
+                br#"{"op":"module.drain_waiting"}"#.to_vec(),
+            )
+            .await;
+        }
+        health(&mut rig).await;
+        assert!(!rig.registry().stopping_signal().is_cancelled());
+        rig.script.hold_model(false);
+        rig.script.hold_tool(false);
+        let ready = rig.drain_ready().await;
+        assert_ne!(progress.header.corr, ready.header.corr);
+        // A late progress acknowledgement is not the readiness acknowledgement.
+        rig.drain_frame(
+            FrameType::Response,
+            progress.header.corr,
+            br#"{"op":"module.drain_waiting"}"#.to_vec(),
+        )
+        .await;
+        health(&mut rig).await;
+        assert!(!rig.registry().stopping_signal().is_cancelled());
+        rig.drain_frame(FrameType::Response, ready.header.corr, ready.body)
+            .await;
+        rig.finish().await;
+    }
+}
+
 async fn health(rig: &mut Rig) {
     let reply = rig.request(0, json!({"op":"health.check"})).await;
     assert_eq!(reply.header.ty, FrameType::Response);
@@ -888,6 +969,106 @@ async fn accepting_drain_deadline_stops_admission_while_step_is_stuck() {
     assert_eq!(rig.registry().slot_counts().runs_in_flight, 1);
     check_refused(&mut rig).await;
     health(&mut rig).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn restart_now_retries_only_the_unfinished_answer() {
+    restart_during_answer("early-restart", true).await;
+}
+
+#[tokio::test]
+async fn drain_deadline_retries_only_the_unfinished_answer() {
+    restart_during_answer("deadline-restart", false).await;
+}
+
+async fn restart_during_answer(tag: &str, early: bool) {
+    let mut rig = Rig::start(tag).await;
+    rig.script.hold_tool(true);
+    rig.script.push(&[
+        Step::Call("completed-before-update"),
+        Step::Stream(vec![ContentBlock::Text {
+            text: "unfinished reply".into(),
+        }]),
+    ]);
+    let sent = rig
+        .send_with(
+            "original",
+            "one request",
+            None,
+            json!({"on_restart":"resume"}),
+        )
+        .await;
+    let run_id = result(&sent)["run_id"].as_str().unwrap().to_owned();
+    rig.wait_entered().await;
+    // Let the first tool finish. Hold the next answer after its first display event but
+    // before the provider confirms the message, as when an update interrupts a stream.
+    rig.script.hold_stream(true);
+    rig.script.hold_tool(false);
+    rig.wait_entered().await;
+    let before = rig.records().await;
+    assert!(before.iter().any(|r| matches!(r, Record::ToolOutcome(call)
+        if call.tool_call_id.0 == "completed-before-update" && call.outcome == CallOutcome::Completed)));
+    assert_eq!(
+        before
+            .iter()
+            .filter(|r| matches!(r, Record::StepEnd(_)))
+            .count(),
+        1
+    );
+    let request = {
+        let requests = rig.script.rendered.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        requests[1].clone()
+    };
+
+    let stop = rig.registry().stopping_signal();
+    let deadline = now_ms() + if early { 600_000 } else { 1_000 };
+    rig.drain_push(true, deadline).await;
+    health(&mut rig).await;
+    assert!(!stop.is_cancelled());
+    if early {
+        rig.drain_push(false, now_ms() + 1_000).await;
+    }
+    broca_test_support::wait_for("admission stopped", stop.cancelled(), || {
+        format!("early={early}, original deadline={deadline}")
+    })
+    .await;
+    assert_eq!(now_ms() < deadline, early);
+    check_refused(&mut rig).await;
+    health(&mut rig).await;
+    rig.drain_frame(FrameType::Goodbye, 0, Vec::new()).await;
+    assert!(rig.registry().stop_and_seal().await);
+    rig.script.hold_stream(false);
+    assert_eq!(
+        &*rig.script.dispatched.lock().unwrap(),
+        &["completed-before-update"]
+    );
+
+    let mut rig = rig.restart().await;
+    let cut = rig.records().await;
+    assert!(cut.iter().any(|r| matches!(r, Record::Pause(p)
+        if p.run_id == run_id && p.reason == PauseReason::Restart)));
+    assert!(!cut.iter().any(|r| matches!(r, Record::RunEnd(_))));
+    rig.script.push(&[Step::Text("finished after restart")]);
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    let records = rig.wait_for_finished(2).await;
+    assert!(records
+        .iter()
+        .any(|r| matches!(r, Record::RunEnd(end) if end.run_id == run_id)));
+    assert_eq!(&*rig.script.rendered.lock().unwrap(), &[request]);
+    assert!(rig.script.dispatched.lock().unwrap().is_empty());
+    assert_eq!(
+        rig.transcript().await,
+        [
+            ("user".into(), "one request".into()),
+            ("assistant".into(), "tool_call".into()),
+            ("tool".into(), "tool_result".into()),
+            ("assistant".into(), "finished after restart".into()),
+        ]
+    );
     rig.finish().await;
 }
 

@@ -341,7 +341,7 @@ impl Projector {
                     self.notice(&sent, seq, "pending");
                 }
             }
-            Record::StepSpendQuestion(_) => {}
+            Record::StepSpendQuestion(_) | Record::ModelChange(_) => {}
             Record::RunStart(start) => {
                 let queued = start
                     .submission_id

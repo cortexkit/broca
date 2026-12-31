@@ -677,6 +677,7 @@ fn status_cause_fields_are_additive() {
         decoded,
         RunStatusResponse::Paused {
             awaits: None,
+            model_change: None,
             resume_not_before_ms: None,
             held_calls: Vec::new(),
             auth_selection: None,

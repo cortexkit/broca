@@ -8,6 +8,8 @@ use crate::late_results_store::LateResultsStore;
 use broca_core::tool_plane::LateResultRegistration;
 use tokio_util::sync::CancellationToken;
 
+mod session_hold;
+
 struct Ended {
     side: Side,
     db: Arc<LateResultsStore>,

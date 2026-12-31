@@ -337,6 +337,11 @@ impl RoutingClient {
     /// Also used when the actor takes back the card of a paused turn. A failed description is
     /// cached, so a last attempt within that interval would never reach a recovered router.
     pub async fn release_with_retry(&self, admission_id: &str) {
+        self.release_answered_with_retry(admission_id).await;
+    }
+
+    /// Only a final answer allows a reader to forget the saved question.
+    pub async fn release_answered_with_retry(&self, admission_id: &str) -> bool {
         for delay in [
             Duration::ZERO,
             Duration::from_millis(100),
@@ -353,10 +358,11 @@ impl RoutingClient {
                 .await,
                 Ok(true)
             ) {
-                return;
+                return true;
             }
         }
         tracing::warn!(target: "accounts", admission_id, "account release did not receive a valid answer");
+        false
     }
 }
 

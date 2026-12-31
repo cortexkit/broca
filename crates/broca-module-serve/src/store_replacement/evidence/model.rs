@@ -24,6 +24,12 @@ pub struct TransactionBinding {
     pub resolved_undo: PathBuf,
     #[serde(with = "address_list")]
     pub addresses: Vec<SessionAddr>,
+    #[serde(with = "address_list")]
+    pub kept: Vec<SessionAddr>,
+    #[serde(with = "address_list")]
+    pub replaced: Vec<SessionAddr>,
+    #[serde(with = "address_list")]
+    pub reserved: Vec<SessionAddr>,
     pub original_present: bool,
 }
 
@@ -38,6 +44,21 @@ impl TransactionBinding {
             || !self.resolved_undo.is_absolute()
             || self.addresses.iter().any(|a| !is_address(&a.0))
             || self.addresses.windows(2).any(|pair| pair[0] >= pair[1])
+            || [&self.kept, &self.replaced, &self.reserved]
+                .into_iter()
+                .any(|list| {
+                    list.windows(2).any(|pair| pair[0] >= pair[1])
+                        || list
+                            .iter()
+                            .any(|addr| self.addresses.binary_search(addr).is_err())
+                })
+            || self
+                .kept
+                .iter()
+                .any(|addr| self.replaced.binary_search(addr).is_ok())
+            || self.reserved.iter().any(|addr| {
+                self.kept.binary_search(addr).is_ok() || self.replaced.binary_search(addr).is_ok()
+            })
         {
             return Err(DAMAGED);
         }
@@ -99,6 +120,8 @@ pub struct ExchangeIntent {
     pub candidate: String,
     pub candidate_digest: String,
     pub old_digest: Option<String>,
+    pub closed_at_place: Vec<ClosedHead>,
+    pub moved_at_place: Vec<MovedFile>,
     pub floors: RecordedFloors,
     pub send_checkpoint: SendCheckpointSeal,
 }
@@ -110,11 +133,55 @@ impl ExchangeIntent {
             || !is_digest(&self.candidate_digest)
             || self.old_digest.is_some() != original_present
             || self.old_digest.as_deref().is_some_and(|d| !is_digest(d))
+            || self
+                .closed_at_place
+                .windows(2)
+                .any(|pair| pair[0].address >= pair[1].address)
+            || self
+                .closed_at_place
+                .iter()
+                .any(|entry| !is_address(&entry.address))
+            || self
+                .moved_at_place
+                .windows(2)
+                .any(|pair| pair[0].name >= pair[1].name)
+            || self.moved_at_place.iter().any(|entry| {
+                broca_records::move_fence::moved_name(&entry.name).is_none()
+                    || !is_digest(&entry.sha256)
+            })
         {
             return Err(DAMAGED);
         }
         self.send_checkpoint.validate()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedHead {
+    pub address: String,
+    pub residence: TerminalResidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TerminalResidence {
+    Moved {
+        cut: String,
+        holder: String,
+        holder_box: Option<String>,
+    },
+    Archived {
+        cut: String,
+        archive: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MovedFile {
+    pub name: String,
+    pub sha256: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

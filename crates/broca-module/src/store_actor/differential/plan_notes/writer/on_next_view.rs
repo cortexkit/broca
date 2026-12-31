@@ -140,6 +140,101 @@ async fn a_history_cut_resumes_the_same_post_tool_request_bytes() {
     }
 }
 
+/// The first request had no view. A view accepted while the provider holds that request
+/// must not change its bytes on restart, but must reach the next step of the same turn.
+#[tokio::test]
+async fn a_late_first_view_waits_through_a_restart_until_the_next_tool_step() {
+    first_view_after_restart(true).await;
+}
+
+/// A stop before dispatch leaves no sent request bytes to preserve.
+#[tokio::test]
+async fn an_unsent_request_can_take_the_first_view_on_restart() {
+    first_view_after_restart(false).await;
+}
+
+async fn first_view_after_restart(sent: bool) {
+    use broca_core::compaction_v2::protocol::{
+        read::Role as ViewRole,
+        view::{InsertAt, InsertedMessage},
+    };
+
+    let (module, _) = seeded_session().await;
+    let hold = Arc::new(crate::store_actor::tests::Hold {
+        begin_attempt: sent,
+        ..Default::default()
+    });
+    let mut exec = claude(vec![confirmed(read_step("a3"))]);
+    exec.provider.notes_sends = sent;
+    let config = serde_json::from_value(exec.provider.render_config.clone().unwrap()).unwrap();
+    exec.provider.gate = Some(Arc::new(Notify::new()));
+    exec.provider.hold = Some(hold.clone());
+    exec.planes.compaction = Some(Arc::new(in_place::Compactor));
+    let actor = with_executor(&module, module.load().await, Arc::new(exec));
+    let (commands, receiver) = mpsc::channel(1);
+    let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
+    mid_run_preview::start_run_keyed(&commands, Some(200_000), 3, crate::actor::SendKey::Minted)
+        .await;
+    guarded(hold.reached.notified()).await;
+    let original = {
+        let held = hold.options.lock().unwrap();
+        let sent = held.as_ref().unwrap().upgrade().unwrap();
+        assert_eq!(sent.applied_view_version, 0);
+        body(&config, &sent)
+    };
+    let fact = "The lighthouse is ultraviolet.";
+    let message = InsertedMessage::new("memory", ViewRole::User, vec![fact.into()]);
+    let edit = EditOp::Insert {
+        at: InsertAt::Start,
+        message,
+    };
+    accept_view(&commands, &View::seal(1, vec![Edit::new(1, edit)])).await;
+    drop(commands);
+    let paused = guarded(serving).await.unwrap();
+    assert_eq!(
+        paused.operations.run.as_ref().unwrap().paused,
+        Some(broca_protocol::PauseReason::Restart)
+    );
+    drop(paused);
+
+    module.registry.enable_restart_resumes();
+    let exec = claude(vec![
+        confirmed(read_step("a3")),
+        confirmed(text_step("a4", "done")),
+    ]);
+    let (exec, session) = reopen_until_idle(&module, exec).await;
+    let calls = exec.provider.inner.calls();
+    let [retry, next] = calls.as_slice() else {
+        panic!(
+            "expected one retry and one new step, got {} requests",
+            calls.len()
+        )
+    };
+    assert!(!String::from_utf8_lossy(&original).contains(fact));
+    let retried = body(&config, retry);
+    if sent {
+        assert_eq!(retry.applied_view_version, 0);
+        assert!(retried == original, "the retry changed the sent request");
+    } else {
+        assert_eq!(retry.applied_view_version, 1);
+        assert_eq!(String::from_utf8_lossy(&retried).matches(fact).count(), 1);
+    }
+    assert_eq!(next.applied_view_version, 1);
+    assert!(next.prompt.iter().any(|message| message.role == Role::Tool));
+    assert_eq!(
+        String::from_utf8_lossy(&body(&config, next))
+            .matches(fact)
+            .count(),
+        1
+    );
+    let run = session.operations.run.as_ref().unwrap();
+    assert_eq!(run.run_id, "run");
+    assert_eq!(
+        run.finished,
+        Some(broca_protocol::RunFinishReason::Completed)
+    );
+}
+
 /// A step's request keeps the view it was sent with when a restart cuts the step and it is sent
 /// again: a newer view the session accepted during the call waits for the next step. It must
 /// not matter that the step's own view cut the history.

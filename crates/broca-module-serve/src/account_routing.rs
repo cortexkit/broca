@@ -76,6 +76,11 @@ use broca_session_store::fold::operations::Run;
 use broca_subc::vault::{ScopedCredential, ScopedList};
 use cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN;
 use cortexkit_role_routing::account::BudgetHold;
+
+mod first_step;
+pub use first_step::FirstStepEstimate;
+mod routed_hold;
+pub use routed_hold::RoutedBudgetHold;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -93,6 +98,7 @@ pub use account_routing_saved::replay_saved_admission;
 #[path = "account_routing_refused.rs"]
 mod account_routing_refused;
 pub use account_routing_refused::RefusedAdmission;
+mod reply_refusal;
 #[path = "account_routing_tier.rs"]
 mod tier;
 pub use tier::TierRefusal;
@@ -502,8 +508,13 @@ async fn open_selected_route(
     match scoped {
         Some(scoped) => scoped.open(module, retry).await,
         None => {
-            conn.route_open_spending_within(module, identity, retry)
-                .await
+            conn.route_open_account_within(
+                module,
+                identity,
+                retry,
+                broca_module::spend_card::waits_for_spending_checks(),
+            )
+            .await
         }
     }
 }
@@ -1133,64 +1144,7 @@ fn classify_reply(
                     error.code
                 ));
             }
-            // Routing can echo the private admission in a spending refusal or a replay.
-            let log_message = log_message && error.code != SPEND_LIMIT_REACHED;
-            tracing::info!(
-                target: "accounts",
-                code = %error.code,
-                error_message = error.message.as_deref().filter(|_| log_message).unwrap_or("<none>"),
-                "route.account_for refusal",
-            );
-            // Read only the typed spending detail. Future fields must not hide a valid limit,
-            // and unrecognized fields can echo private request data, even in diagnostics.
-            let detail = if error.code == SPEND_LIMIT_REACHED {
-                error
-                    .detail
-                    .filter(|value| value["limit"].is_object())
-                    .and_then(|value| broca_protocol::SpendLimitReached::deserialize(value).ok())
-                    .and_then(|mut limit| {
-                        // This reader has not requested causes on the route.
-                        limit.causes = None;
-                        serde_json::to_value(limit).ok()
-                    })
-            } else {
-                error.detail
-            }
-            .unwrap_or(Value::Null);
-            let decision_id = detail["decision_id"].as_str().map(str::to_string);
-            match error.code.as_str() {
-                AUTH_REQUIRED => AccountForOutcome::AuthRequired { decision_id },
-                SELECTION_DISABLED => AccountForOutcome::SelectionDisabled { decision_id },
-                code => {
-                    let resets_at_ms = if code == "account_hold" {
-                        // A hold's absolute end wins over its legacy relative wait. Anchor
-                        // relative waits to receipt time; reset_at is diagnostic text only.
-                        detail["until_ms"].as_u64().or_else(|| {
-                            detail["retry_after_s"].as_u64().map(|seconds| {
-                                received_at_ms.saturating_add(seconds.saturating_mul(1000))
-                            })
-                        })
-                    } else {
-                        detail["reset_at_ms"].as_u64()
-                    };
-                    // Routing can include a margin in its relative hint. Its absolute
-                    // recheck wins, even if the hint would make us ask sooner.
-                    let retry_after_s = resets_at_ms
-                        .map(|at| at.saturating_sub(received_at_ms).div_ceil(1000))
-                        .or_else(|| {
-                            asked_pause(&detail).map(|d| d.as_millis().div_ceil(1000) as u64)
-                        });
-                    let class = classify_routing_refusal(code, &detail);
-                    AccountForOutcome::Refused(AccountSelectionRefusal {
-                        routing_code: code.to_string(),
-                        retry_after_s,
-                        resets_at_ms,
-                        routing_detail: (!detail.is_null()).then(|| Box::new(detail)),
-                        decision_id,
-                        class,
-                    })
-                }
-            }
+            reply_refusal::classify(error, received_at_ms, log_message)
         }
     }
 }
@@ -2549,8 +2503,8 @@ pub enum AccountChoice {
         /// The digest of the listing the candidates were sent from.
         view_digest: String,
         service_tier_chosen: Option<String>,
-        /// Routing's reservation for the run, not part of the frozen selection or session log.
-        budget_hold: Option<BudgetHold>,
+        /// Routing's reservation for the run, with the original first-request estimate if it was priced.
+        budget_hold: Option<RoutedBudgetHold>,
         limits: Option<Box<cortexkit_role_routing::limits::ResolvedLimits>>,
     },
     /// Routing gave no answer; read the previous run's credential, with no routing admission.
@@ -2638,6 +2592,8 @@ enum ReuseDecline {
     NoPreviousRun,
     /// The previous run used a different provider.
     OtherProvider,
+    /// Either the catalog model or the model named to Routing changed.
+    OtherModel,
     /// The previous run's accounts came from a different routing provider (account route).
     OtherRoutingProvider,
     /// The send names a pool, which may exclude the previous account.
@@ -2676,6 +2632,7 @@ impl ReuseDecline {
         match self {
             ReuseDecline::NoPreviousRun => "no_previous_run",
             ReuseDecline::OtherProvider => "other_provider",
+            ReuseDecline::OtherModel => "other_model",
             ReuseDecline::OtherRoutingProvider => "other_routing_provider",
             ReuseDecline::Pool => "pool",
             ReuseDecline::DecisionId => "decision_id",
@@ -2709,22 +2666,33 @@ impl AccountReuse<'_> {
             .ok_or(ReuseDecline::NoPreviousRun)?;
         let provider = inputs.static_credential.provider.as_str();
         let previous_provider = start.model.provider_module_id.as_str();
-        let previous_routing_provider = start
-            .run_choices
-            .as_ref()
-            .and_then(|choices| choices.pointer("/config/account_route/provider"))
-            .and_then(Value::as_str)
-            .unwrap_or(previous_provider);
-        let routing_provider = inputs
-            .account_route
-            .map_or(provider, |route| route.provider.as_str());
         // A pool or decision can restrict which account is allowed. The previous run alone
         // is not evidence that these constraints are met.
         if previous_provider != provider {
             return Err(ReuseDecline::OtherProvider);
         }
+        if start.model.model_id.as_str() != inputs.model {
+            return Err(ReuseDecline::OtherModel);
+        }
+        let previous_route = start
+            .run_choices
+            .as_ref()
+            .and_then(|choices| choices.pointer("/config/account_route"));
+        let (routing_provider, routing_model) =
+            admitted_names(inputs.account_route, provider, inputs.model);
+        let previous_routing_provider = previous_route
+            .and_then(|route| route["provider"].as_str())
+            .unwrap_or(previous_provider);
         if previous_routing_provider != routing_provider {
             return Err(ReuseDecline::OtherRoutingProvider);
+        }
+        // One catalog model can use different names or pools at Routing.
+        let previous_routing_model = match previous_route {
+            None | Some(Value::Null) => start.model.model_id.as_str(),
+            Some(route) => route["model"].as_str().ok_or(ReuseDecline::OtherModel)?,
+        };
+        if previous_routing_model != routing_model {
+            return Err(ReuseDecline::OtherModel);
         }
         if inputs.pool.is_some() {
             return Err(ReuseDecline::Pool);
@@ -3135,6 +3103,22 @@ pub async fn choose_account_keeping_refused<L>(
 where
     L: std::future::Future<Output = Option<Arc<ScopedList>>>,
 {
+    choose_account_with_first_step(client, inputs, listing, deadline, reuse, refused, None).await
+}
+
+/// Like [`choose_account_keeping_refused`], with the estimated size of a new turn's first request.
+pub async fn choose_account_with_first_step<L>(
+    client: &RoutingClient,
+    inputs: ChoiceInputs<'_>,
+    listing: L,
+    deadline: tokio::time::Instant,
+    reuse: Option<AccountReuse<'_>>,
+    refused: &mut Option<Box<RefusedAdmission>>,
+    first_step: Option<FirstStepEstimate>,
+) -> Result<AccountChoice, ChoiceRefusal>
+where
+    L: std::future::Future<Output = Option<Arc<ScopedList>>>,
+{
     let derived = conversation_key(inputs.session);
     let (conversation, key_source) = inputs.conversation(&derived);
     let decision = |path: &str, admission_id, decision_id| {
@@ -3176,6 +3160,8 @@ where
     };
     let pinned_credential = inputs.pins_credential(hinted);
     let candidates = inputs.candidates(&listing, pinned_credential);
+    let first_step = first_step
+        .filter(|_| !broca_module::completion_session::is_completion_session(inputs.session));
     let request = |admission_id: &str| {
         let warm = warm_credential(&inputs, hinted, &candidates).unwrap_or_else(|credential| {
             tracing::info!(
@@ -3184,7 +3170,11 @@ where
             );
             None
         });
-        inputs.request_params(conversation, admission_id, &candidates, warm)
+        let mut params = inputs.request_params(conversation, admission_id, &candidates, warm);
+        if let Some(first_step) = &first_step {
+            first_step.add_to(&mut params, &candidates, inputs.run_id);
+        }
+        params
     };
     if inputs.hold_cap.evidence_unknown {
         HOLD_CAP_UNKNOWN.fetch_add(1, Ordering::Relaxed);
@@ -3269,6 +3259,12 @@ where
                 ));
             }
             client.counters.bump("routed");
+            let budget_hold = budget_hold.map(|hold| {
+                RoutedBudgetHold::new(
+                    hold,
+                    first_step.as_ref().map(|quote| quote.terms(&candidates)),
+                )
+            });
             if let Some(hold) = &budget_hold {
                 tracing::info!(target: "accounts", run_id = %inputs.run_id, expires_at_ms = hold.expires_at_ms,
                     "route.account_for offered a budget hold");
@@ -3420,7 +3416,7 @@ where
                 class = ?refusal.class,
                 retry_after_s = ?refusal.retry_after_s,
                 resets_at_ms = ?refusal.resets_at_ms,
-                decision_id = refusal.decision_id.as_deref().unwrap_or("<none>"),
+                decision_id = refusal.decision_id.as_deref().filter(|_| !refusal.spending_placement_changed()).unwrap_or("<none>"),
                 "routing refused account selection"
             );
             if matches!(

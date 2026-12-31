@@ -311,7 +311,9 @@ pub(crate) fn warm_error_outcome(
         WarmError::Provider(error) => Refusal::WarmFailed {
             error: (*error).into(),
         },
-        WarmError::Unavailable(message) => return WarmOutcome::Transient(message),
+        WarmError::Unavailable(message) | WarmError::SpendingCheckSkipped(message) => {
+            return WarmOutcome::Transient(message);
+        }
         // Not `warm_failed`, which says that the warm was sent and the provider refused it.
         WarmError::Withheld(error) => return WarmOutcome::Transient(error.message),
     };
@@ -343,6 +345,7 @@ pub(crate) fn admission_refusal_outcome(
             SendOutcome::Transient(crate::serve::RUN_ADMISSION_RETRY.into())
         }
         RunError::CatalogWithdrawn(refusal) => SendOutcome::CatalogWithdrawn(refusal),
+        RunError::BillingOwner(refusal) => SendOutcome::BillingOwner(refusal),
         RunError::SendIdReuse { differing } => SendOutcome::SendIdReuse { differing },
         RunError::VariantUnsupported(e) => SendOutcome::VariantUnsupported(e),
         RunError::ReasoningModeRefused(e) => SendOutcome::ReasoningModeRefused(e),

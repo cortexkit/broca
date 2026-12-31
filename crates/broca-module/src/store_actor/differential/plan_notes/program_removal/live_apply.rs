@@ -89,6 +89,7 @@ async fn refresh(commands: &mpsc::Sender<LineageCmd>, generation: u64, manifest:
             manifest: Box::new(manifest),
             refetch: Vec::new(),
             system_note: None,
+            model_change: Default::default(),
             reply,
         })
         .await

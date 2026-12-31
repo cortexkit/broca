@@ -69,7 +69,7 @@ impl Cut {
             Self::Progress => {
                 let mut called = false;
                 assert_eq!(
-                    stage_undo_from_service(
+                    receive_undo(
                         &rig.call(),
                         &mut |_| {
                             called = true;

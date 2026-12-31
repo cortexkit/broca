@@ -157,6 +157,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
 
         if let Refusal::Run(error) = &refusal {
+            if let Some(spending) =
+                queued_send_wait::SpendingRefusal::from_run(error, self.waits_for_spending_checks())
+            {
+                return self
+                    .settle_spending_refusal(submission, run_id, spending, now)
+                    .await;
+            }
+            if self
+                .spending_start_limit(submission)
+                .is_some_and(|at| now >= at)
+                && !matches!(error, RunError::AccountSelectionRefused(error) if error.spending_placement_changed())
+            {
+                return self.end_spending_wait(submission, run_id, None).await;
+            }
             let vault_refused = matches!(error, RunError::VaultReloadRefused(_));
             if vault_refused && may_record_vault_wait {
                 let end = match self.record_vault_wait(submission, now).await {

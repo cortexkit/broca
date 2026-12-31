@@ -239,6 +239,7 @@ where
         .any(|capability| capability == subc_protocol::scope::CAP_SCOPES_V1);
 
     let mut routes = Routes::new(daemon_scopes);
+    routes.scope_describer.clone_from(&services.scope_describer);
     #[cfg(test)]
     if let Some((declarations, timing)) = bind_payer {
         bind_payer::install_for_test(&mut routes, declarations, timing);
@@ -252,6 +253,7 @@ where
     routes.llm_tools = services.llm_tools.clone();
     let request_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_ROUTE_REQUESTS));
     let mut request_tasks = JoinSet::new();
+    let _stop_spending_waits = routes.drain.spending_waits.clone().drop_guard();
     if let Some(gate) = routes.gate.clone() {
         // The daemon's answers reach the gate through this loop, so it runs beside it. A refused
         // readiness ends the loop, and broca restarts.

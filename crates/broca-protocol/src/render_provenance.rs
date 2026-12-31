@@ -5,6 +5,25 @@
 pub struct RenderProvenance {
     messages: Vec<Option<u64>>,
     parts: Vec<PartSpan>,
+    media_cost: Option<RenderedMediaCost>,
+}
+
+/// Native media emitted into a provider request, excluding captions and omission notices.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderedMediaCost {
+    encoded_bytes: u64,
+    tokens: u64,
+}
+
+impl RenderedMediaCost {
+    pub fn record(&mut self, encoded_bytes: u64, tokens: u64) {
+        self.encoded_bytes = self.encoded_bytes.saturating_add(encoded_bytes);
+        self.tokens = self.tokens.saturating_add(tokens);
+    }
+
+    pub fn input_tokens(self, body_bytes: u64) -> u64 {
+        (body_bytes.saturating_sub(self.encoded_bytes) / 4).saturating_add(self.tokens)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -16,6 +35,22 @@ struct PartSpan {
 }
 
 impl RenderProvenance {
+    pub fn for_spend_estimate() -> Self {
+        Self {
+            media_cost: Some(RenderedMediaCost::default()),
+            ..Self::default()
+        }
+    }
+
+    pub fn media_cost(&self) -> Option<RenderedMediaCost> {
+        self.media_cost
+    }
+
+    pub fn set_media_cost(&mut self, cost: RenderedMediaCost) {
+        if self.media_cost.is_some() {
+            self.media_cost = Some(cost);
+        }
+    }
     /// Record a row actually emitted by the builder, including synthetic rows with no ordinal.
     pub fn record_message(&mut self, index: usize, ordinal: Option<u64>) {
         self.messages
@@ -85,6 +120,13 @@ impl RenderProvenance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spend_media_a_reference_adds_tokens_without_subtracting_encoded_bytes() {
+        let mut size = RenderedMediaCost::default();
+        size.record(0, 1_600);
+        assert_eq!(size.input_tokens(320), 1_680);
+    }
 
     #[test]
     fn merged_rows_keep_part_origins_without_inventing_a_message_identity() {

@@ -361,6 +361,7 @@ pub enum RunError {
     /// succeed: the session's scope has ended, or a stored part the run needs is damaged. A
     /// queued send therefore ends with this refusal at once instead of waiting.
     WaitingCantHelp(String),
+    BillingOwner(crate::payer_observation::PayerFailure),
     /// A client reused a deterministic send-id-derived run id for a DIFFERENT logical send.
     /// Retries must resend the same input and frozen per-run config; a new logical send needs a
     /// new send id.
@@ -560,6 +561,15 @@ pub struct AccountSelectionRefusal {
     pub class: ErrorClass,
 }
 
+impl AccountSelectionRefusal {
+    pub fn spending_placement_changed(&self) -> bool {
+        broca_protocol::error::spending_placement_changed(
+            &self.routing_code,
+            self.routing_detail.as_deref(),
+        )
+    }
+}
+
 impl RunError {
     /// Classify a failure that happened before the admission barrier. Permanent request/config
     /// failures cannot improve by retrying unchanged bytes; infrastructure and dependency
@@ -567,6 +577,7 @@ impl RunError {
     pub fn admission_error_class(&self) -> ErrorClass {
         match self {
             Self::Upload(error) => error.error_class(),
+            Self::BillingOwner(refusal) => refusal.class(),
             Self::Config(_)
             | Self::ProviderUrlUnresolved(_)
             | Self::ProviderNotSignedIn(_)
@@ -617,6 +628,7 @@ impl std::fmt::Display for RunError {
             RunError::MediaUnsupported(s) => write!(f, "{s}"),
             RunError::MediaTooLarge(_) => write!(f, "committed image exceeds a reported image limit"),
             RunError::Upload(error) => write!(f, "{error}"),
+            RunError::BillingOwner(refusal) => f.write_str(refusal.message()),
             RunError::Transient(s)
             | RunError::VaultReloadRefused(s)
             | RunError::WaitingCantHelp(s) => {

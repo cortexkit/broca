@@ -63,11 +63,11 @@ pub fn record_intent<'a, 'lock>(
     let live = StorageClass::Durable.store_root(evidence.root());
     let private = evidence.private_dir();
     if private.join(candidate.name()) != candidate.path()
-        || !candidate
-            .prepared()
-            .chats
-            .keys()
-            .eq(&journal.binding.addresses)
+        || !candidate.installed().iter().eq(journal
+            .binding
+            .addresses
+            .iter()
+            .filter(|addr| journal.binding.kept.binary_search(addr).is_err()))
     {
         return Err(DAMAGED);
     }
@@ -104,6 +104,8 @@ pub fn record_intent<'a, 'lock>(
         candidate: candidate.name().to_owned(),
         candidate_digest: digests.candidate_digest,
         old_digest: digests.old_digest,
+        closed_at_place: candidate.closed().to_vec(),
+        moved_at_place: super::closed::marks(evidence.root(), |_| true)?,
         floors,
         send_checkpoint: seal.clone(),
     };

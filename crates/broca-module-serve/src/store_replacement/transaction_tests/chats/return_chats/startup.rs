@@ -21,16 +21,18 @@ mod history;
 #[cfg(feature = "test-clock")]
 mod keeping;
 mod leaves;
+mod matches;
 mod preflight;
 mod receipts;
 mod retained;
 
 const DAMAGED: CheckError = CheckError::Refused(codes::HERE_UNREADABLE);
 
-fn keys(key: &DeploymentKey) -> PreparationKeys {
+pub(super) fn keys(key: &DeploymentKey) -> PreparationKeys {
     PreparationKeys {
         deployment: Arc::new(key.duplicate_for_worker()),
         status: KeyStatus::Settled,
+        absent: Default::default(),
     }
 }
 
@@ -43,13 +45,13 @@ async fn repeat(rig: &Rig) -> Result<UndoOutcome, CheckError> {
         "--json",
     ])
     .unwrap();
-    stage_undo_from_service(&call, &mut |_| Ok(()), async || {
+    receive_undo(&call, &mut |_| Ok(()), async || {
         Ok(decode(rig.reply(Phase::Undo)))
     })
     .await
 }
 
-fn folder(rig: &Rig, seal: &SendCheckpointSeal) -> PathBuf {
+pub(super) fn folder(rig: &Rig, seal: &SendCheckpointSeal) -> PathBuf {
     kept_return::folder(&rig.state, seal.exchange())
 }
 
@@ -66,7 +68,7 @@ fn record(rig: &Rig) -> Option<ReturnRecord> {
     }
 }
 
-fn pointer(rig: &Rig) -> SendCheckpointSeal {
+pub(super) fn pointer(rig: &Rig) -> SendCheckpointSeal {
     let lock = acquire(&rig.state).unwrap();
     Evidence::new(&lock, rig.run)
         .unwrap()
@@ -232,12 +234,34 @@ async fn startup_finishes_an_installed_return_before_forward_confirmation_or_ref
             assert_eq!(repeat(&rig).await, Ok(UndoOutcome::Staged));
             let before = record(&rig).unwrap();
             let undo_before = snapshot(&rig.undo);
-            let _never = no_service();
             let run = Attempt {
                 keys: Some(&|| Ok(keys(&key))),
                 ..Attempt::default()
             };
-            rig.start_return(&run, AT + 1).await.unwrap();
+            if refused {
+                fs::write(rig.progress(), b"progress owned by the interrupted restore").unwrap();
+                {
+                    let _stop = observe(|at, _| {
+                        assert_ne!(at, Boundary::Step(RESOLVE_SERVICE_FOLDER));
+                        assert_ne!(at, Boundary::Step(CONFIRM_RESTORE_STEP));
+                        if at == Boundary::Step("return restored marker removed") {
+                            Err(STOP)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    assert_eq!(rig.start_return(&run, AT + 1).await, Err(STOP));
+                }
+                assert!(!rig.marker().exists());
+                assert!(rig.refused().is_file());
+                assert!(rig.progress().is_file());
+                assert!(rig.sentinel().is_file());
+                let _never = no_service();
+                rig.start_return(&Attempt::default(), AT + 2).await.unwrap();
+            } else {
+                let _never = no_service();
+                rig.start_return(&run, AT + 1).await.unwrap();
+            }
             let kept = assert_completed(&rig, &before, AT + 1);
             assert_eq!(snapshot(&kept.join(DISPLACED)), live);
             assert_eq!(snapshot(&kept.join(ORIGINAL)), original);

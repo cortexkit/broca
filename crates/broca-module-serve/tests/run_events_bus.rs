@@ -334,7 +334,7 @@ async fn real_bus_send_state_notice_is_its_own_payload() {
             .get(async_nats::header::NATS_MESSAGE_ID)
             .unwrap()
             .as_str(),
-        notice.message_id()
+        notice.message_id("aft")
     );
     message.ack().await.unwrap();
     let retry = bus.publish(&event).await.unwrap();
@@ -342,6 +342,21 @@ async fn real_bus_send_state_notice_is_its_own_payload() {
         retry.duplicate(),
         "the same notice published again is a duplicate"
     );
+    // JetStream deduplicates across subjects on the same stream.
+    assert!(store
+        .record_send_states(&[("occipital".into(), notice.clone())], now_ms())
+        .unwrap());
+    let other = store.pending_bus_event().unwrap().unwrap();
+    assert_eq!(other.subject, notice.subject(&names, "occipital").unwrap());
+    assert_eq!(other.body, body);
+    let receipt = bus.publish(&other).await.unwrap();
+    assert!(
+        !receipt.duplicate(),
+        "a different sender needs its own notice"
+    );
+    store
+        .acknowledge_bus_event(&other, receipt, now_ms())
+        .unwrap();
     assert!(store.pending_bus_event().unwrap().is_none());
 }
 

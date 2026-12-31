@@ -148,6 +148,7 @@ fn payer_validity_record_transitions(cipher: Cipher) {
             Record::CancelRequest(CancelRequest {
                 run_id: "r".into(),
                 at: CancelPoint::Now,
+                reason: None,
             }),
             true,
             false,

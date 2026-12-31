@@ -21,6 +21,8 @@ use crate::record::{
 use crate::segment::Segment;
 use crate::session::{log_bind, Session, SessionError};
 
+mod media_tests;
+
 crate::message! {
     @fixture
     #[derive(Debug)]
@@ -122,6 +124,7 @@ fn saved(batch: &str, call: &str, key: &str, event: &str) -> HarnessHeldResult {
             refused: false,
         },
         hooked: None,
+        media: Vec::new(),
     }
 }
 
@@ -261,6 +264,7 @@ fn held_results_reopen_hot_and_sealed_and_survive_thaw_until_each_terminal() {
                     Record::CancelRequest(CancelRequest {
                         run_id: "r".into(),
                         at: CancelPoint::Now,
+                        reason: None,
                     }),
                 ],
                 true,

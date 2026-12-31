@@ -44,6 +44,12 @@ pub enum BillingEvent {
         ts_ms: Option<u64>,
         auth_selection: AuthSelection,
     },
+    /// Settings already resolved at a model transition in the stored ledger.
+    ModelSettings {
+        config: Box<RunConfig>,
+        admission_id: Option<String>,
+        ts_ms: u64,
+    },
     /// A step finished with `usage`, served as `fallback` says.
     StepFinished {
         step_id: StepId,

@@ -237,7 +237,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         self.queue_transformed(
             start,
-            broca_protocol::Delivery::Steer,
+            super::queued::QueueDelivery::Ordinary(broca_protocol::Delivery::Steer),
             prepared,
             selected_tier.as_deref(),
             staged,

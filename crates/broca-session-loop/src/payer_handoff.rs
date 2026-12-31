@@ -46,6 +46,14 @@ impl HandoffClaim for PayerClaim {
     }
 }
 
+const LOCAL_FAILURE: &str = "The payer check did not authorize this model send.";
+
+pub(crate) fn is_local_refusal(error: &ProviderError) -> bool {
+    error.provider_code.is_none()
+        && error.class == ErrorClass::Transient
+        && error.message == LOCAL_FAILURE
+}
+
 fn provider_error(refusal: PayerRefusal) -> ProviderError {
     let (class, code, message) = match refusal {
         PayerRefusal::OwnerChanged => (
@@ -68,10 +76,11 @@ fn provider_error(refusal: PayerRefusal) -> ProviderError {
             Some(SCOPE_ENDED),
             "The parent scope ended, so this model send was withheld.",
         ),
-        PayerRefusal::LocalFailure => (
+        PayerRefusal::LocalFailure => (ErrorClass::Transient, None, LOCAL_FAILURE),
+        PayerRefusal::NoUsableAnswer => (
             ErrorClass::Transient,
-            None,
-            "The payer check did not authorize this model send.",
+            Some("scope_parent_pending"),
+            "The payer could not be confirmed, so this model send was withheld.",
         ),
     };
     ProviderError {

@@ -330,6 +330,7 @@ async fn selected_unknown_feature_refuses_even_when_the_floor_names_it() {
         }
         let logs = chat.rig.class.join("logs");
         let logs_before = snapshot(&logs);
+        let (before, version_before) = chat.current();
         let (result, events) = chat.run().await;
         assert_eq!(result, Err(PrepareError::UnsupportedFormat));
         assert_eq!(
@@ -338,10 +339,7 @@ async fn selected_unknown_feature_refuses_even_when_the_floor_names_it() {
                 addr: chat.addr.clone()
             }]
         );
-        let (reopened, version) = chat.current();
-        assert!(version > to);
-        assert_eq!(reopened.features, selected.features);
-        assert_eq!(reopened.open_log, selected.open_log);
+        assert_eq!(chat.current(), (before, version_before));
         assert_eq!(snapshot(&logs), logs_before);
     }
 }
@@ -532,6 +530,7 @@ async fn a_cut_refuses_losing_a_saved_held_answer_even_with_the_freeze_intact() 
         call_key: "key".into(),
         event_id: "answer".into(),
         hooked: None,
+        media: Vec::new(),
         result: ToolResult {
             tool_call_id,
             output: ToolOutput::Parts { parts: vec![] },

@@ -27,6 +27,11 @@ pub(crate) use resolved_route::text_form;
 pub(crate) const WRITE_TOOL_RESTORATIONS: bool = false;
 
 pub(crate) fn declare_baseline(baseline: &mut broca_wire::BaselineWire, declared: bool) {
+    if crate::model_change::changes_model_in_a_run() {
+        baseline
+            .session_capabilities
+            .insert("mid_run_model".into(), serde_json::Value::Bool(true));
+    }
     if declared {
         baseline.session_capabilities.insert(
             cortexkit_role_llm_runner::capabilities::session::MID_RUN_APPLY.into(),

@@ -1172,6 +1172,12 @@ pub(crate) struct StartBy<'a> {
     pub account_allows: Option<&'a mut (dyn FnMut(u64) -> bool + Send + Sync)>,
     pub bind: &'a BindIdentity,
     pub queued_start: Option<Arc<dyn QueuedStartCheck>>,
+    pub selected: Option<&'a mut SelectedStart>,
+}
+
+pub(crate) struct SelectedStart {
+    pub model: cortexkit_role_llm_runner::head_selection::PlanModel,
+    pub changed: bool,
 }
 
 impl<B: SessionBackend> RunAppends<'_, B> {
@@ -1264,6 +1270,21 @@ impl<B: SessionBackend> RunAppends<'_, B> {
             .iter()
             .filter(|p| p.submission_id == by.submission);
         let pending = queue.next().ok_or(SessionError::StartedTooLate)?;
+        if let Some(selected) = &mut by.selected {
+            let current = broca_session_loop::plan::selection(ops, self.parts)
+                .map_err(|_| SessionError::StartedTooLate)?;
+            selected.changed |= !cortexkit_role_llm_runner::selected_turn::selection_matches(
+                &selected.model,
+                current.as_ref(),
+            );
+            if selected.changed
+                || pending.selected_turn != Some(true)
+                || start.model.provider_module_id.as_str() != selected.model.provider
+                || start.model.model_id != selected.model.model
+            {
+                return Err(SessionError::StartedTooLate);
+            }
+        }
         let needs_account_check =
             pending.wait_for_account == Some(true) || by.queued_start.is_some();
         let grant_end = if needs_account_check {

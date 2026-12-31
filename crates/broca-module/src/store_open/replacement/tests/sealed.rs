@@ -433,7 +433,7 @@ async fn exact_reopen_reports_a_missing_key_and_rejects_a_new_incarnation() {
     let continued = referring(&rig, "continuing", local_part(&source.part), moved()).await;
     let mut addresses = [source.addr.clone(), continued];
     addresses.sort();
-    let heads = check_heads(&rig.class, &addresses, &key, &mut |_| {
+    let heads = check_heads(&rig.class, &addresses, &key, true, &mut |_| {
         Ok::<_, Infallible>(())
     })
     .unwrap();
@@ -442,11 +442,11 @@ async fn exact_reopen_reports_a_missing_key_and_rejects_a_new_incarnation() {
     let before = snapshot(&rig.root);
     let exact = async |_: SealedPart<LocalBackend>| Ok(());
     assert_eq!(
-        earlier::open_each(&rig.class, &heads, &plain(), exact).await,
+        earlier::open_each(&rig.class, &heads, &plain(), false, exact).await,
         Err(PrepareError::MissingKey)
     );
     assert_eq!(
-        earlier::open_each(&rig.class, &heads, &key, exact).await,
+        earlier::open_each(&rig.class, &heads, &key, false, exact).await,
         Ok(HashSet::from([source.addr.clone()]))
     );
     assert_eq!(snapshot(&rig.root), before);
@@ -455,7 +455,7 @@ async fn exact_reopen_reports_a_missing_key_and_rejects_a_new_incarnation() {
     });
     let before = snapshot(&rig.root);
     assert_eq!(
-        earlier::open_each(&rig.class, &heads, &key, exact).await,
+        earlier::open_each(&rig.class, &heads, &key, false, exact).await,
         Err(PrepareError::UnrestorableChat)
     );
     assert_eq!(snapshot(&rig.root), before);

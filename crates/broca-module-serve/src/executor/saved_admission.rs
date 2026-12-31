@@ -79,6 +79,45 @@ fn unusable() -> (bool, Option<Saved>) {
     (true, Some(Saved::Unusable))
 }
 
+/// A failed first send may have retired the old admission with it. Replay the
+/// exact saved return question, never a reconstructed continuation of that id.
+pub(super) fn model_readmission(run: &Run, prior: Option<&PriorRunView>) -> Option<Saved> {
+    let change = run.pending_model_readmission()?;
+    let read = || {
+        let start = run.start.as_ref()?;
+        let config = &prior?.config;
+        let render = &config.frozen_render_config;
+        let question = change
+            .validated_question(render.get("wire_mode").is_some_and(Value::is_string))
+            .ok()??;
+        let started_scope = start
+            .scope
+            .as_ref()
+            .map(|scope| serde_json::from_value(scope.clone()))
+            .transpose()
+            .ok()?;
+        if question.scope != started_scope
+            || question.model != config.model.model_id
+            || (question.provider != config.model.provider_module_id
+                && question.provider != config.billed_provider())
+            || question
+                .admission
+                .params
+                .service_tier
+                .as_deref()
+                .is_some_and(|tier| tier != broca_protocol::frozen_service_tier(render))
+        {
+            return None;
+        }
+        Some(Saved::Ready(Box::new(SavedRecheck {
+            admission: question.admission,
+            started_scope: Ok(started_scope),
+            provider_call_started: run.provider_call_started,
+        })))
+    };
+    Some(read().unwrap_or(Saved::Unusable))
+}
+
 fn from_pause(
     pause: &Pause,
     run: Option<&Run>,
@@ -160,9 +199,8 @@ fn same_scope(started: &Result<Option<SessionScope>, ()>, current: Option<&Sessi
 }
 
 impl LiveLoopExecutor {
-    /// Asks routing the saved admission again. `NotApplicable` (and any error) keeps the run
-    /// waiting: unusable evidence, a missing or changed scope, or a scope without its own route
-    /// never reach routing over another route.
+    /// Ask routing the saved admission again. A changed spending placement ends the turn;
+    /// unusable evidence or a scope without its own route still leaves the turn waiting.
     pub(super) async fn replay_saved(
         &self,
         req: &broca_core::RunRequest,

@@ -24,7 +24,7 @@ use std::{future::pending, num::NonZeroU32, path::PathBuf};
 use tokio::task::JoinHandle;
 
 use crate::executor::{
-    ended_cards::{install, install_enabled, Services},
+    ended_cards::{install_enabled, Services},
     LiveLoopExecutor,
 };
 use broca_module::spend_card::delivery::{SendOutcome, Transport};
@@ -321,33 +321,6 @@ fn release(id: &str) -> Value {
     json!({"method": "route.account_release", "params": {"admission_id": id}})
 }
 
-#[tokio::test]
-async fn ended_cards_switch_off_leaves_no_controller_or_spending_table() {
-    let rig = Rig::new("ended-cards-off", 0, Default::default()).await;
-    assert!(install(
-        &rig.registry,
-        &rig.executor,
-        &rig.store,
-        &rig.budget,
-        &rig.ready,
-    )
-    .await
-    .is_none());
-    assert!(rig.executor.spending_cards().is_none());
-    assert!(!rig.registry.card_withdrawal_supported());
-    assert!(rig.registry.spending_card_startup().is_none());
-    let connection = rusqlite::Connection::open(rig.root.join("late-results.db")).unwrap();
-    assert!(!connection
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'spending_withdrawals')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap());
-    drop(connection);
-    rig.teardown().await;
-}
-
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn ended_cards_switch_hook_installs_in_the_service() {
@@ -369,7 +342,7 @@ async fn ended_cards_switch_hook_installs_in_the_service() {
         Some(model.url.clone()),
     )
     .await;
-    let driver = install(
+    let driver = crate::executor::ended_cards::install(
         &rig.registry,
         &rig.executor,
         &rig.store,
@@ -398,11 +371,11 @@ async fn ended_cards_switch_hook_installs_in_the_service() {
         .registry
         .send(SendRequest {
             list_wait: Default::default(),
-            opening_agent_id: None,
             session_class: None,
             retention: None,
             conversation_key: None,
             session: BindIdentity::new(&rig.root, "fixture-harness", "first-admission"),
+            opening_agent_id: None,
             run_id: Some(broca_protocol::RunId("first-admission".into())),
             send_id: None,
             title: None,

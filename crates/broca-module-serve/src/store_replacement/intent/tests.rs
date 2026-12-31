@@ -154,6 +154,9 @@ impl Rig {
             undo: self.undo.clone(),
             resolved_undo: self.undo.canonicalize().unwrap(),
             addresses,
+            kept: Vec::new(),
+            replaced: Vec::new(),
+            reserved: Vec::new(),
             original_present: self.live().is_dir(),
         };
         let placement = Placement {
@@ -254,6 +257,7 @@ async fn prepare(lock: &StateRootLock, evidence: &Evidence<'_>) -> Candidate {
             ready(Ok(PreparationKeys {
                 deployment: Arc::new(plain()),
                 status: KeyStatus::Settled,
+                absent: Default::default(),
             }))
         },
         |_| Ok(()),

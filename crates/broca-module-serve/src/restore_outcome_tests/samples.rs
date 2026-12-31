@@ -89,10 +89,11 @@ impl Outcomes {
         }
     }
 
-    pub fn finish(self) {
+    /// Writes the recorded answers to `folder` below the samples folder and checks them.
+    pub fn finish(self, folder: &str) {
         // Write the evidence before checking the aggregate so one mismatch cannot hide another.
         if let Some(dir) = std::env::var_os("BROCA_RESTORE_OUTCOME_SAMPLES") {
-            let dir = PathBuf::from(dir);
+            let dir = PathBuf::from(dir).join(folder);
             fs::create_dir_all(&dir).expect("create outcome directory");
             let mut bytes = serde_json::to_vec_pretty(&self.exchanges).expect("encode outcomes");
             bytes.push(b'\n');
@@ -103,12 +104,12 @@ impl Outcomes {
             )
             .expect("write sample checksum");
         }
-        write_evidence("mismatches.json", &self.mismatches);
-        write_evidence("observations.json", &self.observations);
+        write_evidence(&format!("mismatches-{folder}.json"), &self.mismatches);
+        write_evidence(&format!("observations-{folder}.json"), &self.observations);
         self.assert_checks();
     }
 
-    pub fn assert_checks(&self) {
+    fn assert_checks(&self) {
         assert!(
             self.mismatches.is_empty(),
             "{} outcome mismatches:\n{}",

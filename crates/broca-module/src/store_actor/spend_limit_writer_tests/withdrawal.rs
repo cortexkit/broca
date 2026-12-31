@@ -305,7 +305,7 @@ async fn replacement_fixture(name: &str) -> (Fixture, Box<RunStart>, Value, Stri
     (fixture, start, saved["admission"].take(), current)
 }
 
-async fn marked_fixture(name: &str) -> (Fixture, String) {
+pub(super) async fn marked_fixture(name: &str) -> (Fixture, String) {
     let (mut fixture, mut start, admission, current) = replacement_fixture(name).await;
     let key = deployment();
     let setup_key = key.setup_key_for(key.new_sessions()).unwrap();

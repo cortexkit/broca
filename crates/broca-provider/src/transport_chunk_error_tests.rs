@@ -4,8 +4,15 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::instrument::WithSubscriber;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct ProviderWarnings(pub(super) Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+impl Default for ProviderWarnings {
+    fn default() -> Self {
+        broca_test_support::keep_log_interest();
+        Self(Arc::default())
+    }
+}
 
 impl tracing::Subscriber for ProviderWarnings {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {

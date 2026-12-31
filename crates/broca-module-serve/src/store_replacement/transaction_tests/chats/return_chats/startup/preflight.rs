@@ -6,14 +6,20 @@ use cortexkit_restore::answer::AnswerResult;
 use super::super::super::outgoing_fixture::{edit_head, UNSUPPORTED_RESIDENCES};
 use super::*;
 use crate::store_replacement::command::{
-    staged_answer, UNDO_DELETION, UNDO_MOVED, UNDO_NEWER_RESTORE,
+    receive_with, UNDO_DELETION, UNDO_MOVED, UNDO_NEWER_RESTORE,
 };
 
 async fn answer(store: &EditedStore, free: impl FnOnce(&Path) -> io::Result<u64>) -> Answer {
-    staged_answer(
+    receive_with(
         &store.call(),
+        None,
+        AT,
         &mut |_| Ok(()),
-        async || Ok(store.answer()),
+        async { Ok(()) },
+        async |_, run| {
+            assert_eq!(run, store.rig.run);
+            Ok(store.answer())
+        },
         free,
     )
     .await
@@ -46,6 +52,8 @@ async fn assert_refusal_preserves_classes(
     let rig = &store.rig;
     let before = [snapshot(&rig.state), snapshot(&rig.undo)];
     let refusal = answer(store, free).await;
+    assert_eq!(refusal.result, AnswerResult::Refused);
+    assert!(!refusal.extra.contains_key("pending_start"));
     assert_eq!([snapshot(&rig.state), snapshot(&rig.undo)], before);
     assert!(!rig.sentinel().exists());
     assert!(!rig.private().join(RETURN_NAME).exists());
@@ -201,6 +209,10 @@ async fn staging_reports_both_byte_counts_and_only_reserves_the_original_once() 
     })
     .await;
     assert_eq!(room.code, "no_room");
+    assert_eq!(
+        room.sentence,
+        "There is not enough space to undo the chat restore."
+    );
     assert_eq!(room.extra["values"]["needs_bytes"], total);
     assert_eq!(room.extra["values"]["free_bytes"], total - 1);
     staged(answer(&store, |_| Ok(total)).await);

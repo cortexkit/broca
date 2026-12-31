@@ -204,6 +204,13 @@ impl Provider for LiveAnthropicProvider {
         self.inner.request_len(opts)
     }
 
+    fn media_input_tokens(
+        &self,
+        opts: &CallOptions,
+    ) -> Option<Result<u64, Box<broca_protocol::ProviderError>>> {
+        self.inner.media_input_tokens(opts)
+    }
+
     fn output_limits(&self) -> Option<broca_core::output_reservation::OutputLimits> {
         self.inner.output_limits()
     }

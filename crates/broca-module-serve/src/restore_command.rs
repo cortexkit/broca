@@ -50,9 +50,10 @@ fn progress(status: &ProgressStatus) -> io::Result<()> {
     out.flush()
 }
 
-pub(super) async fn run(call: &Call) -> ExitCode {
-    let result = command::receive(
+pub(super) async fn run(call: &Call, since_ms: Option<u64>) -> ExitCode {
+    let result = command::receive_with_since(
         call,
+        since_ms,
         Duration::from_secs(10),
         bus_events::now_ms(),
         &mut progress,

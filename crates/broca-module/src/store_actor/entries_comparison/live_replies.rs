@@ -92,6 +92,7 @@ async fn slow_side(ordered: bool) -> (Side, Arc<Notify>) {
     let side = Side {
         key: BindIdentity::new(dir.join("project"), "store-entries", "s1"),
         dir,
+        keep_storage: false,
         registry: LineageRegistry::new(Arc::new(opener)),
         gate: None,
         provider: broca_core::provider::StubProvider::new(Vec::new()),

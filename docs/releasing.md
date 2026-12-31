@@ -162,7 +162,7 @@ finished ZIP. Third-party components that Cargo does not know about are listed i
 The release also has the exact tagged `release-manifest.json` with `requires_core`,
 `windows` status, `stores` and `formats`, and `module-broca.md`: the tagged `docs/module/broca.md`, the
 Model Runner's page for the public documentation site
-(<https://docs.cortexkit.io/broca/>). The page has a sibling
+(<https://docs.cortexkit.io/modules/broca/>). The page has a sibling
 `module-broca.md.sha256` in the same `shasum -a 256` format as the archives. The build
 runs each Windows executable with `--version` and checks that it reports the expected
 release version, just as on other platforms. Separately, both the local preflight and
@@ -203,7 +203,7 @@ title is `Model Runner (Broca) X.Y.Z` (the heading of `docs/module/broca.md`,
 `(Broca)`, and the version without `v`). The text is the shared CortexKit wording: the
 first sentence of `docs/module/broca.md`, the install/upgrade note, the minimum
 required core version from `release-manifest.json`'s `requires_core`, and a link to
-<https://docs.cortexkit.io/broca/>. From the second public release on it ends with a
+<https://docs.cortexkit.io/modules/broca/>. From the second public release on it ends with a
 `What's new` section holding `.cortexkit/release-notes/vX.Y.Z.md` (a leading `# `
 heading is left out), never a list of commits; the first public release has no
 `What's new` section. `verify-assets` downloads the packages of that rehearsal and
@@ -216,7 +216,7 @@ for macOS `ck-broca`, or the executable and notices for a plain program. The `pu
 job downloads `verified-inventory` and the
 `release-text` artifact and, before making the draft public, rechecks that the draft's
 asset IDs and tag commit are unchanged, that the draft's title and text on GitHub still
-match `title.txt` and `text.md`, and that <https://docs.cortexkit.io/broca/> answers
+match `title.txt` and `text.md`, and that <https://docs.cortexkit.io/modules/broca/> answers
 HTTP 200. The docs check runs only when publishing, not at draft creation, in a
 rehearsal or in a dry run, so a dead docs link leaves the draft unpublished. Failed
 asset checks, changed draft text or a dead docs link leave only a draft; a

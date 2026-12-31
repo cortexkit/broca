@@ -67,6 +67,11 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     };
     let mut request = RequestFacts::of(&opts, floor);
     request.removed_reasoning = routing.removed.to_vec();
+    if writer.records_model_request_facts() {
+        request.model_change = Some(broca_core::model_change::ModelRequestFacts::from_prompt(
+            &opts,
+        ));
+    }
     let context = AttemptContext {
         requested_ttl_ms,
         account_limit_pause,

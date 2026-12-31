@@ -1,6 +1,6 @@
 //! The post-tool hooks of a late result that no running batch takes: one that is saved while its
-//! chat is frozen, and the final result of a call that was handed back, which reaches the chat as a
-//! notice. A batch that waits for a late result asks the hooks itself.
+//! chat is held or frozen, and the final result of a call that was handed back, which reaches the
+//! chat as a notice. A batch that waits for a late result asks the hooks itself.
 
 use std::sync::Arc;
 
@@ -45,6 +45,15 @@ impl LateHooks {
     /// `result` through the hooks and the cut. An error when the actor closes meanwhile: the
     /// provider still has the entry and serves it again.
     pub(super) async fn settle(self, mut result: UncutResult) -> Result<SettledResult, String> {
+        if self.subscribed() && result.is_for_hooks() {
+            // A notice or a freeze-only save has no capture of its own.
+            result.enforce_provenance(&[]);
+        }
+        self.settle_checked(result).await
+    }
+
+    /// Process a held answer whose media provenance was already checked for its call.
+    pub(super) async fn settle_checked(self, result: UncutResult) -> Result<SettledResult, String> {
         let call = PostToolCall {
             run_id: &self.run_id,
             step_id: self.step_id,
@@ -55,8 +64,6 @@ impl LateHooks {
         if !self.subscribed() || !result.is_for_hooks() {
             return Ok(result.settle(None, saver, call).await);
         }
-        // A late result's media were never captured for this chat, so none of them may be named.
-        result.enforce_provenance(&[]);
         let runtime = self.runtime();
         tokio::select! {
             biased;
@@ -70,6 +77,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// The hooks of the call dispatched under `call_key`: those the chat's latest run has, called
     /// under the plan that was in force at the call's step.
     pub(super) async fn late_hooks(&self, call_key: &str) -> Result<LateHooks, String> {
+        self.late_hooks_for(call_key, None).await
+    }
+
+    pub(super) async fn late_hooks_for(
+        &self,
+        call_key: &str,
+        batch: Option<&broca_core::tool_plane::BatchCtx>,
+    ) -> Result<LateHooks, String> {
         use broca_session_loop::plan;
         let intent = Writer::tool_intent(&self.session, call_key)
             .await
@@ -110,7 +125,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         Ok(LateHooks {
             bind: self.key.clone(),
-            scope: self.ownership()?.scope,
+            scope: match batch {
+                Some(batch) => batch.scope.clone(),
+                None => self.ownership()?.scope,
+            },
             hooks: plan.zip(plane),
             run_id: intent.run_id,
             step_id,

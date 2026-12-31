@@ -57,6 +57,7 @@ pub(super) async fn accept_templates(
             1,
             Vec::new(),
             None,
+            Default::default(),
         )
         .await
         .unwrap();

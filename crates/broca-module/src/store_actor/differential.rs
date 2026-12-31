@@ -1555,6 +1555,8 @@ mod keep_warm;
 mod media;
 mod media_ready;
 mod media_render;
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+mod model_choice;
 mod one_shot;
 mod ordered;
 mod pauses;
@@ -1674,6 +1676,59 @@ async fn an_ordered_send_queued_behind_a_run_keeps_its_submission_id_on_both_sto
         }
         assert!(module.registry.stop_and_seal().await);
     }
+}
+
+/// Answered as waiting although no turn runs, here because the module is about to restart, a message
+/// without an id of its own keeps the one that its sender was told.
+#[tokio::test]
+async fn an_unkeyed_send_held_by_a_restart_keeps_the_id_it_was_answered_with() {
+    let module = module(hello()).await;
+    let mut first = request("the turn before");
+    from_core(&mut first);
+    let outcome = module.send_request("before", first, None).await;
+    assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+    module.closed().await;
+    module.registry.begin_accepting_drain(u64::MAX);
+
+    let mut held = request("held by the restart");
+    from_core(&mut held);
+    held.tools = None;
+    held.policy_allowed = Default::default();
+    let outcome = module
+        .registry
+        .route_submission(
+            &module.key,
+            crate::session_cmd::ActorSend {
+                opening_agent_id: None,
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("held".into())),
+                request: Box::new(held),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: Some(Box::new(
+                    serde_json::from_value(serde_json::json!({"modes": ["idle_start"]})).unwrap(),
+                )),
+            },
+        )
+        .await
+        .unwrap();
+    let SendOutcome::Pending { submission_id, .. } = outcome else {
+        panic!("a send that a restart holds waits: {outcome:?}")
+    };
+    assert!(module.registry.stop_and_seal().await);
+    let session = module.load().await;
+    let [waiting] = session.operations.queue.as_slice() else {
+        panic!("one send waits: {:?}", session.operations.queue)
+    };
+    assert_eq!(waiting.send_id.as_ref(), Some(&submission_id.0));
 }
 
 #[tokio::test]

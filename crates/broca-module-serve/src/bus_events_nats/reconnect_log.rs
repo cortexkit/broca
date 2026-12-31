@@ -272,6 +272,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn broker_restart_logs_one_warning_and_one_recovery() {
         let capture = Capture::default();
+        broca_test_support::keep_log_interest();
         let _subscriber =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let log = Arc::new(ReconnectLog::default());
@@ -303,6 +304,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_login_that_ran_out_is_logged_only_when_the_new_one_fails() {
         let capture = Capture::default();
+        broca_test_support::keep_log_interest();
         let _subscriber =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let log = Arc::new(ReconnectLog::default());
@@ -342,6 +344,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn broker_dial_failure_keeps_the_outage_across_redials_and_reports_auth() {
         let capture = Capture::default();
+        broca_test_support::keep_log_interest();
         let _subscriber =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
         let log = Arc::new(ReconnectLog::default());

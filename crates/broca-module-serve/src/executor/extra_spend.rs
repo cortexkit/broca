@@ -7,7 +7,10 @@ use broca_protocol::spend_budget::{
     CardPolicy, Kind, UnpricedVerdictRequest, Verdict, VerdictRequest,
 };
 use broca_protocol::{BindIdentity, SessionScope};
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, Reservation};
+use broca_session_loop::spend_limit::{
+    check_call, BudgetOwner, BudgetReply, CallQuestion, CallSpendContext, Question, Reservation,
+    SpendUnavailable,
+};
 use tokio::time::Instant;
 
 impl super::LiveLoopExecutor {
@@ -39,10 +42,11 @@ impl super::LiveLoopExecutor {
 pub(super) enum Blocked {
     Limit,
     Unavailable,
+    Check(SpendUnavailable),
 }
 
-/// Ask once without prompting the person for approval: neither request can wait for an answer
-/// from them. An unknown price must not be sent as zero, which would only look up a hold.
+/// A side question or cache warm can't wait for a person to approve it. Only a known zero
+/// cost can skip the check; an unknown price needs an unpriced question.
 pub(super) async fn reserve(
     owner: &Arc<dyn BudgetOwner>,
     session: &BindIdentity,
@@ -50,9 +54,52 @@ pub(super) async fn reserve(
     request_id: String,
     credential: &str,
     estimate: Option<u64>,
+    refresh: bool,
 ) -> Result<Reservation, Blocked> {
     if estimate == Some(0) {
         return Ok(Reservation::without_hold(request_id));
+    }
+    if owner.writes_spend_checks() {
+        let question = match estimate {
+            Some(nanos) => CallQuestion::Priced(
+                VerdictRequest::new(&request_id, Kind::Model, nanos)
+                    .with_credential_id(credential)
+                    .with_card(CardPolicy::Never),
+            ),
+            None => CallQuestion::Unpriced(
+                UnpricedVerdictRequest::new(&request_id, Kind::Model)
+                    .with_credential_id(credential)
+                    .with_card(CardPolicy::Never),
+            ),
+        };
+        let context = if refresh {
+            CallSpendContext::default()
+        } else {
+            CallSpendContext::current()
+        };
+        let Some((answer, issuer)) = check_call(
+            owner.as_ref(),
+            Some((session, scope)),
+            question,
+            &context,
+            refresh,
+        )
+        .await
+        .map_err(Blocked::Check)?
+        else {
+            return Ok(Reservation::without_hold(request_id));
+        };
+        return match *answer {
+            Verdict::Allow { hold_id, .. } => Ok(Reservation::at(
+                owner.clone(),
+                session.clone(),
+                request_id,
+                hold_id,
+                Some(&issuer),
+            )),
+            Verdict::Refuse { .. } | Verdict::Pending { .. } => Err(Blocked::Limit),
+            _ => Err(Blocked::Check(SpendUnavailable::unconfirmed_placement())),
+        };
     }
     let deadline = Instant::now() + owner.bound();
     let ask = async {

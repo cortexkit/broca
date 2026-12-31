@@ -51,7 +51,13 @@ async fn data_reaches_the_hook_on_every_path_and_the_chat_on_none() {
         };
         let noticed = masked
             .delivery
-            .notice(&registration, &call, &late_entry(&registration.call_key))
+            .notice(
+                &registration,
+                &call,
+                crate::late_results_puller::LateAnswer::Matched(&late_entry(
+                    &registration.call_key,
+                )),
+            )
             .await;
         assert!(matches!(noticed, Ok(NoticeOutcome::Delivered)));
         holds_no_data(&masked, "the run is over").await;

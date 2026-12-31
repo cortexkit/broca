@@ -78,6 +78,7 @@ async fn ordinary_place_preparation_only_requests_incoming_keys_and_leaves_no_ch
             ready(Ok(PreparationKeys {
                 deployment: Arc::new(incoming_key()),
                 status: KeyStatus::Settled,
+                absent: Default::default(),
             }))
         },
         |_| Ok(()),

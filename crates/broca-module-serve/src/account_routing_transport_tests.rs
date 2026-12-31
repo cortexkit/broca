@@ -141,7 +141,11 @@ impl RoutingDaemon {
                             };
                             assert_eq!(
                                 consumer_capabilities,
-                                Some(vec!["open-spend-limit/v1".into()])
+                                Some(vec![
+                                    "open-spend-limit/v1".into(),
+                                    "account-final-on-resume/v1".into(),
+                                    "spend-check-wait/v1".into(),
+                                ])
                             );
                             let subc_protocol::RouteTarget::ManagementSurface { module_id } =
                                 target

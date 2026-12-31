@@ -165,6 +165,7 @@ impl SendStart {
         list: &AdmissionList,
         routing: Option<&RoutingClient>,
         writer: &ActorWriter,
+        selected_turn: bool,
         result: &mut Result<broca_session_loop::Finished, StoreRunError>,
     ) {
         let Err(error) = result else { return };
@@ -178,7 +179,15 @@ impl SendStart {
         }
         // A failed append can leave the writer's view of the session behind the durable log. Only a
         // pre-start refusal establishes that neither a run nor a pause took the question.
-        let routing = routing.filter(|_| matches!(error, StoreRunError::Admission(_)));
+        let refused_by_writer = selected_turn
+            && matches!(
+                error,
+                StoreRunError::Loop(broca_session_loop::LoopError::Session(
+                    broca_session_store::session::SessionError::StartedTooLate,
+                )),
+            );
+        let routing =
+            routing.filter(|_| refused_by_writer || matches!(error, StoreRunError::Admission(_)));
         if let Some(answer) = self.refused(list, routing).await {
             *result = Err(StoreRunError::Admission(answer));
         }

@@ -2,6 +2,8 @@ use super::*;
 use broca_wire::agent_data::refs::Ref;
 use serde_json::json;
 
+mod folder_retirement;
+
 const CUT: &str = "0123456789abcdef0123456789abcdef";
 
 struct NoActors(Arc<crate::store_open::StoreSlot>);

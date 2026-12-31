@@ -2,10 +2,9 @@
 //! it is appended.
 //!
 //! The tool plane captures each media part as its result arrives ([`MediaCapture`]). The bytes
-//! stay here, validated, until the loop appends the call's `ToolReply`; that append stores them
-//! as the session's own objects, durable before the record (design 11.1, I8). Only bytes a
-//! result still names when it's appended are stored: a part the provenance check replaced with
-//! a marker was never captured for its call, so nothing is held for it.
+//! stay here, validated, until the call's reply or saved answer is appended. That append stores
+//! them as the session's own objects, durable before the record. Only media parts that survive
+//! provenance checks, hooks and the output cut are stored.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -75,24 +74,32 @@ impl PendingMedia {
         let held = self.held.lock().expect("pending media lock");
         let (mut media, mut calls) = (Vec::new(), Vec::new());
         for (index, record) in records.iter().enumerate() {
-            let Record::ToolReply(reply) = record else {
-                continue;
+            let (batch, result, stored) = match record {
+                Record::ToolReply(reply) => {
+                    let Some(batch) = &reply.batch_id else {
+                        continue;
+                    };
+                    (batch, &reply.result, &reply.media)
+                }
+                Record::HarnessHeldResult(saved) => (&saved.batch_id, &saved.result, &saved.media),
+                _ => continue,
             };
-            let Some(batch) = &reply.batch_id else {
-                continue;
-            };
-            let key = (BatchId(batch.clone()), reply.result.tool_call_id.clone());
+            let key = (BatchId(batch.clone()), result.tool_call_id.clone());
             let Some(captured) = held.get(&key) else {
                 continue;
             };
             calls.push(key.clone());
-            let ToolOutput::Parts { parts } = &reply.result.output else {
+            let ToolOutput::Parts { parts } = &result.output else {
                 continue;
             };
             for (part, block) in parts.iter().enumerate() {
                 let ToolOutputPart::Media { media: reference } = block else {
                     continue;
                 };
+                // A reply replayed from a saved answer already names its objects.
+                if stored.iter().any(|object| object.part as usize == part) {
+                    continue;
+                }
                 if let Some((_, bytes)) = captured.iter().find(|(held, _)| held == reference) {
                     media.push(NewMedia {
                         record: index,

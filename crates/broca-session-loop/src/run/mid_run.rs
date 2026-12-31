@@ -35,6 +35,7 @@ pub fn tests_mid_run_refresh(
         .is_none_or(|origin| !matches!(origin["kind"].as_str(), Some("fork" | "code_mode")));
     step > 1
         && ordinary_run
+        && !operations.model_wait_blocks_plan()
         && declared(operations)
         && operations
             .plan
@@ -104,11 +105,12 @@ pub(super) async fn announce_request_ready<W: Writer>(
 pub(super) fn waits_for_view(
     operations: &broca_session_store::fold::operations::Operations,
 ) -> bool {
-    operations
-        .plan
-        .as_ref()
-        .and_then(|plan| plan.pending.as_ref())
-        .is_some_and(|pending| pending.policy == broca_protocol::session_change::ON_NEXT_VIEW)
+    !operations.model_wait_blocks_plan()
+        && operations
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.pending.as_ref())
+            .is_some_and(|pending| pending.policy == broca_protocol::session_change::ON_NEXT_VIEW)
 }
 
 pub(super) async fn after_refreeze<W: Writer>(
@@ -389,7 +391,7 @@ pub(super) fn finish_applied_step(
 }
 
 /// A run's frozen choices, including any refreezes. Its input is already in the conversation.
-pub(super) fn frozen_admission(
+pub(crate) fn frozen_admission(
     run: &broca_session_store::fold::operations::Run,
     parts: &dyn Parts,
 ) -> Result<Admission, LoopError> {
@@ -414,6 +416,11 @@ pub(super) fn frozen_admission(
     if let Some(selection) = &run.refrozen_auth {
         admission.auth_selection = decode(Some(selection.clone()))?;
     }
+    start_config::set_model_placement(
+        &mut admission.auth_selection,
+        run.model_placement()
+            .map(|placement| placement.admission_id()),
+    );
     if run.structured_downgraded {
         downgrade_render_config(&mut admission.render_config);
     }

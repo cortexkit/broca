@@ -43,6 +43,7 @@ mod move_models;
 mod recorded_tier_reader;
 mod route_limits_rollback;
 mod scope_end;
+mod sealed_reports;
 mod settlement_identity;
 mod warm_budget_tests;
 
@@ -84,6 +85,8 @@ mod budget_request_samples;
 mod cold_spending_replay;
 #[path = "google_policy_tests.rs"]
 mod google_policy;
+#[path = "../linked_payer_integration.rs"]
+mod linked_payer_integration;
 #[path = "../saved_admission_tests.rs"]
 mod saved_admission;
 #[path = "../scoped_account_routing_tests.rs"]
@@ -1906,11 +1909,14 @@ fn only_an_answer_waiting_for_a_saved_reset_asks_again() {
     assert_eq!(held(serde_json::json!({}), Some(70_000)), None);
 
     let refused = |code: &str, waiting_for: &str| {
-        super::saved_reset::refusal::<()>(ContinueRefusal::new(
-            code,
-            serde_json::json!({"reason": "concurrency_full", "reset_at_ms": 70_000,
+        super::saved_reset::refusal::<()>(
+            ContinueRefusal::new(
+                code,
+                serde_json::json!({"reason": "concurrency_full", "reset_at_ms": 70_000,
                 "waiting_for": waiting_for}),
-        ))
+            ),
+            None,
+        )
     };
     let Answer::AskAgain {
         at_ms,

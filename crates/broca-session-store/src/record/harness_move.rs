@@ -1,6 +1,9 @@
-use broca_protocol::content::ToolResult;
+use std::collections::BTreeSet;
+
+use broca_protocol::content::{ToolOutput, ToolOutputPart, ToolResult};
 use broca_protocol::ids::ToolCallId;
 
+use super::MediaObject;
 use crate::codec::{DecodeError, DecodeErrorKind};
 
 crate::message! {
@@ -96,7 +99,7 @@ crate::message! {
 }
 
 crate::message! {
-    /// A late result saved for a frozen call, without placing a reply or settling the call.
+    /// A late result saved during a harness freeze or session hold, without settling the call.
     #[derive(Clone, PartialEq, serde::Serialize)]
     pub struct HarnessHeldResult {
         1 req run_id: String,
@@ -108,13 +111,14 @@ crate::message! {
         /// Only the store codec carries the payload; diagnostic record dumps do not.
         #[serde(skip_serializing)]
         7 req result: ToolResult,
-        /// Present when the call's tool has a post-tool hook and nothing is left for it to see:
-        /// `result` is what the hooks returned, cut to the model's limits, or the runner's own words
-        /// for a call that never ran, and settles the call as it is. Absent when no hook is
-        /// subscribed for the tool, for an unknown outcome, and on results that an older build
-        /// saved before asking the hooks.
+        /// Present when `result` is ready to place as-is on replay, without running post-tool hooks
+        /// or applying output limits again.
+        /// Absent for an unknown outcome and for results saved before post-tool processing.
         #[serde(skip_serializing_if = "Option::is_none")]
         8 opt [must] hooked: HookedHeldResult,
+        /// Private object locations for media in the settled result, published only by its reply.
+        #[serde(skip_serializing)]
+        9 rep [must] media: MediaObject,
     } => validate_held_result
 }
 
@@ -138,6 +142,28 @@ pub(crate) fn validate_held_result(saved: &HarnessHeldResult) -> Result<(), Deco
             "HarnessHeldResult.result",
             DecodeErrorKind::BadValue("result tool call id does not match the saved call"),
         ));
+    }
+    if saved.media.is_empty() {
+        return Ok(());
+    }
+    let invalid = |why| DecodeError::new("HarnessHeldResult.media", DecodeErrorKind::BadValue(why));
+    if saved.hooked.is_none() {
+        return Err(invalid("media requires a settled result"));
+    }
+    let ToolOutput::Parts { parts } = &saved.result.output else {
+        return Err(invalid("the pointer does not name a media part"));
+    };
+    let mut seen = BTreeSet::new();
+    for object in &saved.media {
+        if !matches!(
+            parts.get(object.part as usize),
+            Some(ToolOutputPart::Media { .. })
+        ) {
+            return Err(invalid("the pointer does not name a media part"));
+        }
+        if !seen.insert(object.part) {
+            return Err(invalid("more than one pointer names the same part"));
+        }
     }
     Ok(())
 }

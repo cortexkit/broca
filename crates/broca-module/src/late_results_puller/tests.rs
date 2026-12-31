@@ -12,6 +12,7 @@ use serde_json::json;
 /// One scripted feed: each pull answers the next reply and records what was asked.
 #[derive(Default)]
 struct ScriptedFeed {
+    confirmation: Mutex<Option<Result<Option<u64>, String>>>,
     replies: Mutex<Vec<FeedReply>>,
     pulls: Mutex<Vec<(Option<Cursor>, Option<u32>)>>,
     acks: Mutex<Vec<Cursor>>,
@@ -40,6 +41,18 @@ impl ScriptedFeed {
 
 #[async_trait]
 impl LateResultsFeed for ScriptedFeed {
+    async fn confirmed_later_epoch(
+        &self,
+        _: &broca_protocol::SessionScope,
+        _: &str,
+    ) -> Result<Option<u64>, String> {
+        self.confirmation
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected scope lookup")
+    }
+
     async fn pull(
         &self,
         _module: &str,
@@ -68,6 +81,7 @@ impl LateResultsFeed for ScriptedFeed {
 
 struct RecordedDelivery {
     delivered: Mutex<Vec<(String, String)>>,
+    unknown: Mutex<Vec<(String, String)>>,
     refuse: Mutex<Option<String>>,
     refuse_only: Mutex<Option<String>>,
     /// Each notice the stand-in delivered for a handed-back call: the call's key, the call,
@@ -81,6 +95,7 @@ impl Default for RecordedDelivery {
     fn default() -> Self {
         Self {
             delivered: Mutex::new(Vec::new()),
+            unknown: Mutex::new(Vec::new()),
             refuse: Mutex::new(None),
             refuse_only: Mutex::new(None),
             noticed: Mutex::new(Vec::new()),
@@ -95,8 +110,15 @@ impl HeldDelivery for RecordedDelivery {
         &self,
         registration: &LateResultRegistration,
         call: &YieldedCall,
-        entry: &LateEntry,
+        answer: LateAnswer<'_>,
     ) -> Result<NoticeOutcome, String> {
+        let LateAnswer::Matched(entry) = answer else {
+            self.unknown
+                .lock()
+                .unwrap()
+                .push((registration.call_key.clone(), answer.event_id().into()));
+            return Ok(NoticeOutcome::Delivered);
+        };
         self.noticed.lock().unwrap().push((
             registration.call_key.clone(),
             call.clone(),
@@ -108,12 +130,12 @@ impl HeldDelivery for RecordedDelivery {
         Ok(NoticeOutcome::Delivered)
     }
 
-    async fn deliver(
+    async fn deliver_outcome(
         &self,
         registration: &LateResultRegistration,
         _tool_call_id: &ToolCallId,
-        entry: &LateEntry,
-    ) -> Result<(), String> {
+        answer: LateAnswer<'_>,
+    ) -> Result<HeldDeliveryOutcome, String> {
         if let Some(reason) = self.refuse.lock().unwrap().clone() {
             if self
                 .refuse_only
@@ -125,11 +147,15 @@ impl HeldDelivery for RecordedDelivery {
                 return Err(reason);
             }
         }
-        self.delivered
+        let deliveries = match answer {
+            LateAnswer::Matched(_) => &self.delivered,
+            LateAnswer::ScopeMismatch { .. } => &self.unknown,
+        };
+        deliveries
             .lock()
             .unwrap()
-            .push((registration.call_key.clone(), entry.event_id.clone()));
-        Ok(())
+            .push((registration.call_key.clone(), answer.event_id().into()));
+        Ok(HeldDeliveryOutcome::Delivered)
     }
 }
 
@@ -1021,6 +1047,7 @@ async fn an_earlier_cancelled_episode_does_not_drop_a_later_runs_held_answer() {
         Record::CancelRequest(CancelRequest {
             run_id: "old".into(),
             at: CancelPoint::StepBoundary,
+            reason: None,
         }),
         outcome("old", "b", "a", CallOutcome::Interrupted),
         batch_end("old", "b"),
@@ -1063,6 +1090,7 @@ async fn a_cancel_in_the_dispatching_run_settles_its_held_answer_without_deliver
     records.push(Record::CancelRequest(CancelRequest {
         run_id: "run".into(),
         at: CancelPoint::StepBoundary,
+        reason: None,
     }));
     let rig = Rig::new(
         "same-cancel",
@@ -1096,6 +1124,7 @@ async fn cancel_now_in_a_frozen_chat_pins_the_held_answer_until_the_thaw() {
     records.push(Record::CancelRequest(CancelRequest {
         run_id: "run".into(),
         at: CancelPoint::Now,
+        reason: None,
     }));
     let rig = Rig::new(
         "frozen-cancel",
@@ -1404,7 +1433,7 @@ async fn a_restored_chats_held_answer_uses_the_dispatch_epoch_after_restart() {
 }
 
 #[tokio::test]
-async fn an_entry_whose_scope_differs_from_its_registration_is_a_no_op() {
+async fn an_entry_whose_scope_differs_closes_only_its_wait_as_unknown() {
     let call_key = "lineage:4";
     let bind = session("held");
     let mut registered = registration(call_key, "tools", &bind);
@@ -1434,6 +1463,10 @@ async fn an_entry_whose_scope_differs_from_its_registration_is_a_no_op() {
     )]);
     rig.intake.tick("tools").await.unwrap();
     assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+    assert_eq!(
+        *rig.delivery.unknown.lock().unwrap(),
+        vec![(call_key.into(), "ev-1".into())]
+    );
     assert_eq!(rig.feed.acks(), vec![cursor(1)]);
 }
 
@@ -3419,6 +3452,8 @@ mod closed_read_tests;
 mod ended_calls_tests;
 #[path = "rebuild_tests.rs"]
 mod rebuild_tests;
+#[path = "reply_scope_tests.rs"]
+mod reply_scope_tests;
 #[path = "withdrawal_tests.rs"]
 mod withdrawal_tests;
 

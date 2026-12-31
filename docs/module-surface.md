@@ -473,7 +473,7 @@ session.promote { send_id, request_id }
     | { outcome: "not_promoted", reason: "no_active_run" } (§11)
     Declared as `send_promote`. Another member, or a malformed one, refuses invalid_params naming it.
 
-run.cancel { run_id, at?: "now" | "step_boundary" } → "ack" | "not_active" (§13)
+run.cancel { run_id, at?: "now" | "step_boundary", reason?: string } → "ack" | "not_active" (§13)
 
 session.stop_all { request_id, run_id? }
     → { providers: [{ provider, outcome: "answered" | "no_answer" | "not_declared" | "unreachable",
@@ -1400,6 +1400,15 @@ arrives before that step's display frames. Its `rich_ui` sets, replaces, or clea
 for subsequent frames; replay from an earlier cursor serves the same event. Earlier messages
 keep their own stamps.
 
+The trial `mid_run_model` group is off in shipping builds. In a debug build with `test-hooks`,
+`BROCA_TEST_HOOKS_MID_RUN_MODEL_V1=1` enables `session.model_change_costs` and the owner refresh's
+`model_from` and `model_basis`. The preview uses the installed catalog and local request metadata;
+it doesn't ask a provider or routing service. A missing or stale basis means `next_run`, not refusal.
+The accepted selection appears on `session.head` immediately. While a following run still uses
+another selection, its head and status report `model_change`; a display-only `run_status` prompts
+subscribers to read the head again. The trial stores the choice but does not yet switch the running
+model, even when it reports `next_step`. Its pending tools and system text wait with the model.
+
 With `notice_yield`, the scope owner may mark its own or another module's plan sender
 `yields: true`. An unscoped session refuses the plan member, even if it is false.
 Only a marked, attested sender may send `yield: true`, and only with `"steer"` or a
@@ -2152,6 +2161,22 @@ records the results, and writes no further `StepStart` before `RunEnd{Cancelled}
 Discovery advertises `run_cancel.at: ["now", "step_boundary"]` under the existing `run_cancel`
 capability group. An unlisted or non-string `at` is refused as `invalid_params` naming `at`,
 with no writes. Both modes answer the JSON string `"ack"` or `"not_active"`.
+
+`reason`, when present, is a nonempty snake_case word; a malformed value is refused as
+`invalid_params` naming `reason`. It does not change admission, the cancel point or the reply.
+A later cancel can supply a missing reason, and omitting it never removes one already stored.
+`person_stopped` also tells a tool provider to close its approval: Broca sends `tool.withdraw`
+for calls with a `call_key` that are still running, before cutting their requests. It also
+withdraws unanswered held calls the run still waits on, including calls held as `running`.
+A call handed back to run in the background is not withdrawn. Broca stops without waiting for
+the provider's answer and retries an explicit refusal of `arguments.reason` once without that
+member. Recovery reads the reason from the session log. Other valid words are preserved and
+passed along on withdrawals Broca would have made without a reason.
+
+`session.stop_all` supplies `person_stopped` internally; its request still takes no `reason`.
+So does an interrupt from a plan sender marked `person: true`, if the stored message is neither
+a notice nor speaking for someone else. Scope endings, moves, retention and shutdown are not
+person stops.
 
 A boundary request is durable (a `CancelRequest` record) before `"ack"`. Duplicate boundary requests are idempotent; a later immediate request durably
 escalates it. Recovery never repeats a sent call or starts another model step: it completes
@@ -3007,6 +3032,15 @@ senders are admitted, with a sender limited to its own sends or the predecessor 
 its current `succeeds` grant. The reader member is stored inside the existing opaque plan and its refresh setup parts;
 plans omitting it keep their previous stored bytes.
 
+When linked billing is enabled, a session whose stored payer was linked has a restricted
+unscoped route if the service confirms that its own scope's parent has ended. The route
+names the original harness and session without a scope. Only the recorded child scope's
+owner, attested by the service, may use `run.result`, `session.send_status` and
+`session.release`. Existing parameters and release guards still apply. The route cannot
+start paid work; every other method, including `send.status`, is refused. The service
+check is made again on every bind. If it cannot confirm the ended link within one second,
+ordinary route rules apply.
+
 ## 16. Subscribe to a terminal run
 
 Terminal state does not special-case attach behavior. `from:"start"` or a historical cursor
@@ -3355,6 +3389,25 @@ For a scoped call, the expected answer names the owner, reference and epoch of t
 route, not necessarily the epoch at the start of the run. If that route reopens at a later
 epoch before the call leaves, broca syncs the new epoch for that call and its withdrawal
 before sending. Calls already sent keep their own epochs.
+
+When broca knows the epoch used for dispatch, the reply must match it exactly. An older
+registration, or one rebuilt from the chat, may have only the run's epoch. For that call
+broca accepts epochs from the recorded one through the latest one it can confirm for the
+same scope, inclusive.
+
+To confirm a later epoch, broca asks the daemon for the current identity of the scope
+(`scope.describe`). The answer must say `live` and match the owner, reference and any
+known run, flow and agent. An `ended` answer lacks those details. While broca cannot
+confirm the identity, the provider keeps the reply. If the owner has synced and the
+scope is absent, or no owner remains, the later reply cannot match.
+
+If the right provider sends a terminal reply to the registered receiving program for a
+waiting call, but the owner, scope reference or epoch does not match, broca ends the wait
+as `outcome_unknown`. The command may have run. Broca neither sends it again nor passes
+on the reply's content.
+If the model already received an interim result, that result stays and the final notice
+reports the unknown outcome. A `held` entry never ends a wait, and an answer already
+settled stays settled.
 
 Dispatch uses the run's frozen plan manifest and recorded transport overrides, never a live
 catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot beside the
@@ -3826,13 +3879,22 @@ On the chat's active branch in the Oh My Pi journal, a summary marked `fromExten
 `details.source: "magic-context"` does not replace the original messages during import.
 Resets and other compactions still limit the history. This does not change previous imports.
 
-A file import records its attested owner and scope but applies no plan. Its owner's first
-`session.send` must carry `plan` and passes ordinary plan admission, including compaction
-enrollment and model selection; an omitted plan is `invalid_params` naming `plan`. Another
-principal is refused `scope_owner_mismatch`. The imported history precedes that send's prompt.
-`session.install_view` may install the moved head's view before this send, but is refused once
-the session has run. No `session.adopt` is needed or served for this transition. OpenCode 1
-sources are single-session SQLite extracts made by `ck-import opencode1-extract`, not the live
+A file import records its attested owner and scope but applies no plan. The owner can apply
+the first plan after import with `session.adopt {send_id, plan}` when the runner declares
+`adopt_import`. This does not start a turn,
+change the imported messages or change where the session is stored. A sender the plan allows
+to start a turn can then send the first message. The plan must match any model and compaction
+preset selected at import. Repeating the adoption with the same ID and body returns the
+stored answer, even after a restart.
+
+Without an adoption, the owner's first `session.send` must carry `plan` and passes ordinary
+plan admission, including compaction enrollment and model selection. An omitted plan is
+`invalid_params` naming `plan`; another principal is refused `scope_owner_mismatch`.
+The imported history precedes the first send's prompt. Install a moved head's view with
+`session.install_view` before adoption or the first send; installation is refused once
+the session has run.
+
+OpenCode 1 sources are single-session SQLite extracts made by `ck-import opencode1-extract`, not the live
 host database; the source is digest-checked before reading and deleted only after durability.
 Both import list shapes carry `newest: {ordinal, mid, digest}`, all required: the exact last
 entry the import placed, including the digest `session.entries` serves. It is not the current
@@ -4071,6 +4133,13 @@ an import's id map or an enrollment's overlay written after the listing. A log r
 batch was being appended is stored cut in the middle of that batch, which loading treats as a
 torn tail. Normal loading never falls back: a session whose head names a file the store
 lacks is refused by name.
+
+Replacement restore of the whole computer is not advertised yet. In that restore, a chat whose
+storage key Credential Vault confirms is absent stays in inventory, but stays unreadable even if
+the key later returns. It cannot run, accept sends or pull late results. A locked or unreachable
+vault, a missing grant, or an older vault that cannot confirm absence does not authorize installing
+such a chat. Plain chats do not need a vault. Retention does not guess when an unreadable chat
+expires; Undo removes the copy that restore installed.
 
 To make such a session whole again, every head version is also kept as its own file,
 `heads/<addr>/v/<version>`, beside `heads/<addr>/head`, which is the only head loading

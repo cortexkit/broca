@@ -48,7 +48,9 @@ use broca_protocol::{BindIdentity, ToolCall, ToolCallId, ToolResult};
 use cortexkit_role_tool_provider::late_results::LateEntry;
 use tokio::sync::{oneshot, Notify};
 
-use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
+use crate::late_results_puller::{
+    HeldDelivery, HeldDeliveryOutcome, LateAnswer, NoticeOutcome, YieldedCall,
+};
 
 pub(crate) mod release;
 pub use release::{HeldReleaseTransport, HeldReleases};
@@ -96,6 +98,14 @@ pub struct HeldSlots {
 pub trait HeldWithdrawal: Send + Sync {
     /// Withdraws a held call that a cancel closed, once the run's records show it.
     async fn withdraw(&self, call: &ProviderHeldReply) -> Result<(), String>;
+
+    async fn live_withdrawal_finished(
+        &self,
+        _module: &str,
+        _call_key: &str,
+        _answer: Option<serde_json::Value>,
+    ) {
+    }
 
     /// Withdraws a held call that was closed because its run's scope ended. Returns once the
     /// withdrawal is kept as owed; the provider is asked meanwhile.
@@ -364,6 +374,19 @@ impl ProviderHeldLifecycle for HeldSlots {
         }
     }
 
+    async fn live_withdrawal_finished(
+        &self,
+        module: &str,
+        call_key: &str,
+        answer: Option<serde_json::Value>,
+    ) {
+        if let Some(withdrawals) = self.withdrawals.get() {
+            withdrawals
+                .live_withdrawal_finished(module, call_key, answer)
+                .await;
+        }
+    }
+
     async fn withdraw_after_scope_end(&self, call: &ProviderHeldReply) -> Result<(), String> {
         self.close_call_release(&call.module, &call.call_key);
         match self.withdrawals.get() {
@@ -584,6 +607,14 @@ pub fn notice_text(
     } else {
         format!("`{}`", call.tool_name)
     };
+    if matches!(&result.output, broca_protocol::ToolOutput::Error { code: Some(code), .. }
+        if code == cortexkit_role_llm_runner::errors::tool_result_reasons::OUTCOME_UNKNOWN)
+    {
+        return format!(
+            "The outcome of the {tool} call {} (key {call_key}) you got an interim result for is unknown.\n\n{}",
+            call.tool_call_id.0, result.output.model_text()
+        );
+    }
     let ended = if result.is_error {
         "failed"
     } else {
@@ -641,41 +672,43 @@ impl SlotDelivery {
             timeout: Self::DEFAULT_TIMEOUT,
         }
     }
+
+    fn result(&self, id: &ToolCallId, answer: LateAnswer<'_>) -> Option<UncutResult> {
+        match answer {
+            LateAnswer::Matched(entry) => (self.mapper)(id, entry),
+            LateAnswer::ScopeMismatch { .. } => Some(UncutResult::by_runner(
+                broca_core::tool_results::live_outcome_unknown_result(
+                    id,
+                    "the late reply did not match this chat",
+                ),
+            )),
+        }
+    }
 }
 
 #[async_trait]
 impl HeldDelivery for SlotDelivery {
-    async fn deliver(
-        &self,
-        registration: &LateResultRegistration,
-        tool_call_id: &ToolCallId,
-        entry: &LateEntry,
-    ) -> Result<(), String> {
-        self.deliver_outcome(registration, tool_call_id, entry)
-            .await
-            .map(drop)
-    }
-
     async fn deliver_outcome(
         &self,
         registration: &LateResultRegistration,
         tool_call_id: &ToolCallId,
-        entry: &LateEntry,
+        answer: LateAnswer<'_>,
     ) -> Result<HeldDeliveryOutcome, String> {
-        let result = (self.mapper)(tool_call_id, entry).map(|result| {
-            if registration.routed {
-                annotate_routed_late_result(entry.kind(), result)
-            } else {
-                result
-            }
-        });
+        let result = self
+            .result(tool_call_id, answer)
+            .map(|result| match answer {
+                LateAnswer::Matched(entry) if registration.routed => {
+                    annotate_routed_late_result(entry.kind(), result)
+                }
+                _ => result,
+            });
         let (synced, cancel) = match self
             .resumer
             .accept_late_result(HeldIntake {
                 slots: self.slots.clone(),
                 registration: registration.clone(),
                 tool_call_id: tool_call_id.clone(),
-                event_id: entry.event_id.clone(),
+                event_id: answer.event_id().to_owned(),
                 result,
             })
             .await?
@@ -700,10 +733,10 @@ impl HeldDelivery for SlotDelivery {
         &self,
         registration: &LateResultRegistration,
         call: &YieldedCall,
-        entry: &LateEntry,
+        answer: LateAnswer<'_>,
     ) -> Result<NoticeOutcome, String> {
-        let Some(result) = (self.mapper)(&call.tool_call_id, entry) else {
-            return Err(format!("a {} entry settles no call", entry.kind));
+        let Some(result) = self.result(&call.tool_call_id, answer) else {
+            return Err("the late entry does not settle a call".into());
         };
         let result = match self
             .resumer

@@ -1085,6 +1085,7 @@ async fn checked_dispatch_and_queued_answer_debug_withhold_private_values() {
         Reply::Grant(approval(A, AuthMethod::Oauth)),
     ] {
         let captured = Captured::default();
+        broca_test_support::keep_log_interest();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)

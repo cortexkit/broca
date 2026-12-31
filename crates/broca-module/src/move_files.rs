@@ -373,9 +373,7 @@ impl FileCutArtifacts {
         step: broca_wire::agent_data::step::Step,
     ) -> Result<(), ErrorBody> {
         let live = self.move_sidecar(plan);
-        if let Some(tombstone) = move_fence::read_json::<Tombstone>(&live.with_extension("moved"))
-            .map_err(unavailable)?
-        {
+        if let Some(tombstone) = self.move_tombstone(plan)? {
             return Err(match tombstone {
                 Tombstone::Moved(moved) => moved_source(plan, &moved.holder, &moved.cut_id),
                 Tombstone::Archived(archived) => {
@@ -397,6 +395,19 @@ impl FileCutArtifacts {
             Some(_) => Ok(()),
             None if required => Err(unavailable("cut has no owned freeze")),
             None => Ok(()),
+        }
+    }
+
+    fn move_tombstone(&self, plan: &PlannedSession) -> Result<Option<Tombstone>, ErrorBody> {
+        if let Some(runtime) = self.registry.store_runtime() {
+            runtime.move_tombstone(&plan.session).map_err(unavailable)
+        } else {
+            move_fence::read_moved(
+                &self.state_root,
+                &broca_core::session_addr(&plan.session),
+                None,
+            )
+            .map_err(unavailable)
         }
     }
 }
@@ -478,8 +489,13 @@ impl CutArtifacts for FileCutArtifacts {
             let live = self.move_sidecar(plan);
             let moving = move_fence::read_json::<Freeze>(&live.with_extension("moving"))
                 .map_err(unavailable)?;
-            let tombstone = move_fence::read_json::<Tombstone>(&live.with_extension("moved"))
-                .map_err(unavailable)?;
+            // An incoming move is checked against the sealed data. Older terminal marks at a
+            // headless address reserve it from ordinary creation, not from a confirmed move.
+            let tombstone = if matches!(op, Op::Import | Op::Activate) {
+                None
+            } else {
+                self.move_tombstone(plan)?
+            };
             let mut observation = MoveObservation {
                 kind: plan.kind,
                 reference: plan.reference.clone(),
@@ -639,6 +655,12 @@ impl CutArtifacts for FileCutArtifacts {
         // streams and staging are removed; applying it here as well would run it twice.
         if op == Op::Activate {
             self.activate_all(&cut_id, &locked.plans, request).await?;
+            // Activation leaves a staged copy of each setup file the store already had.
+            // Only remove these copies after every chat is on disk. A restart during
+            // cleanup can then verify the installed files and finish the same activation.
+            for plan in &locked.plans {
+                self.discard_staging(&cut_id, plan)?;
+            }
         } else if op != Op::Abort {
             for plan in &locked.plans {
                 self.store_apply(&cut_id, plan, op, request).await?;
@@ -709,14 +731,11 @@ impl CutArtifacts for FileCutArtifacts {
                 )
                 .map_err(unavailable)?;
             }
-            let staged = self.store_staged(&cut_id, plan);
-            if staged.exists() {
-                // Before the staging goes, so that an abort that stops here does it again.
-                if !plan.is_part() {
-                    self.take_back_address(&cut_id, plan);
-                }
-                std::fs::remove_dir_all(&staged).map_err(unavailable)?;
+            // Before the staging goes, so that an abort that stops here does it again.
+            if !plan.is_part() && self.store_staged(&cut_id, plan).exists() {
+                self.take_back_address(&cut_id, plan);
             }
+            self.discard_staging(&cut_id, plan)?;
             if plan.is_part() {
                 continue;
             }

@@ -23,8 +23,10 @@ fn routed_selection() -> Value {
 
 /// A previous run that started with `selection` on `provider`, and ended with `error` (none
 /// for a run that completed).
+#[derive(Clone)]
 struct Previous {
     provider: &'static str,
+    model: &'static str,
     selection: Option<Value>,
     run_choices: Option<Value>,
     error: Option<Value>,
@@ -34,6 +36,7 @@ impl Default for Previous {
     fn default() -> Self {
         Self {
             provider: "anthropic",
+            model: "fixture-model",
             selection: Some(routed_selection()),
             run_choices: None,
             error: None,
@@ -45,7 +48,7 @@ impl Previous {
     fn fold(&self) -> Run {
         let start = RunStart {
             run_id: "previous".into(),
-            model: broca_protocol::request::ModelHandle::new(self.provider, "fixture-model"),
+            model: broca_protocol::request::ModelHandle::new(self.provider, self.model),
             setup: Vec::new(),
             renderer_version: 1,
             submission_id: None,
@@ -150,7 +153,7 @@ fn inputs<'a>(
         inherited_conversation_key: None,
         static_credential,
         caller_named_account: send.pin.is_some(),
-        model: "claude-opus-5-5",
+        model: "fixture-model",
         session,
         send_id: Some("fixture-send"),
         run_id: "fresh-run",
@@ -286,6 +289,46 @@ fn a_completed_routed_run_on_a_listed_credential_is_reused() {
         view: "vault-view-1".into(),
     });
     assert!(decide(&previous, Some(&listing), &pinned).is_ok());
+}
+
+#[test]
+fn different_catalog_or_routing_model_declines_account_reuse() {
+    let listing = cache(Some("active"));
+    let mut previous = Previous::default();
+    assert!(decide(&previous, Some(&listing), &Send::default()).is_ok());
+    previous.model = "another-model";
+    assert_eq!(
+        declined(previous, Some(&listing), Send::default()),
+        "other_model"
+    );
+
+    let previous = Previous {
+        run_choices: Some(
+            json!({"config":{"account_route":{"provider":"anthropic","model":"pool-a"}}}),
+        ),
+        ..Previous::default()
+    };
+    let routed = |model| Send {
+        account_route: Some(broca_protocol::request::AccountRoute::new(
+            "anthropic",
+            model,
+        )),
+        ..Send::default()
+    };
+    assert!(decide(&previous, Some(&listing), &routed("pool-a")).is_ok());
+    // The same pool can hold several models of the catalog.
+    let other_model = Previous {
+        model: "another-model",
+        ..previous.clone()
+    };
+    assert_eq!(
+        declined(other_model, Some(&listing), routed("pool-a")),
+        "other_model"
+    );
+    assert_eq!(
+        declined(previous, Some(&listing), routed("pool-b")),
+        "other_model"
+    );
 }
 
 #[test]

@@ -9,14 +9,20 @@
 //! the move, so downgrading cannot resume a partly installed session. `.left` says that a session's
 //! chat runs in another session on this computer for good (see [`left`]). What a move does with such a
 //! session is a hold on its files (see [`hold`]).
+//! History-scoped tombstones need no separate minimum reader version: restore stays disabled until after a release that understands these names.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 mod fence_index;
 pub mod hold;
 pub mod left;
+mod moved;
 use crate::fs_ops as fs;
 pub use fence_index::{
     rebuild as rebuild_fence_index, rebuild_for_boot as rebuild_fence_index_for_boot,
+};
+pub use moved::{
+    carry_moved, has_moved, matching_moved, moved_name, moved_names, moved_path, read_moved,
+    remove_moved, MovedHistory,
 };
 use std::{
     io,
@@ -75,6 +81,69 @@ impl Tombstone {
                 archive: archived.archive.clone(),
             },
         }
+    }
+}
+
+fn fence_folder(state_root: &Path) -> PathBuf {
+    state_root.join("session-store-moves/fences")
+}
+
+pub fn moving_path(state_root: &Path, address: &str) -> PathBuf {
+    fence_folder(state_root).join(format!("{address}.moving"))
+}
+
+fn history_path(folder: &Path, address: &str, history: Option<&str>, kind: &str) -> PathBuf {
+    folder.join(match history {
+        Some(history) => format!("{address}.{history}.{kind}"),
+        None => format!("{address}.{kind}"),
+    })
+}
+
+fn is_history(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn fence_names(state_root: &Path, kind: &str) -> io::Result<Vec<(String, Option<String>)>> {
+    let entries = match fs::read_dir(fence_folder(state_root)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        if let Some((address, history)) = name.to_str().and_then(|name| fence_name(name, kind)) {
+            names.push((address.to_owned(), history.map(str::to_owned)));
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn fence_name<'a>(name: &'a str, kind: &str) -> Option<(&'a str, Option<&'a str>)> {
+    let (stem, suffix) = name.rsplit_once('.')?;
+    if suffix != kind {
+        return None;
+    }
+    let (address, history) = match stem.split_once('.') {
+        Some((addr, history)) if is_history(history) => (addr, Some(history)),
+        None => (stem, None),
+        _ => return None,
+    };
+    crate::part_names::is_address(address).then_some((address, history))
+}
+
+fn read_to_carry(source: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(source) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        // A non-file has no bytes to copy. Publish a mark that keeps the chat closed.
+        Err(_) if fs::metadata(source).is_ok_and(|entry| !entry.is_file()) => Ok(Some(Vec::new())),
+        // A transient read error must not turn into a permanent damaged mark.
+        Err(error) => Err(error),
     }
 }
 
@@ -378,7 +447,21 @@ pub fn freeze(
     sidecar: &Path,
     wanted: &Freeze,
 ) -> io::Result<Result<Freeze, MoveRefusal>> {
-    if let Some(tombstone) = read_json::<Tombstone>(&sidecar.with_extension("moved"))? {
+    freeze_history(state_root, sidecar, wanted, None)
+}
+
+pub fn freeze_history(
+    state_root: &Path,
+    sidecar: &Path,
+    wanted: &Freeze,
+    history: Option<MovedHistory<'_>>,
+) -> io::Result<Result<Freeze, MoveRefusal>> {
+    let path = moved::beside(sidecar, history.map(|history| history.identity));
+    if let Some(tombstone) = moved::read_at(
+        &path,
+        history.map(|history| history.identity),
+        history.map(|history| history.incarnation),
+    )? {
         return Ok(Err(tombstone.refusal()));
     }
     let path = sidecar.with_extension("moving");
@@ -430,7 +513,17 @@ pub fn release(
     cut_id: &str,
     holder: &str,
 ) -> io::Result<Result<(), MoveRefusal>> {
-    release_to(state_root, sidecar, cut_id, |lineage_id| {
+    release_history(state_root, sidecar, cut_id, holder, None)
+}
+
+pub fn release_history(
+    state_root: &Path,
+    sidecar: &Path,
+    cut_id: &str,
+    holder: &str,
+    history: Option<MovedHistory<'_>>,
+) -> io::Result<Result<(), MoveRefusal>> {
+    release_to(state_root, sidecar, cut_id, history, |lineage_id| {
         Tombstone::Moved(Moved {
             cut_id: cut_id.to_owned(),
             holder: holder.to_owned(),
@@ -446,7 +539,17 @@ pub fn release_to_archive(
     cut_id: &str,
     archive: &str,
 ) -> io::Result<Result<(), MoveRefusal>> {
-    release_to(state_root, sidecar, cut_id, |lineage_id| {
+    release_history_to_archive(state_root, sidecar, cut_id, archive, None)
+}
+
+pub fn release_history_to_archive(
+    state_root: &Path,
+    sidecar: &Path,
+    cut_id: &str,
+    archive: &str,
+    history: Option<MovedHistory<'_>>,
+) -> io::Result<Result<(), MoveRefusal>> {
+    release_to(state_root, sidecar, cut_id, history, |lineage_id| {
         Tombstone::Archived(Archived {
             cut_id: cut_id.to_owned(),
             archive: archive.to_owned(),
@@ -459,10 +562,15 @@ fn release_to(
     state_root: &Path,
     sidecar: &Path,
     cut_id: &str,
+    history: Option<MovedHistory<'_>>,
     tombstone: impl FnOnce(String) -> Tombstone,
 ) -> io::Result<Result<(), MoveRefusal>> {
-    let moved_path = sidecar.with_extension("moved");
-    if let Some(mut existing) = read_json::<Tombstone>(&moved_path)? {
+    let moved_path = moved::beside(sidecar, history.map(|history| history.identity));
+    if let Some(mut existing) = moved::read_at(
+        &moved_path,
+        history.map(|history| history.identity),
+        history.map(|history| history.incarnation),
+    )? {
         // Added when the copy here was deleted. The move is the same one.
         if let Tombstone::Moved(moved) = &mut existing {
             moved.holder_box = None;
@@ -493,7 +601,12 @@ fn release_to(
     }
     // Publish the tombstone first. A crash before unlink still refuses both reads
     // and writes; tombstone precedence keeps the moved session hidden.
-    atomic_json(state_root, &moved_path, &tombstone(owner.lineage_id))?;
+    moved::write_at(
+        state_root,
+        &moved_path,
+        history,
+        &tombstone(owner.lineage_id),
+    )?;
     unlink(&sidecar.with_extension("moving"))?;
     Ok(Ok(()))
 }
@@ -502,8 +615,24 @@ fn release_to(
 /// which is about to be deleted: `head` is what the head says of the finished move. The file is
 /// durable when this returns. A file that names another move is an error, and is left as it is.
 pub fn keep_moved(state_root: &Path, sidecar: &Path, head: &Tombstone) -> io::Result<()> {
-    let path = sidecar.with_extension("moved");
-    let kept = match (read_json::<Tombstone>(&path)?, head) {
+    keep_moved_history(state_root, sidecar, head, None)
+}
+
+pub fn keep_moved_history(
+    state_root: &Path,
+    sidecar: &Path,
+    head: &Tombstone,
+    history: Option<MovedHistory<'_>>,
+) -> io::Result<()> {
+    let path = moved::beside(sidecar, history.map(|history| history.identity));
+    let kept = match (
+        moved::read_at(
+            &path,
+            history.map(|history| history.identity),
+            history.map(|history| history.incarnation),
+        )?,
+        head,
+    ) {
         // The roots of sessions can be restored from a backup, and this file can't.
         (None, head) => head.clone(),
         (Some(Tombstone::Moved(kept)), Tombstone::Moved(head))
@@ -524,7 +653,7 @@ pub fn keep_moved(state_root: &Path, sidecar: &Path, head: &Tombstone) -> io::Re
         }
         _ => return Err(invalid("the move fence names another move than the head")),
     };
-    atomic_json(state_root, &path, &kept)
+    moved::write_at(state_root, &path, history, &kept)
 }
 
 /// Whether a cut's ref of `kind` names data of a session here: the session itself, or the part of

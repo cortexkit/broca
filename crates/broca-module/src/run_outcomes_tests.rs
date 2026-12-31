@@ -15,6 +15,7 @@ fn recorder() -> (Recorder, &'static Ring<RunOutcome>) {
         target,
         now_ms: || 42,
         run: None,
+        settings: None,
         unsynced: Vec::new(),
     };
     (recorder, target)

@@ -979,6 +979,27 @@ async fn closed_bind_reports_no_scope_without_ignoring_the_reservation() {
     assert_eq!(answer.read(), ClosedOwnerRead::NoScope);
     assert!(answer.refusal().is_none());
     assert!(answer.stored().unwrap().ownership().scope.is_none());
+
+    // A move under way fences the address without changing the stored chat.
+    let fence = rig.runtime.moved_file(&key).with_extension("moving");
+    let freeze = broca_records::move_fence::Freeze {
+        cut_id: "cut".into(),
+        end_offset: 0,
+        lineage_id: "lineage".into(),
+        store_head_version: None,
+    };
+    std::fs::create_dir_all(fence.parent().unwrap()).unwrap();
+    broca_records::move_fence::atomic_json(&rig.root, &fence, &freeze).unwrap();
+    assert_eq!(
+        bind(&rig.registry, &key, &owner).await.read(),
+        ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::Inconclusive)
+    );
+    std::fs::remove_file(&fence).unwrap();
+    assert_eq!(
+        bind(&rig.registry, &key, &owner).await.read(),
+        ClosedOwnerRead::NoScope
+    );
+
     let ordinary = rig
         .registry
         .bind_adoption_refusal_with_owner(&key, Some(&other.scope.owner), &other)

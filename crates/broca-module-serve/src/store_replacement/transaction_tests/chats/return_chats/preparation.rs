@@ -11,8 +11,8 @@ use cortexkit_restore::run::Phase;
 
 use super::super::super::{AFTER_SEND_CHECKPOINT_PUBLICATION, RESOLVE_SERVICE_FOLDER};
 use super::{
-    checks, decode, from_service, fs, identity, observe, observe_activity, read_staged_return,
-    snapshot, stage_undo_from_service, Activity, Arc, Attempt, Boundary, Cell, CheckError, Cipher,
+    checks, decode, fs, identity, observe, observe_activity, read_staged_return, receive_reply,
+    receive_undo, snapshot, Activity, Arc, Attempt, Boundary, Cell, CheckError, Cipher,
     EditedStore, KeyStatus, LocalBackend, PreparationKeys, Rig, Session, UndoOutcome, AT, CIPHERS,
     INDEX,
 };
@@ -41,10 +41,9 @@ fn assert_refused(result: CheckResult<Option<PreparedReturn<'_>>>, expected: Che
 }
 
 async fn stage(store: &EditedStore) {
-    let outcome =
-        stage_undo_from_service(&store.call(), &mut |_| Ok(()), async || Ok(store.answer()))
-            .await
-            .unwrap();
+    let outcome = receive_undo(&store.call(), &mut |_| Ok(()), async || Ok(store.answer()))
+        .await
+        .unwrap();
     assert_eq!(outcome, UndoOutcome::Staged);
 }
 
@@ -134,6 +133,7 @@ fn settled(store: &EditedStore) -> PreparationKeys {
     PreparationKeys {
         deployment: Arc::new(store.key.duplicate_for_worker()),
         status: KeyStatus::Settled,
+        absent: Default::default(),
     }
 }
 
@@ -267,7 +267,7 @@ async fn assert_command_fences(rig: &Rig) {
             rig.reply(phase)
         };
         let reply = Cell::new(Some(decode(reply)));
-        let answer = from_service(
+        let answer = receive_reply(
             &call,
             AT,
             &mut |_| panic!("a guarded command must not report progress"),
@@ -556,12 +556,14 @@ async fn prepare_return_requests_exact_head_alternatives_and_classifies_key_repl
         let keys = PreparationKeys {
             deployment: Arc::new(DeploymentKey::unloaded(Some(9))),
             status,
+            absent: Default::default(),
         };
         assert_refused(with_keys(&lock, incoming.clone(), Ok(keys)).await, expected);
     }
     let only_alternate = PreparationKeys {
         deployment: Arc::new(DeploymentKey::new(27, &[23; 32])),
         status: KeyStatus::Settled,
+        absent: Default::default(),
     };
     assert_refused(
         with_keys(&lock, incoming.clone(), Ok(only_alternate)).await,

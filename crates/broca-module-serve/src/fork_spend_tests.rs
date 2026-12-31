@@ -6,7 +6,10 @@ use broca_protocol::spend_budget::{
 };
 use broca_protocol::{BindIdentity, BindPrincipal, SessionScope};
 use broca_provider::spec::CostSchedule;
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+use broca_session_loop::spend_limit::{
+    BudgetOwner, BudgetReply, CallSpendContext, Question, RecheckGuard, SpendCheckOwner,
+    SpendCheckReply,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::time::Instant;
@@ -26,7 +29,10 @@ struct Tracker {
     priced: bool,
     free: bool,
     included: bool,
+    wait: bool,
+    exact: Mutex<Vec<serde_json::Value>>,
     checked: Mutex<Vec<Checked>>,
+    asked: tokio::sync::Notify,
     released: Mutex<Vec<(String, String)>>,
     released_one: tokio::sync::Notify,
     timeouts: AtomicUsize,
@@ -39,7 +45,10 @@ impl Tracker {
             priced: true,
             free: false,
             included: false,
+            wait: false,
+            exact: Mutex::default(),
             checked: Mutex::default(),
+            asked: tokio::sync::Notify::new(),
             released: Mutex::default(),
             released_one: tokio::sync::Notify::new(),
             timeouts: AtomicUsize::new(0),
@@ -58,6 +67,7 @@ impl Tracker {
             .lock()
             .unwrap()
             .push((head.clone(), scope.cloned(), ask));
+        self.asked.notify_one();
         match &self.verdict {
             Some(verdict) => BudgetReply::answer(verdict.clone()),
             None => std::future::pending().await,
@@ -67,6 +77,38 @@ impl Tracker {
 
 #[async_trait::async_trait]
 impl BudgetOwner for Tracker {
+    fn writes_spend_checks(&self) -> bool {
+        self.wait
+    }
+    fn must_wait_for_verdict(&self) -> bool {
+        self.wait
+    }
+
+    async fn spend_check_owner(&self) -> Option<SpendCheckOwner> {
+        Some(SpendCheckOwner {
+            issuer: "tracker".into(),
+            instance: None,
+            running: true,
+            accepts_unpriced: true,
+            extends_unpriced: false,
+            reports_limits: true,
+            approves_runs: false,
+            approves_at_placement: false,
+        })
+    }
+
+    async fn exact_step_verdict(
+        &self,
+        _: &SpendCheckOwner,
+        request: serde_json::Value,
+        _: RecheckGuard<'_>,
+        _: Instant,
+        _payer: Option<broca_session_loop::spend_limit::ExactPayer<'_>>,
+    ) -> SpendCheckReply {
+        self.exact.lock().unwrap().push(request);
+        SpendCheckReply::Unanswered
+    }
+
     fn needs_check(&self, selection: &broca_records::record::AuthSelection) -> bool {
         assert_eq!(selection.resolved_credential_id.as_deref(), Some(VAULT_ID));
         !self.included
@@ -311,7 +353,18 @@ async fn unrouted_fork_sends_after_one_unanswered_budget_question() {
     let executor = executor.with_spend_budget(tracker.clone());
     let mut job = fork_job(&root, &server.url);
     pinned(&mut job);
-    let result = executor.fork_call(job).await;
+    let context = CallSpendContext::default();
+    let cancel = context.cancel.clone();
+    let stop = async {
+        broca_test_support::wait_for(
+            "legacy spending question sent",
+            tracker.asked.notified(),
+            || "the fork did not ask for a verdict".into(),
+        )
+        .await;
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(context.scope(executor.fork_call(job)), stop);
     assert!(
         matches!(result, ForkCallOutcome::Answered { .. }),
         "{result:?}"
@@ -320,6 +373,35 @@ async fn unrouted_fork_sends_after_one_unanswered_budget_question() {
     assert_eq!(tracker.checked.lock().unwrap().len(), 1);
     assert_eq!(tracker.timeouts.load(Ordering::SeqCst), 1);
     assert!(tracker.released.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn extra_spending_fork_at_its_caller_deadline_sends_no_model_request() {
+    let (root, _vault, executor, server) =
+        fork_fixture("fork-spending-wait", fork_routing_ok()).await;
+    let tracker = Arc::new(Tracker {
+        wait: true,
+        ..Tracker::new(None)
+    });
+    let executor = executor.with_spend_budget(tracker.clone());
+    let mut job = fork_job(&root, &server.url);
+    pinned(&mut job);
+    let context = CallSpendContext {
+        deadline: Some(Instant::now() + std::time::Duration::from_secs(2)),
+        ..Default::default()
+    };
+    let result = context.scope(executor.fork_call(job)).await;
+    assert!(matches!(
+        result,
+        ForkCallOutcome::Refused(ForkCallRefusal::SpendCheckUnavailable(_))
+    ));
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert!(tracker.checked.lock().unwrap().is_empty());
+    assert!(tracker.released.lock().unwrap().is_empty());
+    let requests = tracker.exact.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[0]["card"], "never");
 }
 
 #[tokio::test]

@@ -30,6 +30,13 @@ impl Record {
 }
 
 impl Operations {
+    /// Only the queued occurrence being placed can give its run a selected-turn origin.
+    pub fn is_pending_selected_turn(&self, submission_id: &str) -> bool {
+        self.queue
+            .iter()
+            .any(|entry| entry.submission_id == submission_id && entry.selected_turn == Some(true))
+    }
+
     pub(crate) fn validate_selected_turn_queue(&self) -> Result<(), DecodeError> {
         let invalid = |why| DecodeError::new("Operations.queue", DecodeErrorKind::BadValue(why));
         let mut marked = HashSet::new();

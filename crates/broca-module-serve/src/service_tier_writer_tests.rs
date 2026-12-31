@@ -12,6 +12,7 @@ struct TierServeRig {
     subc: Option<tokio::task::JoinHandle<()>>,
     provider: &'static str,
     vault: Option<CapturingVaultDaemon>,
+    service: Option<linked_payer_integration::Service>,
 }
 
 impl TierServeRig {
@@ -74,11 +75,25 @@ impl TierServeRig {
     async fn start_bound(
         root: &std::path::Path,
         url: Option<&str>,
+        live: LiveLoopExecutor,
+        subc: Option<tokio::task::JoinHandle<()>>,
+        billing: Option<broca_module::store_billing::StoreBilling>,
+        scope: Option<subc_protocol::scope::ScopeStamp>,
+        restart: Option<Arc<broca_module::retention::RetentionService>>,
+    ) -> Self {
+        Self::start_bound_with_service(root, url, live, subc, billing, scope, restart, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_bound_with_service(
+        root: &std::path::Path,
+        url: Option<&str>,
         mut live: LiveLoopExecutor,
         subc: Option<tokio::task::JoinHandle<()>>,
         billing: Option<broca_module::store_billing::StoreBilling>,
         scope: Option<subc_protocol::scope::ScopeStamp>,
         restart: Option<Arc<broca_module::retention::RetentionService>>,
+        service: Option<linked_payer_integration::Service>,
     ) -> Self {
         use broca_module::{DefaultOpener, LineageRegistry};
         use subc_protocol::{
@@ -92,9 +107,13 @@ impl TierServeRig {
         )
         .unwrap();
         let executor: Arc<dyn RunExecutor> = Arc::new(live);
+        let mut key = broca_session_store::keys::DeploymentKey::new(1, &[7; 32]);
+        if let Some(service) = &service {
+            key = key.creating(service.cipher);
+        }
         let mut runtime = broca_module::store_open::StoreRuntime::open(
             root,
-            broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+            key,
             Arc::clone(&executor),
             std::time::Duration::from_millis(100),
         )
@@ -117,17 +136,23 @@ impl TierServeRig {
         }
         registry.set_session_address_inventory(store);
         let (client, server) = tokio::io::duplex(1024 * 1024);
+        let describer = service.as_ref().map(|service| service.describer.clone());
         let (mut reader, mut writer) = tokio::io::split(client);
         let (read, write) = tokio::io::split(server);
         let handler = registry.clone();
         let serve = tokio::spawn(async move {
-            broca_module_serve::serve_connection(
+            broca_module_serve::serve::serve_connection_configured(
                 read,
                 write,
                 "broca",
                 handler.clone(),
                 handler,
                 broca_module_serve::serve::VaultGauge::not_in_use(),
+                None,
+                Default::default(),
+                None,
+                None,
+                describer,
             )
             .await
             .unwrap();
@@ -147,7 +172,10 @@ impl TierServeRig {
                 resume_token: None,
                 negotiated_ver: PROTOCOL_VERSION,
                 subc_ops: vec![],
-                subc_capabilities: vec![],
+                subc_capabilities: service
+                    .iter()
+                    .map(|_| subc_protocol::scope::CAP_SCOPES_V1.into())
+                    .collect(),
                 storage: None,
                 machine_id: None,
             })
@@ -174,29 +202,46 @@ impl TierServeRig {
             subc,
             provider: "openai",
             vault: None,
+            service,
         };
+        rig.bind_session(
+            7,
+            "session",
+            scope.as_ref().map(|scope| scope.owner.clone()),
+            scope,
+        )
+        .await;
+        rig
+    }
+
+    async fn bind_session(
+        &mut self,
+        channel: u16,
+        session: &str,
+        principal: Option<subc_protocol::Principal>,
+        scope: Option<subc_protocol::scope::ScopeStamp>,
+    ) {
         let bind = subc_protocol::session::ModuleControlRequest::RouteBind {
-            route_channel: 7,
+            route_channel: channel,
             epoch: 1,
             target: subc_protocol::RouteTarget::ManagementSurface {
                 module_id: "broca".into(),
             },
-            identity: subc_protocol::BindIdentity::new("tier-test", "session"),
-            principal: scope.as_ref().map(|scope| scope.owner.clone()),
+            identity: subc_protocol::BindIdentity::new("tier-test", session),
+            principal,
             consumer_capabilities: None,
             admission_facts: None,
             scope,
             role_versions: None,
             call_mode: None,
         };
-        let reply = rig.exchange(0, serde_json::to_value(bind).unwrap()).await;
+        let reply = self.exchange(0, serde_json::to_value(bind).unwrap()).await;
         assert_eq!(
             reply.header.ty,
-            FrameType::Response,
+            subc_protocol::FrameType::Response,
             "{}",
             String::from_utf8_lossy(&reply.body)
         );
-        rig
     }
 
     async fn exchange(&mut self, channel: u16, value: serde_json::Value) -> subc_protocol::Frame {
@@ -214,10 +259,24 @@ impl TierServeRig {
         subc_transport::write_frame(&mut self.writer, &frame)
             .await
             .unwrap();
-        let reply = subc_transport::read_frame(&mut self.reader)
-            .await
-            .unwrap()
-            .unwrap();
+        let reply = loop {
+            let frame = subc_transport::read_frame(&mut self.reader)
+                .await
+                .unwrap()
+                .unwrap();
+            if frame.header.ty != FrameType::Request {
+                break frame;
+            }
+            let service = self
+                .service
+                .as_ref()
+                .expect("only a scoped rig asks the service");
+            if let Some(answer) = service.answer(frame) {
+                subc_transport::write_frame(&mut self.writer, &answer)
+                    .await
+                    .unwrap();
+            }
+        };
         assert_eq!(reply.header.corr, self.corr);
         reply
     }
@@ -835,7 +894,8 @@ async fn tier_http_fixture(reports: Vec<Option<&'static str>>,
             }
             let body = format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n");
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            stream.write_all(response.as_bytes()).await.unwrap();
+            // A test that cuts its service during a held answer leaves nobody to read it.
+            let _ = stream.write_all(response.as_bytes()).await;
         }
     });
     ResumeHttpFixture {
@@ -939,6 +999,8 @@ async fn service_tier_only_a_joining_send_is_fixed_to_the_running_tier() {
     }
     assert_eq!(rig.records().await, before);
     let queued = rig.send("queued-default", None).await;
+
+
     assert_eq!(tier_reply(&queued)["result"]["state"], "pending");
     let repeated = rig.send("queued-default", None).await;
     assert_eq!(
@@ -987,8 +1049,6 @@ async fn service_tier_only_a_joining_send_is_fixed_to_the_running_tier() {
     rig.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }
-
-
 
 #[tokio::test]
 async fn service_tier_new_turn_uses_its_own_preference_or_plan_at_enqueue() {

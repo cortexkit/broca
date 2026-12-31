@@ -93,6 +93,10 @@ impl<'a> SelectionContext<'a> {
         self.eligible_run.is_some()
     }
 
+    pub(super) fn eligible_run_id(&self) -> Option<&'a str> {
+        self.eligible_run.as_ref().map(|run| run.run_id)
+    }
+
     pub fn basis(&self) -> Option<SelectionBasis> {
         let run = self.eligible_run.as_ref()?;
         let selection = run.effective;

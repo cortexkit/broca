@@ -201,3 +201,69 @@ fn a_queued_placement_names_live_attempts_segments_and_only_unreserved_warms() {
         .iter()
         .all(|fact| fact.admission_id.as_deref() == Some(SECOND)));
 }
+
+#[test]
+fn model_change_attempts_use_their_own_model_sign_in_and_admission() {
+    let mut start = started(10, "run", Some(100));
+    let BillingEvent::RunStarted { config, .. } = &mut start.event else {
+        unreachable!()
+    };
+    config.model = ModelHandle::new("anthropic", "model-a");
+    config.auth_selection = Some(selection("account-a", Some(SECOND)));
+    let mut next = config.clone();
+    let next_id = "run:fedcba9876543210";
+    next.model = ModelHandle::new("openai", "model-b");
+    next.served_provider = None;
+    next.auth_selection = Some(selection("account-b", Some(next_id)));
+
+    let refused = frame(
+        30,
+        BillingEvent::StepRefused {
+            step_id: StepId(1),
+            ts_ms: Some(110),
+            usage: usage(3, 0),
+            served_model: None,
+            usage_iterations: None,
+        },
+    );
+    let changed = frame(
+        40,
+        BillingEvent::ModelSettings {
+            config: next,
+            admission_id: Some(next_id.into()),
+            ts_ms: 120,
+        },
+    );
+    let answered = step(60, 1, usage(10, 2), 1);
+    let attempts = [
+        attempt(20, 1, 0, "http_error", false),
+        attempt(50, 1, 1, "complete", true),
+    ];
+
+    let mut live = StepAttemptBilling::new(&start, "source").unwrap();
+    live.attempt(attempts[0].clone());
+    assert!(live.apply(&refused, true).is_empty());
+    assert!(live.apply(&changed, true).is_empty());
+    live.attempt(attempts[1].clone());
+    let exported = live.apply(&answered, true);
+    let records = [start, refused, changed, answered, terminal(70, Some(150))];
+    let replayed = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "source");
+    assert_eq!(exported, replayed.attempts);
+    assert_eq!(exported.len(), 2);
+    assert_eq!(
+        (
+            &*exported[0].model,
+            exported[0].account_ref.as_deref(),
+            exported[0].admission_id.as_deref()
+        ),
+        ("model-a", Some("account-a"), Some(SECOND))
+    );
+    assert_eq!(
+        (
+            &*exported[1].model,
+            exported[1].account_ref.as_deref(),
+            exported[1].admission_id.as_deref()
+        ),
+        ("model-b", Some("account-b"), Some(next_id))
+    );
+}

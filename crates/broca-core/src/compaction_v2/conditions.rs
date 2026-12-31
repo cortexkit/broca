@@ -23,6 +23,37 @@ pub struct SendContext {
     pub effort_keeps_cache: bool,
 }
 
+/// A default priority has no name on the compaction wire. Earlier requests can
+/// spell it as a logical level or as the older provider parameter.
+pub(super) fn non_default_tier(tier: Option<&str>) -> Option<&str> {
+    tier.filter(|value| !matches!(*value, "standard" | "default"))
+}
+
+/// Compare the priorities sent in the requests, not what the caller asked for
+/// or what the provider reported serving. A priority change can coincide with
+/// a change of model or effort.
+pub(crate) fn selection_changes(
+    previous: &SendContext,
+    current: &SendContext,
+) -> impl Iterator<Item = RideCause> {
+    let model_or_effort = if previous.model.provider != current.model.provider
+        || previous.model.model != current.model.model
+    {
+        Some(RideCause::ModelChange)
+    } else if previous.thinking != current.thinking
+        || (previous.model.variant != current.model.variant && !current.effort_keeps_cache)
+    {
+        Some(RideCause::EffortChange)
+    } else {
+        None
+    };
+    let tier_changed = non_default_tier(previous.model.service_tier.as_deref())
+        != non_default_tier(current.model.service_tier.as_deref());
+    model_or_effort
+        .into_iter()
+        .chain(tier_changed.then_some(RideCause::TierChange))
+}
+
 /// Every applicable cause, without precedence suppressing a simultaneous cause.
 /// The caller supplies the session's model, never a one-step fallback model.
 pub fn ride_causes(
@@ -41,21 +72,7 @@ pub fn ride_causes(
         causes.push(RideCause::ChainReset);
     }
     if let Some(previous) = previous {
-        if previous.model.provider != current.model.provider
-            || previous.model.model != current.model.model
-        {
-            causes.push(RideCause::ModelChange);
-        } else if previous.thinking != current.thinking
-            || (previous.model.variant != current.model.variant && !current.effort_keeps_cache)
-        {
-            // Same model, other effort or thinking (llm-runner §9.3.6). An effort change the
-            // request sends in its cache-keeping form loses nothing, so it rides nothing; one it
-            // can't, and any thinking change, tells the provider the cache is gone.
-            causes.push(RideCause::EffortChange);
-        }
-        if previous.model.service_tier != current.model.service_tier {
-            causes.push(RideCause::TierChange);
-        }
+        causes.extend(selection_changes(previous, current));
         if previous
             .account
             .as_ref()

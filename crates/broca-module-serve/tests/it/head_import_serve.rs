@@ -310,31 +310,48 @@ impl Rig {
     }
 
     async fn start_with_idle(tag: &str, idle: Duration) -> Self {
+        Self::start_with_deployment(
+            tag,
+            idle,
+            broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+        )
+        .await
+    }
+
+    async fn start_with_deployment(
+        tag: &str,
+        idle: Duration,
+        deployment: broca_session_store::keys::DeploymentKey,
+    ) -> Self {
         let dir = broca_test_support::scratch_root().join(format!(
             "broca-head-import-serve-{}-{tag}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Self::open_with_idle(dir, idle).await
+        Self::open_with_deployment(dir, idle, deployment).await
     }
 
     async fn open(dir: PathBuf) -> Self {
-        Self::open_with_idle(dir, Duration::from_millis(100)).await
+        Self::open_with_deployment(
+            dir,
+            Duration::from_millis(100),
+            broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+        )
+        .await
     }
 
-    async fn open_with_idle(dir: PathBuf, idle: Duration) -> Self {
+    async fn open_with_deployment(
+        dir: PathBuf,
+        idle: Duration,
+        deployment: broca_session_store::keys::DeploymentKey,
+    ) -> Self {
         let runner = HeadRunner::default();
         let executor: Arc<dyn RunExecutor> = Arc::new(runner.clone());
         let runtime = Arc::new(
-            broca_module::store_open::StoreRuntime::open(
-                &dir,
-                broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
-                executor.clone(),
-                idle,
-            )
-            .await
-            .unwrap(),
+            broca_module::store_open::StoreRuntime::open(&dir, deployment, executor.clone(), idle)
+                .await
+                .unwrap(),
         );
         let opener = DefaultOpener::new(
             Arc::new(FileLeaseStore::new(dir.join("leases"))),

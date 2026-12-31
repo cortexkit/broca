@@ -6,23 +6,16 @@ use cortexkit_restore::answer::codes;
 
 use super::super::evidence::{
     digest_tree, ExchangeIntent, ExchangeState, JournalPhase, Receipt, TreeKind, UndoDisposition,
-    UndoEvidence, PREVIOUS_NAME, TAKEN_BACK_NAME,
+    UndoEvidence, PREVIOUS_NAME,
 };
 use super::{
     metadata, real_dir, require_same_volume, CheckError, CheckResult, Evidence, JournalRead,
     DAMAGED,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Rename {
-    TakeBack,
-    ReturnPrevious,
-}
-
 pub(super) struct Endpoints {
     pub(super) live: PathBuf,
     pub(super) previous: PathBuf,
-    pub(super) taken_back: PathBuf,
 }
 
 impl Endpoints {
@@ -30,7 +23,6 @@ impl Endpoints {
         Self {
             live: StorageClass::Durable.store_root(root),
             previous: undo.join(PREVIOUS_NAME),
-            taken_back: undo.join(TAKEN_BACK_NAME),
         }
     }
 
@@ -98,7 +90,7 @@ impl Endpoints {
         Ok(disposition)
     }
 
-    pub fn revert(
+    pub fn restore_if_uninstalled(
         &self,
         evidence: &Evidence<'_>,
         undo: &UndoEvidence<'_, '_>,
@@ -107,31 +99,18 @@ impl Endpoints {
         resuming: bool,
         worked: &mut impl FnMut(u64) -> CheckResult<()>,
     ) -> CheckResult<()> {
-        use Rename::*;
         let root = evidence.root();
-        let layout = (
-            present(root, &self.live)?,
-            present(root, &self.previous)?,
-            present(root, &self.taken_back)?,
-        );
-        let renames: &[Rename] = match (disposition, layout) {
-            (UndoDisposition::Leave, (live, false, false))
-                if live || !receipt.binding.original_present =>
-            {
-                &[]
+        let live = present(root, &self.live)?;
+        let previous = present(root, &self.previous)?;
+        let return_previous = match (disposition, live, previous) {
+            (UndoDisposition::Leave, live, false) if live || !receipt.binding.original_present => {
+                false
             }
-            (UndoDisposition::ReturnPrevious, (false, true, false)) => &[ReturnPrevious],
-            (UndoDisposition::ReturnPrevious, (true, false, false)) => &[],
-            (UndoDisposition::TakeBack, (true, false, false)) => &[TakeBack],
-            (UndoDisposition::TakeBack, (false, false, true)) => &[],
-            (UndoDisposition::TakeBackAndReturn, (true, true, false)) => {
-                &[TakeBack, ReturnPrevious]
-            }
-            (UndoDisposition::TakeBackAndReturn, (false, true, true)) => &[ReturnPrevious],
-            (UndoDisposition::TakeBackAndReturn, (true, false, true)) => &[],
+            (UndoDisposition::ReturnPrevious, false, true) => true,
+            (UndoDisposition::ReturnPrevious, true, false) => false,
             _ => return Err(DAMAGED),
         };
-        if resuming && layout.1 {
+        if resuming && return_previous {
             self.compare_previous(root, intent(receipt)?, worked)?;
         }
         evidence.ensure_sentinel()?;
@@ -139,13 +118,12 @@ impl Endpoints {
         if resuming {
             sync_parents(root, undo.path())?;
         }
-        for &rename in renames {
-            let (from, to) = match rename {
-                TakeBack => (&self.live, &self.taken_back),
-                ReturnPrevious => (&self.previous, &self.live),
-            };
+        if return_previous {
             require_same_volume(root, undo.path())?;
-            if !present(root, from)? || present(root, to)? || !evidence.sentinel()? {
+            if !present(root, &self.previous)?
+                || present(root, &self.live)?
+                || !evidence.sentinel()?
+            {
                 return Err(DAMAGED);
             }
             let saved = undo.read_receipt()?.ok_or(DAMAGED)?;
@@ -158,14 +136,11 @@ impl Endpoints {
                 return Err(DAMAGED);
             }
             #[cfg(test)]
-            super::tests::before_rename(rename, from)?;
-            broca_owner_only::rename(from, to)?;
+            super::super::transaction_tests::at("before returning original")?;
+            broca_owner_only::rename(&self.previous, &self.live)?;
             #[cfg(test)]
-            super::tests::at(super::tests::Cut::AfterRename(rename))?;
-            match rename {
-                TakeBack => sync_parents(undo.path(), root)?,
-                ReturnPrevious => sync_parents(root, undo.path())?,
-            }
+            super::super::transaction_tests::at("after returning original")?;
+            sync_parents(root, undo.path())?;
             worked(1)?;
         }
         Ok(())

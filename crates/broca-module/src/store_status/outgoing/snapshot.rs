@@ -44,6 +44,7 @@ fn group_key(name: NameRef<'_>) -> DigestBytes {
 /// The attaching caller must ensure those histories belong to the runtime's state root.
 pub struct Snapshot {
     groups: Vec<Group>,
+    unknown_addresses: Vec<DigestBytes>,
     exchange: NonZeroU128,
     expired: bool,
     #[cfg(test)]
@@ -120,10 +121,31 @@ impl Snapshot {
         Self {
             exchange,
             groups,
+            unknown_addresses: Vec::new(),
             expired: false,
             #[cfg(test)]
             counts: Arc::new(Counts::default()),
         }
+    }
+
+    /// Evidence for first sends only: a discarded chat was permanently closed, so its backed-up
+    /// send IDs could not be enumerated. Existing chats never consult this set.
+    pub fn with_unknown_addresses<'a>(
+        mut self,
+        addresses: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        self.unknown_addresses = addresses.into_iter().map(address_key).collect();
+        self.unknown_addresses.sort_unstable();
+        self.unknown_addresses.dedup();
+        self
+    }
+
+    pub(crate) fn unknown_address(&self, address: impl FnOnce() -> String) -> bool {
+        !self.unknown_addresses.is_empty()
+            && self
+                .unknown_addresses
+                .binary_search(&address_key(&address()))
+                .is_ok()
     }
 
     /// The nonzero identity carried by the checkpoint, including when there are no receipts.
@@ -248,6 +270,13 @@ impl Snapshot {
     pub(crate) fn group_key_hashes(&self) -> usize {
         self.counts.group_key_hashes.load(Relaxed)
     }
+}
+
+fn address_key(address: &str) -> DigestBytes {
+    let mut hash = Sha256::new();
+    hash.update(b"broca/outgoing-unknown-address/v1\0");
+    hash.update(address.as_bytes());
+    hash.finalize().into()
 }
 
 pub(crate) enum HistoryOrigin {

@@ -319,6 +319,7 @@ async fn refusal_order_recorded_cancel_predicts_marked_run_end_without_reading_i
             &[Record::CancelRequest(CancelRequest {
                 run_id: "original".into(),
                 at: CancelPoint::Now,
+                reason: None,
             })],
             true,
         )

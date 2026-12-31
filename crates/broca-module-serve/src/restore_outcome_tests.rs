@@ -9,19 +9,20 @@ use std::{
 };
 
 use broca_session_store::keys::Cipher;
-use cortexkit_restore::{call::Call, run::Phase};
 use serde_json::{json, Value};
 
-use super::rig::{decode, snapshot, Attempt, Rig};
+use super::rig::{snapshot, Attempt, Rig};
 use crate::store_replacement::{
     candidate::{KeyStatus, PreparationKeys},
-    command::{stage_undo_from_service, UndoOutcome},
+    command::UndoOutcome,
 };
 
 #[path = "restore_outcome_tests/diagnose.rs"]
 mod diagnose;
 #[path = "restore_outcome_tests/fixture.rs"]
 mod fixture;
+#[path = "restore_outcome_tests/missing_storage_key.rs"]
+mod missing_storage_key;
 #[path = "restore_outcome_tests/probes.rs"]
 mod probes;
 #[path = "restore_outcome_tests/samples.rs"]
@@ -144,6 +145,7 @@ fn keys(cipher: Cipher) -> PreparationKeys {
     PreparationKeys {
         deployment: Arc::new(wire::key(cipher)),
         status: KeyStatus::Settled,
+        absent: Default::default(),
     }
 }
 
@@ -183,18 +185,18 @@ fn record_restore_outcome_samples_never_enables_a_source_with_confirmed_destinat
                 }
             }
         }
-        outcomes.finish();
+        outcomes.finish("once");
     });
 }
 
 #[test]
-fn second_place_refuses_previously_taken_back_addresses_without_writing() {
+fn second_place_records_new_outcomes_for_previously_taken_back_addresses() {
     on_fixture_thread(|| {
         let mut outcomes = Outcomes::default();
         for cipher in [Cipher::None, Cipher::XChaCha20Poly1305] {
             runtime().block_on(scenario(cipher, true, &mut outcomes));
         }
-        outcomes.assert_checks();
+        outcomes.finish("again");
     });
 }
 
@@ -284,19 +286,7 @@ async fn scenario(cipher: Cipher, check_second_place: bool, outcomes: &mut Outco
         probes::fresh(&mut wire, "restore", &chats, &script, &mut ids, outcomes).await;
     wire.close().await;
 
-    let undo = Call::parse([
-        "--undo",
-        rig.undo.to_str().unwrap(),
-        "--run",
-        rig.run,
-        "--json",
-    ])
-    .unwrap();
-    let staged = stage_undo_from_service(&undo, &mut |_| Ok(()), async || {
-        Ok(decode(rig.reply(Phase::Undo)))
-    })
-    .await
-    .unwrap();
+    let staged = rig.undo(&Attempt::default()).await.unwrap();
     assert_eq!(staged, UndoOutcome::Staged);
     rig.start_return(&start(), clock).await.unwrap();
     let mut wire = pass_time(&rig, cipher, &script, &mut clock, outcomes).await;
@@ -342,7 +332,40 @@ async fn scenario(cipher: Cipher, check_second_place: bool, outcomes: &mut Outco
             &format!("second-place-{cipher:?}.json"),
             &json!({"undo_requests": trace, "before_place": inventory}),
         );
-        diagnose::assert_second_place(&mut rig).await;
+        diagnose::prepare_second_place(&mut rig);
+        rig.place().await.unwrap();
+        rig.start_at(&start(), clock).await.unwrap();
+        let mut wire = pass_time(&rig, cipher, &script, &mut clock, outcomes).await;
+        let exchange = wire
+            .checkpoint
+            .expect("the second Place must load its own checkpoint");
+        assert_ne!(exchange, undo_exchange);
+        assert_ne!(exchange, place_exchange);
+        let restored = probes::initial(&mut wire, &chats).await;
+        probes::check_initial("restore_again", &chats, &before, &restored, outcomes);
+        probes::record_initial("restore_again", &restored, outcomes);
+        probes::local_chats(&mut wire, "restore_again", &local, &local_before, outcomes).await;
+        probes::probe(
+            &mut wire,
+            "restore_again",
+            &chats,
+            &restore_cursor,
+            &script,
+            outcomes,
+        )
+        .await;
+        probes::check_displaced(&mut wire, "restore_again", &first_sends, &script, outcomes).await;
+        ids.include_calls(&script.calls());
+        probes::fresh(
+            &mut wire,
+            "restore_again",
+            &chats,
+            &script,
+            &mut ids,
+            outcomes,
+        )
+        .await;
+        wire.close().await;
     }
 }
 

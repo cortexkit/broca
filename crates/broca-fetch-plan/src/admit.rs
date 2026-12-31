@@ -27,6 +27,7 @@ use cortexkit_role_tool_provider::catalog::{CatalogAnswer, CatalogRequest, Syste
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::folder::FolderObservation;
 use crate::plan::{sha256_hex, Item, Plan};
 use crate::refusal::{Refusal, Unanswered};
 
@@ -492,6 +493,12 @@ pub trait PlanAdmitter: Send + Sync {
     /// that can't ask the daemon knows of none.
     async fn scope_folder(&self, _scope: &broca_protocol::SessionScope) -> ScopeFolder {
         ScopeFolder::None
+    }
+
+    /// Observe the owner's current scope epoch and folder without starting a session.
+    /// An admitter that cannot look up the scope cannot establish either its folder or its end.
+    async fn observe_folder(&self, _scope: &broca_protocol::SessionScope) -> FolderObservation {
+        FolderObservation::Unavailable { ended_epoch: None }
     }
 }
 

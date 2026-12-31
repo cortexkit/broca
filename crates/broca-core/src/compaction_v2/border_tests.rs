@@ -89,6 +89,103 @@ async fn prepare(
     assert_eq!(prompt.len(), own);
 }
 
+/// A step can have frozen an empty view. A provider restart must not make its
+/// second rendering take a new view that its first request did not have.
+#[tokio::test]
+async fn setup_only_offers_a_first_view_before_the_step_is_frozen() {
+    let state = tokio::sync::Mutex::new(state::State::default());
+    state.lock().await.set_moved(Some(moved()));
+    for (step, expected) in [(1, Some(json!(true))), (1, None), (2, Some(json!(true)))] {
+        let plane = RecordingPlane::default();
+        plane
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(json!({"answer":"ready"}));
+        prepare(&state, &runtime::Runtime::default(), &plane, (step, 1)).await;
+        let calls = plane.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "compaction.setup");
+        assert_eq!(calls[0].1.get("view_in_setup"), expected.as_ref());
+    }
+}
+
+/// The request boundary and the Setup call are not atomic. A view can be
+/// waiting before we open the route, not only while we wait for its answer.
+#[tokio::test]
+async fn setup_accepts_the_view_between_the_step_boundary_and_setup() {
+    let state = tokio::sync::Mutex::new(state::State::default());
+    state.lock().await.set_moved(Some(moved()));
+    let plane = RecordingPlane::default();
+    plane
+        .answers
+        .lock()
+        .unwrap()
+        .extend([json!({"answer":"ready"}), json!({"answer":"received"})]);
+    let first = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: moved().mid,
+            },
+        )],
+    );
+    let identity = first.applied();
+    state.lock().await.restore_accepted(first).unwrap();
+    prepare(&state, &runtime::Runtime::default(), &plane, (1, 1)).await;
+    assert_eq!(
+        state.lock().await.applied_identity().as_ref(),
+        Some(&identity)
+    );
+    let calls = plane.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "compaction.setup");
+    assert_eq!(calls[0].1["view_in_setup"], true);
+    // Applying the view tells the provider which version the request uses.
+    assert_eq!(calls[1].0, "compaction.notice");
+    assert_eq!(calls[1].1["applied_view"], json!(identity));
+}
+
+/// The request may reenter with an empty, frozen view. Even a new provider
+/// must not change its bytes. An already-ready provider gets no new handover.
+#[tokio::test]
+async fn no_first_view_on_replay_or_when_the_provider_is_already_ready() {
+    let state = tokio::sync::Mutex::new(state::State::default());
+    state.lock().await.set_moved(Some(moved()));
+    let plane = RecordingPlane::default();
+    let runtime = runtime::Runtime::default();
+    plane
+        .answers
+        .lock()
+        .unwrap()
+        .extend([json!({"answer":"ready"}), json!({"answer":"received"})]);
+    state.lock().await.start_step(1);
+    let first = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: moved().mid,
+            },
+        )],
+    );
+    state.lock().await.restore_accepted(first).unwrap();
+    prepare(&state, &runtime, &plane, (1, 1)).await;
+    assert!(state.lock().await.applied_identity().is_none());
+    assert!(plane.calls.lock().unwrap()[0]
+        .1
+        .get("view_in_setup")
+        .is_none());
+    // Skip the ordinary boundary that would take this view. Without a new
+    // Setup, preparing the request must not apply the view on its own.
+    prepare(&state, &runtime, &plane, (2, 2)).await;
+    assert!(state.lock().await.applied_identity().is_none());
+    let calls = plane.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].0, "compaction.notice");
+}
+
 /// What `plane` was told since the last call of this: each call's method, the number of the
 /// newest message it names, and the numbers of the entries it carries.
 fn told(plane: &RecordingPlane) -> Vec<(String, Option<u64>, Vec<u64>)> {

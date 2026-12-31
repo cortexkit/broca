@@ -15,6 +15,7 @@ use super::*;
 mod claims;
 mod closed;
 mod cold;
+mod creating_send;
 mod resolved;
 
 const BIND: u64 = 10;

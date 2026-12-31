@@ -30,7 +30,7 @@ use super::handoff::{
 use super::paths::{check_paths, real_dir, require_same_volume, ResolvedPaths, UNSAFE_PATH};
 use super::tree::tree_bytes;
 use super::{
-    acquire_transaction_lock, check_locked_typed, CheckError, CheckResult, Checked, IndexScope,
+    acquire_transaction_lock, checks::checked_set, CheckError, CheckResult, Checked, IndexScope,
     StateRootLock,
 };
 
@@ -273,17 +273,14 @@ pub(super) fn preflight(
         // Preview checks the SQLite header and sidecar types before opening the index.
         IndexScope::Preview
     };
-    let addresses = check_locked_typed(&lock, &source, format, scope)?;
-    if previous.is_some_and(|(journal, _)| journal.binding.addresses != addresses) {
+    let checked = checked_set(&lock, &source, format, scope, Some(step.this_computer))?;
+    if previous.is_some_and(|(journal, _)| !checked.matches(&journal.binding)) {
         return Err(DAMAGED);
     }
     let placement = step.placement();
     let already_placed = matches!(scope, IndexScope::MatchedRun(_));
     Ok(Preflight {
-        checked: Checked {
-            _lock: lock,
-            addresses,
-        },
+        checked: Checked::new(lock, checked),
         source,
         format,
         placement: Some(placement),
@@ -349,9 +346,19 @@ pub(super) fn space_needed(input: &Path, document_size: u64, local: &Path) -> Ch
     } else {
         0
     };
+    let mut part_sources = 0u64;
+    for group in ["heads", "logs", "objects"] {
+        let dir = local.join(group);
+        if real_dir(&dir)? {
+            part_sources = part_sources
+                .checked_add(class_bytes(&dir)?)
+                .ok_or(CheckError::Refused(codes::NO_ROOM))?;
+        }
+    }
     entry_size
         .checked_mul(2)
         .and_then(|bytes| bytes.checked_add(document_size))
+        .and_then(|bytes| bytes.checked_add(part_sources))
         .and_then(|bytes| bytes.checked_add(local_size))
         .ok_or(CheckError::Refused(codes::NO_ROOM))
 }
@@ -400,6 +407,9 @@ pub(super) async fn commit_place<F: Future<Output = CheckResult<RestoreRunReply>
         undo: step.undo.clone(),
         resolved_undo: paths.undo.clone(),
         addresses: preflight.checked.addresses,
+        kept: preflight.checked.kept,
+        replaced: preflight.checked.replaced,
+        reserved: preflight.checked.reserved,
         original_present,
     };
     let receipt = Receipt {

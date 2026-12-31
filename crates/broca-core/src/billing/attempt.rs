@@ -195,7 +195,7 @@ pub fn compute_attempt_facts(
     source_instance_id: &str,
 ) -> RunAttemptFacts {
     let attempt_seqs: Vec<u64> = attempts.iter().map(|attempt| attempt.seq).collect();
-    let (billing, admission_id) = compute_segments_matching(
+    let billing = compute_segments_matching(
         records,
         Some(run_id),
         source_instance_id,
@@ -211,7 +211,7 @@ pub fn compute_attempt_facts(
             }
         }
     };
-    let context = RunContext::read(records, run_id, attempts, admission_id);
+    let context = RunContext::read(records, run_id, attempts);
     let Some(session) = context.session.clone() else {
         return RunAttemptFacts {
             segments: billing.segments,
@@ -279,10 +279,7 @@ impl StepAttemptBilling {
             return None;
         };
         let admission_id = admission_id_at_start(queued_placement_id.as_deref(), config, run_id);
-        let mut context = RunContext {
-            admission_id: admission_id.map(str::to_owned),
-            ..RunContext::default()
-        };
+        let mut context = RunContext::default();
         context.observe(start, &[]);
         Some(Self {
             open: OpenRun::new(
@@ -336,6 +333,13 @@ impl StepAttemptBilling {
                 self.open.config.auth_selection = Some(auth_selection.clone());
                 self.open.freeze_ts_ms = *ts_ms;
                 self.open.segment_open = true;
+            }
+            BillingEvent::ModelSettings {
+                config,
+                admission_id,
+                ts_ms,
+            } => {
+                self.open.apply_model_settings(config, admission_id, *ts_ms);
             }
             BillingEvent::StepRefused { ts_ms, .. } => {
                 self.open
@@ -458,11 +462,9 @@ fn share_owners<'s>(
 /// seqs, the model each refused step was sent to next, and each step's served speed.
 #[derive(Default)]
 struct RunContext {
-    /// The run's config from each seq on, in seq order: its starts and refreezes.
-    configs: Vec<(u64, RunConfig)>,
+    configs: broca_records::settings_timeline::SettingsTimeline<BillingSettings>,
+    model_settings_seen: bool,
     session: Option<BindIdentity>,
-    /// The `admission_id` of the run's facts, from its start.
-    admission_id: Option<String>,
     scope: Option<broca_protocol::SessionScope>,
     /// The seq of each refused step's refusal.
     refused_at: HashMap<u64, u64>,
@@ -473,17 +475,15 @@ struct RunContext {
     reply_mids: HashMap<u64, String>,
 }
 
+#[derive(Clone)]
+struct BillingSettings {
+    config: RunConfig,
+    admission_id: Option<String>,
+}
+
 impl RunContext {
-    fn read(
-        records: &[BillingRecord],
-        run_id: &RunId,
-        attempts: &[AttemptEvidence],
-        admission_id: Option<String>,
-    ) -> Self {
-        let mut context = RunContext {
-            admission_id,
-            ..RunContext::default()
-        };
+    fn read(records: &[BillingRecord], run_id: &RunId, attempts: &[AttemptEvidence]) -> Self {
+        let mut context = RunContext::default();
         let mut own = false;
         for framed in records {
             if let BillingEvent::RunStarted {
@@ -502,12 +502,25 @@ impl RunContext {
     fn observe(&mut self, framed: &BillingRecord, attempts: &[AttemptEvidence]) {
         match &framed.event {
             BillingEvent::RunStarted {
+                run_id,
+                queued_placement_id,
                 session,
                 config,
                 scope,
                 ..
             } => {
-                self.configs.push((framed.seq, (**config).clone()));
+                self.configs.push(
+                    framed.seq,
+                    BillingSettings {
+                        config: (**config).clone(),
+                        admission_id: admission_id_at_start(
+                            queued_placement_id.as_deref(),
+                            config,
+                            run_id,
+                        )
+                        .map(str::to_owned),
+                    },
+                );
                 self.session = Some(session.clone());
                 self.scope = scope.clone();
             }
@@ -516,19 +529,31 @@ impl RunContext {
                 frozen_render_config,
                 ..
             } => {
-                if let Some((_, config)) = self.configs.last() {
-                    let mut config = config.clone();
-                    config.renderer_version = *renderer_version;
-                    config.frozen_render_config = frozen_render_config.clone();
-                    self.configs.push((framed.seq, config));
+                if let Some(mut settings) = self.configs.latest().cloned() {
+                    settings.config.renderer_version = *renderer_version;
+                    settings.config.frozen_render_config = frozen_render_config.clone();
+                    self.configs.push(framed.seq, settings);
                 }
             }
             BillingEvent::AuthRefrozen { auth_selection, .. } => {
-                if let Some((_, config)) = self.configs.last() {
-                    let mut config = config.clone();
-                    config.auth_selection = Some(auth_selection.clone());
-                    self.configs.push((framed.seq, config));
+                if let Some(mut settings) = self.configs.latest().cloned() {
+                    settings.config.auth_selection = Some(auth_selection.clone());
+                    self.configs.push(framed.seq, settings);
                 }
+            }
+            BillingEvent::ModelSettings {
+                config,
+                admission_id,
+                ..
+            } => {
+                self.model_settings_seen = true;
+                self.configs.push(
+                    framed.seq,
+                    BillingSettings {
+                        config: (**config).clone(),
+                        admission_id: admission_id.clone(),
+                    },
+                );
             }
             BillingEvent::StepRefused { step_id, .. } => {
                 self.refused_at.insert(step_id.0, framed.seq);
@@ -574,12 +599,8 @@ impl RunContext {
     }
 
     /// The run's config in effect when the record at `seq` was written.
-    fn config_at(&self, seq: u64) -> Option<&RunConfig> {
-        self.configs
-            .iter()
-            .rev()
-            .find(|(from, _)| *from < seq)
-            .map(|(_, config)| config)
+    fn config_at(&self, seq: u64) -> Option<&BillingSettings> {
+        self.configs.at(seq.checked_sub(1)?)
     }
 }
 
@@ -591,10 +612,11 @@ fn attempt_fact(
     run_id: &RunId,
     session: &BindIdentity,
     context: &RunContext,
-    config: &RunConfig,
+    settings: &BillingSettings,
     attempt: &AttemptEvidence,
     shares: &[&ModelShare],
 ) -> AttemptFact {
+    let config = &settings.config;
     let service_tiers = attempt.service_tiers.as_ref();
     let legacy_tier = service_tiers.is_none()
         && broca_protocol::frozen_applied_service_tier(&config.frozen_render_config).is_none();
@@ -632,7 +654,17 @@ fn attempt_fact(
     AttemptFact {
         fact_id: attempt_fact_id(source_instance_id, session, run_id, attempt.seq),
         run_id: run_id.clone(),
-        admission_id: context.admission_id.clone(),
+        // Converted legacy histories can have several starts with one id. Their
+        // exports have always named the last start's placement; only an explicit
+        // model change makes the admission part of the attempt's position.
+        admission_id: if context.model_settings_seen {
+            settings.admission_id.clone()
+        } else {
+            context
+                .configs
+                .latest()
+                .and_then(|entry| entry.admission_id.clone())
+        },
         agent_id: context
             .scope
             .as_ref()

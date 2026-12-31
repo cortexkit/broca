@@ -42,7 +42,7 @@ pub(super) fn remove_evidence(
     let root = evidence.root();
     remove_markers(root, markers, || {
         #[cfg(test)]
-        super::tests::at(super::tests::Cut::MarkerRemoved)?;
+        super::super::transaction_tests::at("after undo marker removal")?;
         Ok(())
     })?;
 

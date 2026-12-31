@@ -125,7 +125,7 @@ fn checked_dir(path: &Path, volume: u64) -> CheckResult<(u64, u64)> {
 
 /// Only the restore sentinel belongs to this reader; the retired state format
 /// uses the same filename but is handled by the ordinary startup format check.
-fn has_restore_sentinel(root: &Path) -> CheckResult<bool> {
+pub(in crate::store_replacement) fn has_restore_sentinel(root: &Path) -> CheckResult<bool> {
     let path = root.join(SENTINEL_NAME);
     if !files::regular(&path)? {
         return Ok(false);

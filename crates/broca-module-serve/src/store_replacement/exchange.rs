@@ -8,8 +8,7 @@ use super::evidence::{validate_pair, Evidence, ExchangeState, Journal, JournalPh
 use super::intent::{restore_floors, verify_floors, ComparedIntent};
 use super::paths::{check_paths, UNSAFE_PATH};
 use super::place::verify_stage;
-use super::TypedRecheckError;
-use super::{recheck_for_first_start_typed, CheckError, CheckResult, IndexScope, StateRootLock};
+use super::{recheck_placement, CheckError, CheckResult, StateRootLock};
 
 mod layout;
 mod projection;
@@ -143,19 +142,19 @@ async fn exchange(
     if !freshly_compared {
         endpoints.compare(layout, intent, &mut worked)?;
     }
+    let installed_class = if layout == Layout::Installed {
+        &endpoints.live
+    } else {
+        &endpoints.candidate
+    };
+    if super::closed::heads(installed_class, None)? != intent.closed_at_place
+        || super::closed::marks(evidence.root(), |_| true)? != intent.moved_at_place
+    {
+        return Err(DAMAGED);
+    }
     if let Some(staged) = staged {
         check_receipt(evidence, &undo, &receipt)?;
-        recheck_for_first_start_typed(
-            lock,
-            &staged.entry,
-            staged.format,
-            &binding.addresses,
-            IndexScope::MatchedRun(&binding.run),
-        )
-        .map_err(|error| match error {
-            TypedRecheckError::AddressSetChanged => DAMAGED,
-            TypedRecheckError::Check(error) => error,
-        })?;
+        recheck_placement(lock, &staged, binding)?;
         confirm_start(&journal).await?;
     }
 
@@ -167,6 +166,9 @@ async fn exchange(
 
     let before_rename = || {
         check_receipt(evidence, &undo, &receipt)?;
+        if super::closed::marks(evidence.root(), |_| true)? != intent.moved_at_place {
+            return Err(DAMAGED);
+        }
         verify_floors(evidence, &intent.floors)
     };
     if !complete {

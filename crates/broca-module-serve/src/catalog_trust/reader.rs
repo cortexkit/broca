@@ -519,6 +519,13 @@ impl CatalogTrustReader {
         self.changed.send_replace(());
     }
 
+    /// Whether the last thing known about the model list is its withdrawal, so that every request
+    /// is refused until a verified list is seen. Asks nobody.
+    pub(crate) fn list_withdrawn(&self) -> bool {
+        let durable = self.writer.durable_revision();
+        self.state.lock().unwrap().withdrawal_held(durable)
+    }
+
     /// The next check reads the trust record again, because someone else says that the model list is
     /// withdrawn. That isn't an observation of the record, so what is remembered and saved stays as
     /// it is. A read that is still going on is new enough.

@@ -82,6 +82,17 @@ pub trait LateResultsFeed: Send + Sync {
     ) -> Result<FeedReply, FeedError>;
     /// Acknowledge one provider module's entries through a cursor it returned.
     async fn ack(&self, module: &str, through: &Cursor) -> Result<(), FeedError>;
+
+    /// Confirm the latest scope epoch for a registration recovered from a run.
+    /// The reply itself cannot establish that epoch. A temporary failure leaves
+    /// the entry unacknowledged for the next pull.
+    async fn confirmed_later_epoch(
+        &self,
+        _scope: &broca_protocol::SessionScope,
+        _entry_owner: &str,
+    ) -> Result<Option<u64>, String> {
+        Err("scope confirmation unavailable".into())
+    }
 }
 
 /// One `late_results` reply.
@@ -107,9 +118,9 @@ pub enum FeedError {
 pub enum Classified {
     /// Needs delivery or already has a delivered receipt.
     Delivered,
-    /// Settled without delivery: the call is already terminal, it was
-    /// dispatched elsewhere, its scope does not match, its kind is unknown, or no registration
-    /// names its lineage. A no-op never closes an open call.
+    /// Nothing is owed, the entry is not a terminal, or its provider, receiving
+    /// program and call key do not identify a registered call in this chat.
+    /// A no-op never closes an open call.
     NoOp,
     /// The intent is durable in an open run, but neither terminal nor held record is synced yet.
     Pending,
@@ -123,28 +134,34 @@ impl Classified {
     }
 }
 
+/// A mismatched terminal identifies a waiting call, but none of its payload, not even
+/// a provider's reason for saying the command never ran, may cross into the chat.
+#[derive(Clone, Copy)]
+pub enum LateAnswer<'a> {
+    Matched(&'a LateEntry),
+    ScopeMismatch { event_id: &'a str },
+}
+
+impl<'a> LateAnswer<'a> {
+    pub fn event_id(self) -> &'a str {
+        match self {
+            Self::Matched(entry) => &entry.event_id,
+            Self::ScopeMismatch { event_id } => event_id,
+        }
+    }
+}
+
 /// Delivers one settled entry to the call's run or saves it in the frozen chat.
 #[async_trait]
 pub trait HeldDelivery: Send + Sync {
-    /// Hand an entry to the owner of the held call `tool_call_id`. `Ok(())` means the entry
-    /// has a durable disposition, not necessarily a tool terminal.
-    async fn deliver(
-        &self,
-        registration: &LateResultRegistration,
-        tool_call_id: &ToolCallId,
-        entry: &LateEntry,
-    ) -> Result<(), String>;
-
-    #[doc(hidden)]
+    /// Hand the answer to the owner of the held call. Only a durable disposition
+    /// lets intake acknowledge this entry.
     async fn deliver_outcome(
         &self,
         registration: &LateResultRegistration,
         tool_call_id: &ToolCallId,
-        entry: &LateEntry,
-    ) -> Result<HeldDeliveryOutcome, String> {
-        self.deliver(registration, tool_call_id, entry).await?;
-        Ok(HeldDeliveryOutcome::Delivered)
-    }
+        answer: LateAnswer<'_>,
+    ) -> Result<HeldDeliveryOutcome, String>;
 
     /// Deliver the entry, the terminal of a call handed back for the person's steer, to the
     /// call's session as a notice from the call's provider. `Ok` means the notice is durable in
@@ -153,7 +170,7 @@ pub trait HeldDelivery: Send + Sync {
         &self,
         _registration: &LateResultRegistration,
         _call: &YieldedCall,
-        _entry: &LateEntry,
+        _answer: LateAnswer<'_>,
     ) -> Result<NoticeOutcome, String> {
         Err("this intake delivers no notices".into())
     }
@@ -329,8 +346,8 @@ pub struct LateResultsIntake {
     unread: Mutex<Unread>,
     sweep_after: tokio::sync::Mutex<Option<(String, String)>>,
     delivery_failures: Mutex<HashMap<IntakeKey, DeliveryFailure>>,
-    /// Entries whose chat refused them with `HELD_UNTIL_THAW`. Their chat isn't asked again while it
-    /// is still frozen, and the wait is logged once.
+    /// Entries whose chat refused them with `HELD_UNTIL_THAW`. They keep waiting while only the
+    /// freeze applies and the chat has not saved an answer.
     waiting_for_thaw: Mutex<HashSet<IntakeKey>>,
     /// When feeds were last read because calls had ended.
     ended_calls_read: Mutex<Option<tokio::time::Instant>>,
@@ -556,6 +573,19 @@ impl LateResultsIntake {
             Some(runtime) => {
                 let addr =
                     broca_session_store::backend::SessionAddr(broca_core::session_addr(bind));
+                if matches!(
+                    runtime
+                        .backend(broca_records::session_storage::StorageClass::Durable)
+                        .restore_key_absent(&addr),
+                    Ok(true)
+                ) {
+                    // A registration copied beside a permanently closed chat cannot keep a feed
+                    // running or deliver a result to that chat.
+                    return LineageView {
+                        source: Source::Gone,
+                        delivered: HashMap::new(),
+                    };
+                }
                 // Left only when that is certain: the registrations of a session that was left go,
                 // and its answers are acknowledged. Until it is, a head that can't be read makes
                 // the session unreadable below, and its entries wait.
@@ -765,6 +795,11 @@ impl LateResultsIntake {
     pub(crate) async fn tick_for_test(&self, module: &str) -> Result<(), FeedError> {
         self.pull_round(module, &Puller::new(), &mut HashMap::new())
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn round_for_test(&self, module: &str) -> bool {
+        self.round(module, &Puller::new(), false).await
     }
 
     /// One round of the module's puller: the next owed pages pulled and settled, each session
@@ -1115,7 +1150,7 @@ impl LateResultsIntake {
         Ok((settled, pinned))
     }
 
-    /// Whether the entry's chat refused it until the thaw and is still frozen.
+    /// Whether a previous refusal still applies to this entry.
     fn still_waits_for_thaw(
         &self,
         key: &IntakeKey,
@@ -1133,7 +1168,8 @@ impl LateResultsIntake {
                 })
                 .and_then(|row| views.get(&row.call.bind))
                 .is_some_and(|view| {
-                    matches!(&view.source, Source::Stored(stored) if stored.kept_by_freeze())
+                    matches!(&view.source, Source::Stored(stored)
+                        if stored.still_defers_files(&entry.call_key))
                 })
     }
 
@@ -1227,15 +1263,6 @@ impl LateResultsIntake {
             // registered before its key was sent, so this entry can never be delivered.
             return Ok(Classified::NoOp);
         };
-        if !scope_matches(&row.call, entry) {
-            tracing::warn!(
-                target: "late_results",
-                module,
-                call_key = entry.call_key,
-                "late-results entry does not match its registration's scope"
-            );
-            return Ok(Classified::NoOp);
-        }
         if let Some(disposition) = self.store.receipt(&entry.intake_key(module))? {
             return Ok(match disposition {
                 Disposition::Delivered => Classified::Delivered,
@@ -1284,6 +1311,38 @@ impl LateResultsIntake {
         })
     }
 
+    /// Only a still-owed terminal reaches this check. Earlier checks have already
+    /// established the provider, receiving program, call key and the chat that owns the call.
+    async fn checked_answer<'a>(
+        &self,
+        stored: &StoredLineage,
+        row: &RegistrationRow,
+        entry: &'a LateEntry,
+    ) -> Result<LateAnswer<'a>, String> {
+        if scope_matches(&row.call, entry) {
+            return Ok(LateAnswer::Matched(entry));
+        }
+        if let Some(scope) = &row.call.scope {
+            if row.state == RegistrationState::Registered
+                && entry.scope_epoch > scope.scope_epoch
+                && same_chat(scope, entry)
+                && stored.has_run_scope(&row.call.call_key, scope)
+                && self
+                    .feed
+                    .confirmed_later_epoch(scope, &entry.owner)
+                    .await?
+                    .is_some_and(|latest| entry.scope_epoch <= latest)
+            {
+                return Ok(LateAnswer::Matched(entry));
+            }
+        }
+        tracing::warn!(target: "late_results", module = %row.call.module, call_key = %row.call.call_key,
+            "late-results entry does not match its registration's scope");
+        Ok(LateAnswer::ScopeMismatch {
+            event_id: &entry.event_id,
+        })
+    }
+
     /// Deliver the settled entries that need a delivery, then record their receipts. A delivered
     /// receipt is written only after the terminal or saved result is durable.
     async fn deliver_settled(
@@ -1320,19 +1379,21 @@ impl LateResultsIntake {
                     Source::Stored(stored) => Some(stored),
                     Source::Left(..) | Source::Gone | Source::Unknown => None,
                 });
-            if stored.is_some_and(|stored| stored.confirms_saved_event(module, entry)) {
+            let Some(stored) = stored else {
+                return Err("missing chat for a late reply".into());
+            };
+            if stored.confirms_saved_event(module, entry) {
                 self.store
                     .record_receipt(&key, &entry.kind, Disposition::Delivered)?;
                 continue;
             }
-            if let Some((tool_call_id, tool_name)) =
-                stored.and_then(|stored| stored.yielded_call(&entry.call_key))
-            {
+            let answer = self.checked_answer(stored, row, entry).await?;
+            if let Some((tool_call_id, tool_name)) = stored.yielded_call(&entry.call_key) {
                 let call = YieldedCall {
                     tool_call_id,
                     tool_name,
                 };
-                let disposition = match self.delivery.notice(&row.call, &call, entry).await? {
+                let disposition = match self.delivery.notice(&row.call, &call, answer).await? {
                     NoticeOutcome::Delivered => Disposition::Delivered,
                     NoticeOutcome::Refused(reason) => {
                         tracing::warn!(
@@ -1356,8 +1417,7 @@ impl LateResultsIntake {
                 self.store.record_receipt(&key, &entry.kind, disposition)?;
                 continue;
             }
-            let held_call_id = match stored.and_then(|stored| stored.held_call_id(&entry.call_key))
-            {
+            let held_call_id = match stored.held_call_id(&entry.call_key) {
                 Some(id) => id,
                 None => {
                     // Nothing to deliver as a tool result: settle the entry as a no-op.
@@ -1368,7 +1428,7 @@ impl LateResultsIntake {
             };
             let outcome = self
                 .delivery
-                .deliver_outcome(&row.call, &held_call_id, entry)
+                .deliver_outcome(&row.call, &held_call_id, answer)
                 .await?;
             let disposition = match outcome {
                 HeldDeliveryOutcome::Delivered | HeldDeliveryOutcome::Saved => {
@@ -1382,6 +1442,10 @@ impl LateResultsIntake {
                     Disposition::Delivered
                 }
                 HeldDeliveryOutcome::NoOp(reason) => {
+                    // The writer saw a close or a different saved event after this
+                    // snapshot. Reclassify the next entry from the newer records;
+                    // it could be the event that actually won.
+                    views.remove(&row.call.bind);
                     settled_without_delivery(module, entry, reason);
                     Disposition::NoOp
                 }
@@ -1565,15 +1629,16 @@ fn settled_without_delivery(module: &str, entry: &LateEntry, reason: &str) -> Cl
     Classified::NoOp
 }
 
+fn same_chat(scope: &broca_protocol::SessionScope, entry: &LateEntry) -> bool {
+    broca_protocol::same_owner_string(&scope.owner.as_owner_string(), &entry.owner)
+        && scope.scope_ref == entry.scope_ref
+}
+
 fn scope_matches(registration: &LateResultRegistration, entry: &LateEntry) -> bool {
-    match &registration.scope {
-        Some(scope) => {
-            broca_protocol::same_owner_string(&scope.owner.as_owner_string(), &entry.owner)
-                && scope.scope_ref == entry.scope_ref
-                && scope.scope_epoch == entry.scope_epoch
-        }
-        None => true,
-    }
+    registration
+        .scope
+        .as_ref()
+        .is_none_or(|scope| scope.scope_epoch == entry.scope_epoch && same_chat(scope, entry))
 }
 
 /// Whether an entry of this kind settles its call: `result`, `not_started` and `expired` do.

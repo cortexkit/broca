@@ -534,6 +534,7 @@ impl<B: SessionBackend> Session<B> {
                 conversation
                     .apply_at(Some(kept_seq), kept)
                     .map_err(fold_error)?;
+                operations.observe_model_answer(kept);
                 activity.note(kept_seq, kept);
             }
             let after_gap = ledger_after_gap.is_some_and(|first| at >= first);
@@ -574,7 +575,7 @@ impl<B: SessionBackend> Session<B> {
                 && matches!(record, Record::RunEnd(_) | Record::Pause(_))
                 && operations.check_prepaid_run_transitions(record).is_err();
             if !skip_fold {
-                reply_fallbacks.note(*seq, record);
+                reply_fallbacks.note_in_fold(*seq, record, &operations);
                 fold_media(
                     &mut media,
                     media_through,
@@ -588,6 +589,11 @@ impl<B: SessionBackend> Session<B> {
             // Other harvested records still fold without a sequence.
             let record_seq = match record {
                 Record::Attempt(attempt) if attempt.prepaid_refusal.is_some() => Some(*seq),
+                Record::Attempt(_)
+                    if super::store_features::state_has_model_change(&operations) =>
+                {
+                    Some(*seq)
+                }
                 Record::WriterOpened(opened) if opened.opening_agent_id.is_some() => Some(*seq),
                 _ => None,
             };
@@ -643,6 +649,9 @@ impl<B: SessionBackend> Session<B> {
             }
             activity.note(*seq, record);
             conversation.enrolled(operations.enrolled_through());
+            if !skip_fold {
+                conversation.apply_model_boundary_at(*seq, record);
+            }
         }
         for (seq, kept) in kept_transcript {
             fold_media(
@@ -654,6 +663,7 @@ impl<B: SessionBackend> Session<B> {
                 &operations,
             );
             conversation.apply_at(Some(seq), kept).map_err(fold_error)?;
+            operations.observe_model_answer(kept);
             activity.note(seq, kept);
         }
         if !display_facts && !selected_turn && defer_repair {
@@ -975,10 +985,28 @@ impl<B: SessionBackend> Session<B> {
         };
         session.fence_checkpoint(&settled, segment_features).await?;
         let version = session.version;
+        let mut repair_base = checkpoint.conversation.clone();
+        if session
+            .head
+            .names(broca_records::floor::MODEL_CHANGE_FEATURE)
+        {
+            let mut retained: Vec<_> = ledger
+                .iter()
+                .map(|(seq, record)| (*seq, record))
+                .chain(transcript.iter().map(kept_record))
+                .filter(|(seq, _)| {
+                    checkpoint
+                        .transcript_base
+                        .is_none_or(|through| *seq > through)
+                })
+                .collect();
+            retained.sort_unstable_by_key(|(seq, _)| *seq);
+            repair_base.carry_model_boundaries(retained);
+        }
         let checkpoint_body = Checkpoint {
             covers_through: intent_seq,
             next_seq: intent_seq + 1,
-            conversation: checkpoint.conversation.clone(),
+            conversation: repair_base.clone(),
             operational: settled.clone(),
             transcript_base: checkpoint.transcript_base,
             ledger_base: Some(intent_seq),
@@ -1013,7 +1041,7 @@ impl<B: SessionBackend> Session<B> {
             let mut out = encoder
                 .checkpoint(&checkpoint_body)?
                 .into_written(&mut encoder);
-            let mut conversation = checkpoint.conversation.clone();
+            let mut conversation = repair_base;
             let mut numbered = settled.clone();
             let mut window = OpenLogIndex::from_checkpoint(activity_ms, intent_seq + 1);
             let mut batch_start = 0;
@@ -1037,6 +1065,7 @@ impl<B: SessionBackend> Session<B> {
                 out.extend(encoder.copy_batch(&kept)?.into_written(&mut encoder));
                 batch_start = batch_end;
             }
+            conversation.replay_model_boundaries(intent_seq);
             let mut batch = vec![Record::WriterOpened(WriterOpened {
                 generation: session.head.generation,
                 opening_agent_id: None,
@@ -1110,7 +1139,10 @@ impl<B: SessionBackend> Session<B> {
                     Stream::Transcript => conversation
                         .apply_at(Some(first + offset as u64), record)
                         .map_err(fold_error)?,
-                    Stream::Ledger => operations.apply(record).map_err(operations_error)?,
+                    Stream::Ledger => {
+                        conversation.apply_model_boundary_at(first + offset as u64, record);
+                        operations.apply(record).map_err(operations_error)?;
+                    }
                 }
             }
             let encoded = encoder.batch(&batch)?;

@@ -1,6 +1,21 @@
 use super::*;
 use broca_session_store::record::{CancelPoint, CancelRequest};
 
+#[test]
+fn missing_calls_are_displaced_only_from_an_older_writer_generation() {
+    use broca_session_store::codec::Id128;
+
+    let namespace = (Id128([0x12; 16]), Id128([0x34; 16]));
+    assert!(!displaced_key(
+        "12121212121212121212121212121212:g3434343434343434.1",
+        namespace,
+    ));
+    assert!(displaced_key(
+        "12121212121212121212121212121212:g5656565656565656.1",
+        namespace,
+    ));
+}
+
 fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
     let intent = Record::ToolIntent(ToolIntent {
         run_id: "run".into(),
@@ -38,10 +53,13 @@ fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
     (
         StoredLineage::from(HeldCallRecords {
             records,
+            run_scopes: Vec::new(),
             run: None,
             foreign: Vec::new(),
             confirmed_through: u64::MAX,
             frozen: false,
+            session_hold_on: false,
+            replaced_namespace: None,
         }),
         RegistrationRow {
             call: LateResultRegistration {
@@ -89,6 +107,7 @@ fn a_store_cancel_settles_without_delivery_before_the_run_ends() {
         Record::CancelRequest(CancelRequest {
             run_id: "run".into(),
             at: CancelPoint::Now,
+            reason: None,
         }),
     ));
     assert_eq!(view.classify("tools", &entry, &row), Classified::NoOp);
@@ -112,6 +131,7 @@ fn a_store_cancel_intent_does_not_settle_the_feed_of_a_frozen_chat() {
         Record::CancelRequest(CancelRequest {
             run_id: "run".into(),
             at: CancelPoint::Now,
+            reason: None,
         }),
     ));
     assert!(matches!(

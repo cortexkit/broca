@@ -240,6 +240,7 @@ async fn harness_freeze_held_interrupt_needs_a_recorded_cancel_to_end_the_pause(
         &[Record::CancelRequest(CancelRequest {
             run_id: "r1".into(),
             at: CancelPoint::Now,
+            reason: None,
         })],
     )
     .await;

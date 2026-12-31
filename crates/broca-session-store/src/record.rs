@@ -39,6 +39,7 @@ use crate::{message, values};
 mod account_wait;
 mod billing_binding;
 mod harness_move;
+mod model_change;
 mod model_choice;
 mod opening_agent_id;
 mod outcome_display;
@@ -60,6 +61,8 @@ pub use harness_move::{
     HarnessExported, HarnessFrozen, HarnessHeldResult, HarnessPackage, HarnessThawed,
     HookedHeldResult,
 };
+pub(crate) use model_change::ReplacedSettings;
+pub use model_change::{ModelChange, ModelChangePhase, RunSettings};
 pub use model_choice::{ModelFollow, ModelMoment, ModelTiming};
 pub use opening_agent_id::{InvalidOpeningAgentId, OpeningAgentId};
 pub use queued_admission::QueuedAdmission;
@@ -2813,6 +2816,8 @@ message! {
     pub struct CancelRequest {
         1 req run_id: String,
         2 req at: CancelPoint,
+        /// Why the caller stopped the run, for provider withdrawal after a restart.
+        3 opt reason: String,
     }
 }
 
@@ -3167,6 +3172,7 @@ records! {
         121 QueuedSpendRetry,
         122 BillingBinding,
         123 StepSpendQuestion boxed,
+        124 ModelChange boxed,
     }
 }
 

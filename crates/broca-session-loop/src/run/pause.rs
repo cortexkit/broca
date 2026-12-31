@@ -344,6 +344,7 @@ pub(super) async fn write_pause<W: Writer, P, T>(
     pause: Pause,
     held: Option<&BatchCtx>,
 ) -> Result<Finished, LoopError> {
+    super::spend_check::save_limit(writer, seams, &pause).await?;
     let run_id = pause.run_id.as_str();
     let reason = pause.reason;
     let cancelled_now = seams.cancel.is_cancelled();

@@ -417,6 +417,25 @@ pub trait Provider: Send + Sync {
         self.try_render_request(opts).map(|bytes| bytes.len())
     }
 
+    /// With a captured-media renderer, measure text bytes and the tokens of the media it emitted.
+    /// Otherwise callers use their original text-only size estimate.
+    fn media_input_tokens(
+        &self,
+        _opts: &CallOptions,
+    ) -> Option<Result<u64, Box<broca_protocol::ProviderError>>> {
+        None
+    }
+
+    fn spend_input_tokens(
+        &self,
+        opts: &CallOptions,
+    ) -> Result<u64, Box<broca_protocol::ProviderError>> {
+        self.media_input_tokens(opts).unwrap_or_else(|| {
+            self.try_render_request(opts)
+                .map(|bytes| bytes.len() as u64 / 4)
+        })
+    }
+
     /// This provider's renderer version (recorded in `run_config`; a change busts
     /// resume). Defaults to the shared canonical renderer's version.
     fn renderer_version(&self) -> u32 {
@@ -760,6 +779,13 @@ impl Provider for Box<dyn Provider> {
 
     fn request_len(&self, opts: &CallOptions) -> Result<usize, Box<broca_protocol::ProviderError>> {
         (**self).request_len(opts)
+    }
+
+    fn media_input_tokens(
+        &self,
+        opts: &CallOptions,
+    ) -> Option<Result<u64, Box<broca_protocol::ProviderError>>> {
+        (**self).media_input_tokens(opts)
     }
 
     fn output_limits(&self) -> Option<crate::output_reservation::OutputLimits> {

@@ -200,6 +200,38 @@ pub async fn prepare<E>(
     .await
 }
 
+/// Prepare just the backup chats in a working class that also holds private copies of
+/// local part sources. Those sources are readable but are never settled or rewritten.
+pub async fn prepare_place<E>(
+    working_root: &Path,
+    addresses: &[SessionAddr],
+    deployment: Arc<DeploymentKey>,
+    at_ms: u64,
+    progress: impl FnMut(Progress) -> Result<(), E>,
+) -> Result<Prepared, PrepareError> {
+    prepare_copy(
+        Source::Place,
+        working_root,
+        addresses,
+        deployment,
+        at_ms,
+        progress,
+    )
+    .await
+}
+
+/// Resolve the installed chats' earlier parts, and every retained chat's references into a
+/// replaced history, using the files that will become live.
+pub async fn check_place_parts<E>(
+    class_root: &Path,
+    installed: &[SessionAddr],
+    replaced: &[SessionAddr],
+    deployment: &DeploymentKey,
+    mut progress: impl FnMut(Progress) -> Result<(), E>,
+) -> Result<(), PrepareError> {
+    earlier::check_place(class_root, installed, replaced, deployment, &mut progress).await
+}
+
 /// Prepare the original local files for Undo, with the same requirements as [`prepare`].
 /// Unlike a move in a backup, the local move may have completed on the other computer.
 /// Keep the chat closed under the original move ID until the coordinator confirms its home.
@@ -223,6 +255,7 @@ pub async fn prepare_undo<E>(
 
 enum Source {
     Backup,
+    Place,
     Original,
 }
 
@@ -236,12 +269,14 @@ async fn prepare_copy<E>(
 ) -> Result<Prepared, PrepareError> {
     check_marker(working_root)?;
     let class_root = working_root.join(StorageClass::Durable.store_dir());
-    let heads = check_heads(&class_root, addresses, &deployment, &mut progress)?;
-    let named_parts = earlier::check(&class_root, &heads, &deployment, &mut progress).await?;
+    let place = matches!(source, Source::Place);
+    let heads = check_heads(&class_root, addresses, &deployment, !place, &mut progress)?;
+    let named_parts =
+        earlier::check(&class_root, &heads, &deployment, place, &mut progress).await?;
     let parts = RootParts::new(&class_root, working_root, Arc::clone(&deployment));
     let mut trials = BTreeMap::new();
     for (addr, (head, version)) in &heads {
-        if matches!(source, Source::Backup)
+        if matches!(source, Source::Backup | Source::Place)
             && matches!(head.residence, Residence::Moving(_))
             && !named_parts.contains(addr)
         {
@@ -266,7 +301,7 @@ async fn prepare_copy<E>(
     )
     .await?;
     // The references were readable before repair. They must still name the same incarnations.
-    earlier::open_each(&class_root, &heads, &deployment, async |_| Ok(())).await?;
+    earlier::open_each(&class_root, &heads, &deployment, place, async |_| Ok(())).await?;
     finish(working_root, heads, settled)
 }
 
@@ -453,11 +488,12 @@ fn check_heads<E>(
     class_root: &Path,
     addresses: &[SessionAddr],
     deployment: &DeploymentKey,
+    exact: bool,
     progress: &mut impl FnMut(Progress) -> Result<(), E>,
 ) -> Result<BTreeMap<SessionAddr, (Head, Version)>, PrepareError> {
     if addresses.iter().any(|addr| !is_address(&addr.0))
         || addresses.windows(2).any(|pair| pair[0] >= pair[1])
-        || published_addresses(class_root)? != addresses
+        || (exact && published_addresses(class_root)? != addresses)
     {
         return Err(PrepareError::BadInput);
     }

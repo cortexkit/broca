@@ -352,15 +352,16 @@ impl WireFamily for OpenAiResponsesChatgpt {
         payloads: &[crate::media_render::InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> serde_json::Value {
-        let media = crate::media_render::MediaRender { frozen, payloads };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| body.to_value(),
-        )
+        crate::media_render::tracked(frozen, payloads, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| body.to_value(),
+            )
+        })
     }
 
     fn render_with_media_and_provenance(
@@ -370,15 +371,16 @@ impl WireFamily for OpenAiResponsesChatgpt {
         payloads: &[crate::media_render::InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Vec<u8> {
-        let media = crate::media_render::MediaRender { frozen, payloads };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| body.canonical_bytes(),
-        )
+        crate::media_render::tracked(frozen, payloads, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| body.canonical_bytes(),
+            )
+        })
     }
 
     fn endpoint(

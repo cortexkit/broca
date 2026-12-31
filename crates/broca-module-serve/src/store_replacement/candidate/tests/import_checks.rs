@@ -96,7 +96,6 @@ async fn equal_randomized_setup_keeps_local_bytes_but_a_damaged_duplicate_refuse
     assert_ne!(local, fs::read(rig.entry().join(&relative)).unwrap());
     let mark = Path::new("retained").join(&address.0);
     write(&rig.entry().join(&mark), b"");
-    write(&rig.live().join(&mark), b"");
 
     let lock = rig.lock();
     let evidence = Evidence::new(&lock, RUN).unwrap();

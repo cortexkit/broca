@@ -24,7 +24,16 @@ pub(super) fn hold<P>(answer: AccountContinueAnswer, ask_again: Option<u64>) -> 
 }
 
 /// A refusal as the run loop acts on it.
-pub(super) fn refusal<P>(refusal: ContinueRefusal) -> Answer<P> {
+pub(super) fn refusal<P>(
+    refusal: ContinueRefusal,
+    budget: Option<&broca_session_loop::spend_limit::RunBudget>,
+) -> Answer<P> {
+    if broca_protocol::error::spending_placement_changed(
+        &refusal.routing_code,
+        Some(&refusal.detail),
+    ) {
+        return Answer::End(Box::new(super::settled_run::placement_changed(budget)));
+    }
     let ask_again = refusal_asks_again_at(&refusal.routing_code, &refusal.detail);
     let answer = super::continuation_refusal::answer(refusal);
     match ask_again {

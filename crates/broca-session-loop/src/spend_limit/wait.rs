@@ -2,6 +2,7 @@
 //! starts at the unanswered request, not when an actor next opens the chat.
 
 use broca_session_store::fold::operations::Run;
+use broca_session_store::record::RunStart;
 
 pub fn check_deadline(since: u64, finished_step: bool, refuse_at_limit: bool) -> Option<u64> {
     (!finished_step || refuse_at_limit).then(|| since.saturating_add(60_000))
@@ -38,19 +39,32 @@ impl CheckWait {
     }
 
     pub fn from_run(run: &Run, since: u64) -> Self {
-        let refuse = run
-            .start
-            .as_ref()
-            .and_then(|start| start.run_choices.as_ref())
-            .is_some_and(|choices| choices["config"]["on_spend_limit"] == "refuse");
+        let refuse = run.start.as_ref().is_some_and(Self::refuses_at_limit);
         Self {
             since,
             deadline: check_deadline(since, run.completed_steps != 0, refuse),
         }
     }
 
+    pub fn refuses_at_limit(start: &RunStart) -> bool {
+        start.refuse_spend_limit == Some(true)
+            || start
+                .run_choices
+                .as_ref()
+                .is_some_and(|choices| choices["config"]["on_spend_limit"] == "refuse")
+    }
+
     pub fn expired(self, now: u64) -> bool {
         self.deadline.is_some_and(|end| now >= end)
+    }
+
+    pub(crate) fn bound(self, call: tokio::time::Instant, now: u64) -> tokio::time::Instant {
+        self.deadline.map_or(call, |end| {
+            call.min(
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(end.saturating_sub(now)),
+            )
+        })
     }
 
     /// Ask after one, two, four and eight seconds, then at most fifteen seconds

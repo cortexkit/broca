@@ -23,6 +23,10 @@ use super::{unserved, StoreActor};
 use crate::actor::WarmOutcome;
 use crate::executor::{WarmBase, WarmError, WarmJob};
 
+/// When an idle refresh that had no spending answer is tried again. Each try rebuilds the request
+/// and may ask for the account's quota, and at most 30 seconds are left before the cache expires.
+const SKIPPED_WARM_RETRY_MS: u64 = 5_000;
+
 /// A refresh is billed to its run but must not consume the run's own spending reservation.
 fn billing(
     reservation: Option<&broca_session_loop::spend_limit::Reservation>,
@@ -68,6 +72,10 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         reply: oneshot::Sender<WarmOutcome>,
         idle_auto: bool,
     ) {
+        if let Some(refusal) = self.payer_warm_refusal() {
+            let _ = reply.send(refusal);
+            return;
+        }
         if self.current_terminal_quarantined() || self.current_pending_terminal() {
             let _ = reply.send(WarmOutcome::Error(
                 crate::spend_card::terminal::REFUSAL.to_owned(),
@@ -412,7 +420,12 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         let (sent, reservation) = match result {
             Ok(sent) => sent,
             Err(error) => {
-                if pending.idle_auto {
+                if pending.idle_auto && matches!(error, WarmError::SpendingCheckSkipped(_)) {
+                    if let Some(registry) = self.registry.as_ref().filter(|_| !pending.overtaken) {
+                        let now = (self.now_ms)();
+                        registry.arm_idle_warm(&self.key, now + SKIPPED_WARM_RETRY_MS, now);
+                    }
+                } else if pending.idle_auto {
                     let reason = match error {
                         WarmError::Withheld(_) => crate::registry::WARM_WITHHELD,
                         _ => "warm_failed",

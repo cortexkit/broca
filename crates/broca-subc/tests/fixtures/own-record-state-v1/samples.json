@@ -1,0 +1,91 @@
+{
+  "cases": [
+    {
+      "name": "absent",
+      "reply": {
+        "result": {
+          "state": "absent"
+        }
+      },
+      "request": {
+        "method": "credential.own_record_state",
+        "params": {
+          "credential_id": "opaque:broca-missing:1"
+        }
+      }
+    },
+    {
+      "name": "retired",
+      "reply": {
+        "result": {
+          "state": "retired"
+        }
+      },
+      "request": {
+        "method": "credential.own_record_state",
+        "params": {
+          "credential_id": "opaque:broca-retired:1"
+        }
+      }
+    },
+    {
+      "name": "unreadable",
+      "reply": {
+        "result": {
+          "state": "unreadable"
+        }
+      },
+      "request": {
+        "method": "credential.own_record_state",
+        "params": {
+          "credential_id": "opaque:broca-damaged:1"
+        }
+      }
+    },
+    {
+      "name": "no_permission",
+      "reply": {
+        "result": {
+          "state": "no_permission"
+        }
+      },
+      "request": {
+        "method": "credential.own_record_state",
+        "params": {
+          "credential_id": "opaque:broca-denied:1"
+        }
+      }
+    },
+    {
+      "name": "available",
+      "reply": {
+        "result": {
+          "state": "available"
+        }
+      },
+      "request": {
+        "method": "credential.own_record_state",
+        "params": {
+          "credential_id": "opaque:broca-deployment:1"
+        }
+      }
+    },
+    {
+      "name": "foreign_name",
+      "reply": {
+        "result": {
+          "error": {
+            "class": "permanent",
+            "code": "not_found"
+          }
+        }
+      },
+      "request": {
+        "method": "credential.own_record_state",
+        "params": {
+          "credential_id": "opaque:aft-key:1"
+        }
+      }
+    }
+  ]
+}

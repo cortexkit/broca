@@ -340,6 +340,9 @@ struct Rig {
     door: Arc<FakeDoor>,
 }
 
+#[path = "agent_data/folder_evidence.rs"]
+mod folder_evidence;
+
 struct NoRuns;
 #[async_trait]
 impl broca_module::executor::RunExecutor for NoRuns {}
@@ -369,25 +372,26 @@ async fn rig_exporting(
     usage: bool,
 ) -> Rig {
     std::fs::create_dir_all(&path).unwrap();
-    let mut runtime = broca_module::store_open::StoreRuntime::open(
-        &path,
-        key,
-        Arc::new(NoRuns),
-        std::time::Duration::from_secs(60),
-    )
-    .await
-    .unwrap()
-    .with_part_folders(vec![broca_module::chat_parts::PartFolder {
-        store: THEIR_STORE,
-        root: path.join(THEIR_STORE),
-    }]);
     let index = Arc::new(broca_store::SqliteStore::open(path.join("run-index.db")).unwrap());
-    if usage {
-        runtime = runtime.with_billing(broca_module::store_billing::StoreBilling {
+    let setup = broca_module::store_open::StoreRuntimeSetup {
+        outgoing_receipts: None,
+        state_root: path.clone(),
+        run_index: Some(index.clone()),
+        executor: Arc::new(NoRuns),
+        idle_ttl: std::time::Duration::from_secs(60),
+        import_roots: None,
+        omp_agent_folders: Default::default(),
+        billing: usage.then(|| broca_module::store_billing::StoreBilling {
             index: index.clone(),
-        });
-    }
-    let runtime = Arc::new(runtime);
+        }),
+        run_events: None,
+        send_states: None,
+        part_folders: vec![broca_module::chat_parts::PartFolder {
+            store: THEIR_STORE,
+            root: path.join(THEIR_STORE),
+        }],
+    };
+    let runtime = Arc::new(setup.open(key).await.unwrap());
     // Boot's census: every session already stored here is in the session-ref index.
     broca_store::session_refs::migrate(
         &path.join("run-index.db"),

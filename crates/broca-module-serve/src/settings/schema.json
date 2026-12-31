@@ -290,7 +290,7 @@
                   "properties": {
                     "kind": {
                       "const": "markers",
-                      "title": "Choice",
+                      "title": "What to use",
                       "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
@@ -329,14 +329,14 @@
                   "properties": {
                     "kind": {
                       "const": "retention",
-                      "title": "Choice",
+                      "title": "What to use",
                       "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
                     },
                     "retention": {
                       "type": "string",
-                      "title": "Provider retention preference",
+                      "title": "How long the provider should keep it",
                       "description": "How long the provider should retain cached content. Empty uses the provider's usual behaviour.",
                       "default": ""
                     }
@@ -388,7 +388,7 @@
               "properties": {
                 "kind": {
                   "const": "none",
-                  "title": "Choice",
+                  "title": "What to use",
                   "description": "The option to use.",
                   "x-ck-required": true,
                   "type": "string"
@@ -405,7 +405,7 @@
               "properties": {
                 "kind": {
                   "const": "transform",
-                  "title": "Choice",
+                  "title": "What to use",
                   "description": "The option to use.",
                   "x-ck-required": true,
                   "type": "string"
@@ -429,7 +429,7 @@
               "properties": {
                 "kind": {
                   "const": "compaction",
-                  "title": "Choice",
+                  "title": "What to use",
                   "description": "The option to use.",
                   "x-ck-required": true,
                   "type": "string"
@@ -464,7 +464,7 @@
                   "properties": {
                     "kind": {
                       "const": "none",
-                      "title": "Choice",
+                      "title": "What to use",
                       "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
@@ -481,7 +481,7 @@
                   "properties": {
                     "kind": {
                       "const": "transform",
-                      "title": "Choice",
+                      "title": "What to use",
                       "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
@@ -505,7 +505,7 @@
                   "properties": {
                     "kind": {
                       "const": "compaction",
-                      "title": "Choice",
+                      "title": "What to use",
                       "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"

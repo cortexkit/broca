@@ -176,7 +176,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         | Record::AccountWait(_) => true,
                         Record::QueuedAdmission(_)
                         | Record::QueuedSpendRetry(_)
-                        | Record::StepSpendQuestion(_) => false,
+                        | Record::StepSpendQuestion(_)
+                        | Record::ModelChange(_) => false,
                         _ => false,
                     }
                 })

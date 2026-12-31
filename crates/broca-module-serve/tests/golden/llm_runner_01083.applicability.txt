@@ -9,13 +9,13 @@ N/A session_hold_join: missing groups: session_hold
 N/A session_hold_restart: missing groups: session_hold
 N/A session_hold_stranger: missing groups: session_hold
 N/A start_refused: adapter cannot arrange a pre-step refusal for the queued send
-N/A turn_end_stamp_read_opt_in: adapter supplies no admission plan
-N/A turn_end_stamp_no_word: adapter supplies no admission plan
+PASS turn_end_stamp_read_opt_in
+PASS turn_end_stamp_no_word
 N/A turn_end_stamp_read_undeclared_refused: runner declares turn_end_stamp
-N/A turn_end_stamp_display_row: adapter supplies no admission plan
-N/A turn_end_stamp_run_started: adapter supplies no admission plan
-N/A turn_end_stamp_head_plan_reply: adapter supplies no admission plan
-N/A turn_end_stamp_mid_run_apply: adapter supplies no admission plan
+PASS turn_end_stamp_display_row
+PASS turn_end_stamp_run_started
+PASS turn_end_stamp_head_plan_reply
+N/A turn_end_stamp_mid_run_apply: no mid-run apply at the held-tool boundary; the adapter did not establish a riding point
 N/A on_spend_limit_refuse_before_start: missing groups: on_spend_limit
 N/A on_spend_limit_refuse_mid_run: missing groups: on_spend_limit
 N/A on_spend_limit_absent_pauses: missing groups: on_spend_limit

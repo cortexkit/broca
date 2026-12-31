@@ -32,7 +32,9 @@ impl Snapshot {
             };
             groups.push(group);
         }
-        Ok(Self::from_groups(current.exchange, groups))
+        let mut combined = Self::from_groups(current.exchange, groups);
+        combined.unknown_addresses = merge(&self.unknown_addresses, &current.unknown_addresses)?;
+        Ok(combined)
     }
 }
 

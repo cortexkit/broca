@@ -89,7 +89,14 @@ async fn every_cut_result_names_a_file_with_the_text_its_hook_left() {
         tool_name: "read".into(),
     };
     let entry = late_entry(&registration.call_key);
-    let noticed = masked.delivery.notice(&registration, &call, &entry).await;
+    let noticed = masked
+        .delivery
+        .notice(
+            &registration,
+            &call,
+            crate::late_results_puller::LateAnswer::Matched(&entry),
+        )
+        .await;
     assert!(matches!(noticed, Ok(NoticeOutcome::Delivered)));
     let notice = masked.resumer.notices.lock().unwrap()[0].text.clone();
     named(&notice, "yielded");

@@ -18,6 +18,7 @@ cipher_tests!(
     idle_warm_rebuilds_after_restart_without_changing_prompt_state,
     idle_warm_failure_and_no_cache_read_stop,
     an_idle_warm_held_back_ends_warming_without_a_report,
+    extra_spending_skipped_idle_warm_rearms_without_recording_a_refresh,
     idle_warm_follows_the_frozen_warming_not_the_class,
     idle_real_run_cancels_timer_and_end_rearms,
     tool_waits_stops_at_run_end,
@@ -532,6 +533,43 @@ async fn an_idle_warm_held_back_ends_warming_without_a_report(cipher: Cipher) {
     assert!(!armed());
     actor.arm_idle_warm().await;
     assert!(!armed(), "only another run starts it again");
+    side.registry.stop_and_seal().await;
+}
+
+async fn extra_spending_skipped_idle_warm_rearms_without_recording_a_refresh(cipher: Cipher) {
+    let side = super::super::side(cipher).await;
+    let clock = Arc::new(AtomicU64::new(crate::actor::epoch_ms()));
+    let executor = Arc::new(Warming {
+        skip_spending_once: true.into(),
+        clock: Some(clock.clone()),
+        ..Default::default()
+    });
+    let history = converted("finished-head");
+    let mut actor = head(&side, cipher, executor.clone(), history, clock.clone()).await;
+    let registry = side.registry.handle();
+    actor.arm_idle_warm().await;
+    let due = registry.idle_warm_due_ms(&bind()).unwrap();
+    clock.store(due, Ordering::SeqCst);
+    let records = actor.session.open_log_records().await.unwrap().len();
+    assert!(matches!(
+        warm(&mut actor).await,
+        crate::actor::WarmOutcome::Transient(_)
+    ));
+    assert_eq!(registry.idle_warm_due_ms(&bind()), Some(due + 5_000));
+    assert_eq!(
+        actor.session.open_log_records().await.unwrap().len(),
+        records
+    );
+    assert!(executor.sent.lock().unwrap().is_empty());
+
+    clock.store(due + 5_000, Ordering::SeqCst);
+    assert!(matches!(
+        warm(&mut actor).await,
+        crate::actor::WarmOutcome::Warmed(_)
+    ));
+    assert_eq!(executor.warm_configs.lock().unwrap().len(), 2);
+    assert_eq!(executor.sent.lock().unwrap().len(), 1);
+    assert!(registry.has_idle_warm(&bind()));
     side.registry.stop_and_seal().await;
 }
 

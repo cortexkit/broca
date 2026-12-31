@@ -13,7 +13,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         request: AdoptRequest,
         principal: Option<broca_protocol::BindPrincipal>,
         scope: broca_protocol::SendScope,
-        opening: Option<Arc<broca_records::record::PlanManifest>>,
+        opening: Option<adopt::OpeningPlan>,
         output_refs: bool,
     ) -> Result<AdoptReply, AdoptError> {
         let recorded = !self.empty();
@@ -24,8 +24,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .await
                 .map_err(ServeError::Transient)?;
         }
-        let scope_for_open =
-            adopt::scope_for_open(&ownership, principal.as_ref(), &scope, recorded)?;
+        let operations = self.session.operations();
+        let import_generation = operations.pending_import_generation();
+        let scope_for_open = adopt::scope_for_open(
+            &ownership,
+            principal.as_ref(),
+            &scope,
+            recorded,
+            import_generation,
+        )?;
+        if let Some(expected) = opening.as_ref().and_then(|plan| plan.import_generation) {
+            if operations.imported_ids.as_ref().map(|ids| ids.generation) != Some(expected) {
+                return Err(ServeError::Transient(
+                    "the imported chat changed during plan admission".into(),
+                )
+                .into());
+            }
+        }
         if request.send_id.is_empty() {
             return Err(ServeError::InvalidParams {
                 field: "send_id".into(),
@@ -67,16 +82,45 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .map_err(|field| ServeError::PlanRefused(broca_fetch_plan::Refusal::invalid(field)))?;
         let frozen = self.frozen_manifest().map_err(ServeError::Transient)?;
         let opening = match (scope_for_open, opening) {
-            (Some(scope), Some(manifest)) => Some((scope, manifest)),
-            (Some(_), None) => {
+            (Some(scope), Some(plan)) if scope.import_generation == plan.import_generation => {
+                if import_generation.is_some() {
+                    if self.harness_frozen() {
+                        return Err(ServeError::HarnessFrozen.into());
+                    }
+                    if self.run.is_some() || !self.session.operations().queue.is_empty() {
+                        return Err(ServeError::Transient(
+                            "the import's first send is pending".into(),
+                        )
+                        .into());
+                    }
+                    let selection = broca_core::head::manifest_selection(&plan.value);
+                    let (provider, model, variant) =
+                        selection.as_ref().map_or(("", "", None), |m| {
+                            (m.provider.as_str(), m.model.as_str(), m.variant.as_deref())
+                        });
+                    self.check_import_selection(provider, model, variant, Some(&plan.value))
+                        .await
+                        .map_err(|error| match error {
+                            SendOutcome::MoveModelMismatch(detail) => {
+                                ServeError::MoveModelMismatch(detail)
+                            }
+                            other => {
+                                adopt_transient(&self.key, "check the imported selection", other)
+                            }
+                        })?;
+                }
+                Some((scope.value, plan.value))
+            }
+            (Some(_), _) => {
                 return Err(ServeError::Transient(
                     "the session changed while its plan was checked; retry the adoption".into(),
                 )
                 .into())
             }
             (None, _) => {
-                broca_fetch_plan::check_later_plan(
+                crate::plan_change::later_send_plan(
                     frozen.as_ref().map(|plan| plan.plan_identity.as_str()),
+                    self.refreshed_identities(),
                     &identity,
                 )
                 .map_err(ServeError::PlanRefused)?;
@@ -103,7 +147,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         adopt_transient(&self.key, "prepare its plan", "missing manifest facts")
                     })?;
             Some(SessionOpening {
-                import_generation: None,
+                import_generation,
                 principal: serde_json::to_value(
                     principal.expect("adopt requires an attested principal"),
                 )

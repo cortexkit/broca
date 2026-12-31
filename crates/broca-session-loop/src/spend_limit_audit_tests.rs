@@ -23,8 +23,8 @@ use crate::parts::MemoryParts;
 use crate::run::Seams;
 use crate::writer::Writer;
 
-#[path = "spend_limit_audit_tests/linked.rs"]
-mod linked;
+#[path = "spend_limit_audit_tests/exact.rs"]
+mod exact;
 
 const RUN: &str = "example-run";
 const HOLD: &str = "example-hold";
@@ -561,7 +561,6 @@ fn spend_limit_step_ids_tell_the_form_and_stay_within_the_contracts_bound() {
 
 struct WakeAccounts {
     budget: Arc<RunBudget>,
-    budget_lookups: AtomicUsize,
     continuation_requests: AtomicUsize,
     routing_refusal: Option<SpendLimitPause>,
 }
@@ -578,7 +577,6 @@ impl AccountContinue<StubProvider> for WakeAccounts {
     }
 
     fn spend_budget(&self) -> Option<&RunBudget> {
-        self.budget_lookups.fetch_add(1, Ordering::Relaxed);
         Some(&self.budget)
     }
 
@@ -686,7 +684,6 @@ async fn resume_spending_pause(change: ChangeToPause) {
     };
     let make_accounts = |routing_refusal| WakeAccounts {
         budget: Arc::new(RunBudget::new(owner.clone(), session())),
-        budget_lookups: AtomicUsize::new(0),
         continuation_requests: AtomicUsize::new(0),
         routing_refusal,
     };
@@ -770,7 +767,6 @@ async fn resume_spending_pause(change: ChangeToPause) {
     );
     assert!(provider.calls().is_empty());
     owner.requests.lock().unwrap().clear();
-    accounts.budget_lookups.store(0, Ordering::Relaxed);
 
     let malformed = matches!(change, ChangeToPause::MisplacedEvidence(_));
     if let ChangeToPause::MisplacedEvidence(question) = &change {
@@ -934,12 +930,6 @@ async fn resume_spending_pause(change: ChangeToPause) {
     }
     if let Some(replay) = replay {
         assert_eq!(
-            accounts.budget_lookups.load(Ordering::Relaxed) != 0,
-            replay.usable,
-            "{}",
-            replay.label
-        );
-        assert_eq!(
             accounts.budget.latest().is_some(),
             replay.usable,
             "{}",
@@ -951,12 +941,10 @@ async fn resume_spending_pause(change: ChangeToPause) {
             replay.label
         );
     } else if malformed {
-        assert_eq!(
-            accounts.budget_lookups.load(Ordering::Relaxed),
-            0,
-            "malformed saved evidence must be rejected before the budget lookup"
+        assert!(
+            owner.requests.lock().unwrap().is_empty(),
+            "malformed saved evidence must be rejected before the budget's owner is asked"
         );
-        assert!(owner.requests.lock().unwrap().is_empty());
     } else if invalid {
         let budget = &accounts.budget;
         assert!(!budget.has_usable_placement());

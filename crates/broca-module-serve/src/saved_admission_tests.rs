@@ -41,6 +41,7 @@ struct Routing {
     /// Becomes the process's model list before the next reply, as a refresh that ends while
     /// routing decides would leave it.
     replace_list_before_reply: Mutex<Option<Arc<broca_catalog::CatalogCache>>>,
+    prices_first_step: AtomicBool,
 }
 
 impl Routing {
@@ -60,6 +61,17 @@ struct Route {
 
 #[async_trait::async_trait]
 impl RoutingTransport for Route {
+    async fn capability(
+        &self,
+        name: &str,
+    ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
+        use broca_module_serve::routing_capabilities::CapabilitySupport;
+        if name == "account_first_step" && self.routing.prices_first_step.load(SeqCst) {
+            CapabilitySupport::Declared
+        } else {
+            CapabilitySupport::NotDeclared
+        }
+    }
     fn for_scope(
         &self,
         _: &Arc<broca_subc::SubcToolPlane>,
@@ -165,10 +177,34 @@ struct Owner {
     verdicts: Mutex<Vec<VerdictRequest>>,
     refuse_steps: AtomicBool,
     released: Mutex<Vec<String>>,
+    placement_tracker: Mutex<Option<Arc<run_approval::Tracker>>>,
 }
 
 #[async_trait::async_trait]
 impl BudgetOwner for Owner {
+    fn writes_spend_checks(&self) -> bool {
+        self.placement_tracker.lock().unwrap().is_some()
+    }
+
+    async fn spend_check_owner(&self) -> Option<broca_session_loop::spend_limit::SpendCheckOwner> {
+        Some(self.placement_tracker.lock().unwrap().as_ref()?.describe())
+    }
+
+    async fn exact_step_verdict(
+        &self,
+        _: &broca_session_loop::spend_limit::SpendCheckOwner,
+        params: Value,
+        _: broca_session_loop::spend_limit::RecheckGuard<'_>,
+        _: tokio::time::Instant,
+        _: Option<broca_session_loop::spend_limit::ExactPayer<'_>>,
+    ) -> broca_session_loop::spend_limit::SpendCheckReply {
+        self.placement_tracker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("exact checks on the placement stand-in")
+            .verdict(params)
+    }
     fn needs_check(&self, selection: &broca_core::AuthSelection) -> bool {
         matches!(selection.auth_method.as_deref(), Some("apikey" | "gateway"))
     }
@@ -240,6 +276,7 @@ enum Stop {
     Never,
     BeforeStart,
     AfterPause,
+    AfterGrant,
 }
 
 // Test a replay reader against history that the current appender would refuse to write.
@@ -264,6 +301,7 @@ struct Rig {
     fixed_decision: bool,
     pool: Option<String>,
     run_id: String,
+    prompt: Option<String>,
     pause_reply: Option<PauseReply>,
     root: std::path::PathBuf,
     executor: LiveLoopExecutor,
@@ -306,6 +344,7 @@ impl Rig {
             fixed_decision: false,
             pool: None,
             run_id: RUN.into(),
+            prompt: None,
             pause_reply: None,
             root,
             executor,
@@ -383,7 +422,7 @@ impl Rig {
         req.input = vec![broca_protocol::Message::new(
             broca_protocol::Role::User,
             vec![broca_protocol::ContentBlock::Text {
-                text: "hello".into(),
+                text: self.prompt.as_deref().unwrap_or("hello").into(),
             }],
         )];
         req.scope = scope;
@@ -500,6 +539,16 @@ impl Rig {
                     && session.operations.run.as_ref().is_some_and(|run| {
                         run.paused == Some(PauseReason::SpendLimit) && run.finished.is_none()
                     })
+                {
+                    token.cancel();
+                }
+                if stop == Stop::AfterGrant
+                    && session
+                        .operations
+                        .run
+                        .as_ref()
+                        .and_then(broca_session_loop::spend_limit::FirstStepGrant::unused_hold)
+                        .is_some()
                 {
                     token.cancel();
                 }
@@ -1026,7 +1075,107 @@ async fn a_resume_that_cannot_be_made_durable_never_sends() {
     rig.close().await;
 }
 
-/// Every unusable answer keeps the run waiting on the same pause: an outage, a malformed reply,
+/// A resumed turn and one that waits for a saved reset end through the same helper. The earlier
+/// approval may still pay for a request then, so their reservation isn't given back.
+#[tokio::test]
+async fn a_changed_placement_disputes_the_reservation_of_a_resumed_turn() {
+    let rig = Rig::start("disputed-placement").await;
+    assert!(!rig.budget.disputed());
+    let ended = crate::executor::settled_run::placement_changed(Some(&rig.budget));
+    assert!(rig.budget.disputed());
+    assert_eq!(
+        ended.cause.as_deref(),
+        Some(broca_protocol::error::SPENDING_PLACEMENT_CHANGED)
+    );
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn spending_placement_changed_ends_the_saved_pause_after_restart() {
+    if !run_catalog_drift_child(
+        "saved_admission::spending_placement_changed_ends_the_saved_pause_after_restart",
+    ) {
+        return;
+    }
+    use broca_session_store::{backend::SessionAddr, keys::DeploymentKey};
+    let _catalog = install_queued_ultrafast_catalog();
+    for (encrypted, restart) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut rig = Rig::start("saved-placement").await;
+        rig.session.close().await.unwrap();
+        rig.session = store_session_with_encryption(encrypted).await;
+        rig.refused_fresh(None).await;
+        let (pause_seq, _) = rig.latest_pause().await;
+        if restart {
+            let triple = rig.session.head().triple.clone();
+            let backend = *rig.session.backend();
+            rig.session.close().await.unwrap();
+            rig.session = Session::load(
+                backend,
+                SessionAddr("0123456789abcdef".into()),
+                &triple,
+                &DeploymentKey::new(1, &[7; 32]),
+            )
+            .await
+            .unwrap();
+            rig.restart_executor().await;
+            rig.budget = Arc::new(RunBudget::new(
+                rig.owner.clone(),
+                drift_request(&rig.root).session,
+            ));
+        }
+        rig.routing.answer(Ok(Err(serde_json::to_vec(&json!({"code":"account_unservable", "detail":{"reason":"spending_placement_changed", "reset_at_ms":NOW + 1000}})).unwrap())));
+        let finished = rig.recheck(None).await.result.unwrap();
+        assert_eq!(finished.reason, RunFinishReason::Error);
+        assert!(finished.paused.is_none());
+        let asked = rig.routing.asked();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0], asked[1]);
+        assert!(rig.budget.disputed());
+        assert!(rig.http.requests.lock().unwrap().is_empty());
+        assert!(rig.owner.verdicts.lock().unwrap().is_empty());
+        assert!(rig.owner.released.lock().unwrap().is_empty());
+        let records = rig.records().await;
+        let after: Vec<_> = records
+            .iter()
+            .filter(|(seq, _)| *seq > pause_seq)
+            .map(|(_, r)| r)
+            .collect();
+        let end = match after.as_slice() {
+            [Record::RunEnd(end)] if !restart => end,
+            [Record::WriterOpened(_), Record::RunEnd(end)] if restart => end,
+            _ => panic!("expected only a terminal record after opening the writer, got {after:?}"),
+        };
+        let error = end.error.as_ref().unwrap().parse();
+        assert_eq!(error["provider_code"], "account_selection_final");
+        assert_eq!(error["cause"], "spending_placement_changed");
+        assert_eq!(error["class"], "permanent");
+        assert!(error.get("retry_after_secs").is_none());
+        let reader = broca_module::store_status::Reader {
+            labels: Default::default(),
+            parts: &rig.parts,
+            live: false,
+            settled: None,
+            session_name: "saved-placement",
+            live_step: None,
+        };
+        let id = broca_protocol::RunId(RUN.into());
+        let status = json!(reader.run_status_reply(&rig.session, &id).await.unwrap());
+        let result = json!(reader.run_result(&rig.session, &id).await.unwrap());
+        let head = json!(
+            broca_module::store_head::build(&rig.session, &rig.parts, false)
+                .await
+                .unwrap()
+                .reply
+        );
+        for read in [&status["error"], &result["error"], &head["last_run_error"]] {
+            assert_eq!(read["cause"], error["cause"], "{read}");
+            assert_eq!(read["provider_code"], error["provider_code"]);
+        }
+        rig.close().await;
+    }
+}
+
+/// Other unusable answers keep the run waiting on the same pause: an outage, a malformed reply,
 /// a refusal, an account the saved request never offered, one it offered that the vault no
 /// longer lists, an unknown level, an approval with invalid limits or hold, one for another
 /// admission or provider, a repeated spending refusal (which refreshes the live detail), and a
@@ -1781,3 +1930,5 @@ mod recorded;
 
 #[path = "saved_admission_marked_tests.rs"]
 mod marked;
+#[path = "saved_admission_tests/run_approval.rs"]
+mod run_approval;

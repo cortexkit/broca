@@ -177,6 +177,7 @@ async fn refresh(commands: &Commands, manifest: PlanManifest) -> SessionRefreshO
             manifest: Box::new(manifest),
             refetch: Vec::new(),
             system_note: None,
+            model_change: Default::default(),
             reply,
         })
         .unwrap();
@@ -818,7 +819,10 @@ async fn v15_refusal_precedes_saving_an_adopted_plan_tier() {
                 request: Box::new(request.clone()),
                 principal: Some(principal.clone()),
                 scope: Box::new(scope.clone()),
-                opening: Some(opening.clone()),
+                opening: Some(crate::adopt::Opening {
+                    value: opening.clone(),
+                    import_generation: None,
+                }),
                 output_refs: true,
                 reply,
             })

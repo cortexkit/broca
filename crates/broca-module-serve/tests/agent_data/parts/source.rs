@@ -137,6 +137,8 @@ async fn a_part_is_held_until_its_move_is_over_and_stays_as_it_was() {
     chat.door.seal(FIRST_CUT);
     let mut done = params.clone();
     done["holder"] = json!("the other computer");
+    let evidence = folder_evidence::plant(&rig, session);
+    let observation = folder_evidence::read(&rig, &evidence);
     for _ in 0..2 {
         let released = mover.call("release", done.clone()).await.unwrap();
         assert_eq!(released, json!({"enforced": true}));
@@ -144,6 +146,7 @@ async fn a_part_is_held_until_its_move_is_over_and_stays_as_it_was() {
     assert_eq!(holder(&rig, session), None);
     assert!(!keeps_copy(&rig, FIRST_CUT, session));
     assert_eq!(untouched(&rig, session), before);
+    assert_eq!(folder_evidence::read(&rig, &evidence), observation);
     let idle = mover.call("busy", json!({"refs": params["refs"]})).await;
     assert_eq!(idle.unwrap(), json!({"refs": [{"state": "idle"}]}));
 

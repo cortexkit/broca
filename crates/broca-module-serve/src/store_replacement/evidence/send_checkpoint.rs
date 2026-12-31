@@ -58,6 +58,7 @@ pub struct SendCheckpointExchange<'a> {
 pub struct OutgoingSendInventory<'a> {
     pub published: &'a [SessionAddr],
     pub headless: &'a [SessionAddr],
+    pub marked: &'a [SessionAddr],
     pub batches: BTreeMap<SessionAddr, Fingerprints>,
 }
 
@@ -207,10 +208,19 @@ impl<'lock> Evidence<'lock> {
         inventory: OutgoingSendInventory<'_>,
     ) -> CheckResult<SendCheckpointSeal> {
         let binding = self.inventory_binding(exchange, inventory.published)?;
-        if !inventory.headless.is_empty() || !inventory.batches.keys().eq(inventory.published) {
+        if !inventory.headless.is_empty()
+            || (!inventory.marked.is_empty()
+                && !matches!(exchange.direction, SendCheckpointDirection::Undo))
+        {
             return Err(DAMAGED);
         }
-        let current = Snapshot::for_exchange(exchange.exchange, inventory.batches.into_values());
+        let mut covered: Vec<_> = inventory.batches.keys().chain(inventory.marked).collect();
+        covered.sort_unstable();
+        if !covered.into_iter().eq(inventory.published) {
+            return Err(DAMAGED);
+        }
+        let current = Snapshot::for_exchange(exchange.exchange, inventory.batches.into_values())
+            .with_unknown_addresses(inventory.marked.iter().map(|addr| addr.0.as_str()));
         let snapshot = match exchange.predecessor {
             SendCheckpointPredecessor::FirstExchange => current,
             SendCheckpointPredecessor::Previous(previous) if !previous.previous.expired => {

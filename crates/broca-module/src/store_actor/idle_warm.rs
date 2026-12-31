@@ -162,6 +162,12 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
     }
 
     pub(super) async fn arm_idle_warm(&self) {
+        if self.payer_locked() || self.linked_payer() {
+            if let Some(registry) = &self.registry {
+                registry.stop_idle_warm(&self.key, "linked session");
+            }
+            return;
+        }
         if self.current_terminal_quarantined() || self.current_pending_terminal() {
             return;
         }

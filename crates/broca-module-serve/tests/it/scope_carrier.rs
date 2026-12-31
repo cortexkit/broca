@@ -699,8 +699,10 @@ async fn a_scoped_session_refuses_a_send_under_a_different_identity_or_none() {
 /// an unstamped send or import from another module is refused `scope_owner_mismatch` naming the
 /// reserving owner, both before the session has a log (the serve layer refuses it without
 /// opening the session) and once its actor has written one (the actor refuses it), and a bind
-/// stamped with another owner's scope is refused the same way. None of them starts a run or
-/// records an episode. The owner's first stamped send is then admitted and freezes its scope.
+/// stamped with another owner's scope is refused the same way. A module that isn't the owner but
+/// presents the owner's own stamp is refused before the session is created too. None of them
+/// starts a run or records an episode. The owner's first stamped send is then admitted and
+/// freezes its scope.
 ///
 /// An address reserved by an unstamped bind has no reservation, as every address reserved
 /// before reservations were recorded: another module's unstamped first send starts it as before.
@@ -723,6 +725,15 @@ async fn a_scoped_bind_reserves_a_new_session_for_its_scope_owner() {
         )
         .await;
     assert_reserved_for_core(&import, "reserved:other-agent");
+    rig.bind_ok(10, Some(other()), Some(stamp(core(), 3))).await;
+    let borrowed = rig.send(10, "borrowed-stamp").await;
+    let (code, body) = error_body(&borrowed);
+    assert_eq!(code, "scope_owner_mismatch", "{body}");
+    assert_eq!(body["detail"]["kind"], "not_the_owner", "{body}");
+    assert_eq!(
+        body["detail"]["presented_principal"],
+        "reserved:other-agent"
+    );
     assert!(
         !rig.exists(),
         "a refused first send or import must not create the session's log"

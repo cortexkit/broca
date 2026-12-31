@@ -29,7 +29,7 @@ use broca_core::billing::attempt::AttemptEvidence;
 use broca_core::billing::{BillingEvent, BillingRecord};
 use broca_protocol::{BindIdentity, RunId, StepId};
 use broca_session_store::backend::SessionBackend;
-use broca_session_store::fold::operations::Operations;
+use broca_session_store::fold::operations::{Operations, RecordedSettings};
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{Assistant, Record, RunStart};
 use broca_session_store::session::{Session, SessionError};
@@ -74,6 +74,7 @@ pub struct BillingInput {
     ended: bool,
     assistant: Option<Assistant>,
     accounted_cut: Option<u64>,
+    settings: Option<RecordedSettings>,
     /// Whether the run's log was repaired, which can have lost any of its records.
     repaired: bool,
 }
@@ -88,17 +89,23 @@ impl BillingInput {
         session: &BindIdentity,
         parts: &dyn Parts,
     ) -> Result<Option<BillingRecord>, String> {
+        let changed = self
+            .settings
+            .as_mut()
+            .is_some_and(|timeline| timeline.observe(seq, record));
         let event = match record {
             Record::RunStart(start) if start.run_id == run_id => {
                 self.own = true;
                 self.ended = false;
                 self.assistant = None;
                 self.accounted_cut = None;
+                self.settings = Some(RecordedSettings::new(seq, start));
                 Some(run_started(start, session, parts)?)
             }
             Record::RunStart(start) => {
                 let closes = self.own && !self.ended;
                 self.own = false;
+                self.settings = None;
                 if closes {
                     Some(run_started(start, session, parts)?)
                 } else {
@@ -218,6 +225,32 @@ impl BillingInput {
                     "a refreeze's auth selection",
                 )?,
             }),
+            Record::ModelChange(change) if changed => {
+                let entry = self
+                    .settings
+                    .as_ref()
+                    .and_then(|timeline| timeline.at(seq))
+                    .expect("an applied transition recorded its settings");
+                let config = crate::run::run_config_at(entry, parts)
+                    .map_err(|error| format!("the run's model settings: {error:?}"))?;
+                let admission_id = match &entry.model_placement {
+                    Some(placement) => placement.admission_id().map(str::to_owned),
+                    None => broca_core::billing::admission_id_at_start(
+                        entry
+                            .start
+                            .queued_placement_id()
+                            .map_err(|e| e.to_string())?,
+                        &config,
+                        &RunId(entry.start.run_id.clone()),
+                    )
+                    .map(str::to_owned),
+                };
+                Some(BillingEvent::ModelSettings {
+                    config: Box::new(config),
+                    admission_id,
+                    ts_ms: change.at_ms,
+                })
+            }
             Record::Pause(pause) => Some(BillingEvent::RunPaused { ts_ms: pause.ts_ms }),
             // An older repair could end an earlier run again while this one was the latest. That
             // end says nothing about this run.

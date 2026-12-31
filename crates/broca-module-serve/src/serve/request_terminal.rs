@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use broca_session_loop::spend_limit::CallSpendContext;
 use tokio_util::sync::CancellationToken;
 
 /// Where one route request stands with its terminal frame (`RESPONSE`, `ERROR` or
@@ -31,6 +32,7 @@ struct TerminalState {
     cancel_owed: bool,
     /// The forward task's stop token, recorded when the stream starts.
     stream: Option<CancellationToken>,
+    spending: Option<CallSpendContext>,
 }
 
 /// The terminal bookkeeping one route request shares between its task, its subscribe forward
@@ -62,6 +64,7 @@ impl RequestTerminal {
                 phase: TerminalPhase::Open,
                 cancel_owed: false,
                 stream: None,
+                spending: None,
             }),
             stopped: CancellationToken::new(),
         })
@@ -71,6 +74,19 @@ impl RequestTerminal {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn watch_spending_cancel(&self, parent: &CancellationToken) {
+        if broca_module::spend_card::waits_for_spending_checks() {
+            self.state().spending = Some(CallSpendContext {
+                deadline: None,
+                cancel: parent.child_token(),
+            });
+        }
+    }
+
+    pub(super) fn spending(&self) -> Option<CallSpendContext> {
+        self.state().spending.clone()
     }
 
     /// Claim the right to send the terminal. False once anyone has claimed it.
@@ -140,7 +156,15 @@ impl RequestTerminal {
                 }
                 PeerCancel::ForwardTaskAnswers
             }
-            TerminalPhase::Committed | TerminalPhase::Answered => PeerCancel::Ignored,
+            TerminalPhase::Committed => {
+                let spending = state.spending.clone();
+                drop(state);
+                if let Some(spending) = spending {
+                    spending.cancel.cancel();
+                }
+                PeerCancel::Ignored
+            }
+            TerminalPhase::Answered => PeerCancel::Ignored,
         }
     }
 
@@ -169,6 +193,14 @@ pub(super) fn commit_request() -> bool {
     REQUEST_TERMINAL
         .try_with(|terminal| terminal.commit())
         .unwrap_or(true)
+}
+
+pub(super) fn spending_context() -> CallSpendContext {
+    REQUEST_TERMINAL
+        .try_with(|terminal| terminal.spending())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Whether the current route request's terminal is claimed or handed to a forward task.

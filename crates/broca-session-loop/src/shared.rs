@@ -282,6 +282,7 @@ pub enum Request {
 pub struct ActorWriter {
     queued_start: Option<Arc<dyn QueuedStartCheck>>,
     payer: Option<Box<payer_lane::WriterLane>>,
+    payer_fence: Option<crate::payer_fence::PayerFence>,
     cache_evidence: Option<broca_core::provider::CacheEvidenceSource>,
     attempt_evidence: Option<Arc<std::sync::atomic::AtomicBool>>,
     message_ids: Option<crate::entries::MessageIds>,
@@ -289,6 +290,8 @@ pub struct ActorWriter {
     request_shapes: Option<broca_core::request_shape::RequestShapes>,
     marks_spend_resumes: bool,
     admit_mid_run_apply: bool,
+    model_follow: Option<broca_session_store::record::ModelFollow>,
+    records_model_request_facts: bool,
     /// Whether the session was free of a freeze when its owner made this writer
     /// ([`Writer::started_unfrozen`]).
     started_unfrozen: bool,
@@ -329,6 +332,15 @@ pub struct RunLink {
 }
 
 impl ActorWriter {
+    pub fn with_payer_fence(mut self, fence: Option<crate::payer_fence::PayerFence>) -> Self {
+        self.payer_fence = fence;
+        self
+    }
+
+    pub fn payer_fence(&self) -> Option<&crate::payer_fence::PayerFence> {
+        self.payer_fence.as_ref()
+    }
+
     /// Only a new executor attempt can supply another check. An append of the
     /// question itself doesn't consume the check intended for the run start.
     pub fn guard_queued_start(
@@ -387,6 +399,19 @@ impl ActorWriter {
         self
     }
 
+    pub fn with_model_follow(
+        mut self,
+        follow: Option<broca_session_store::record::ModelFollow>,
+    ) -> Self {
+        self.model_follow = follow;
+        self
+    }
+
+    pub fn with_model_request_facts(mut self, enabled: bool) -> Self {
+        self.records_model_request_facts = enabled;
+        self
+    }
+
     /// A writer for a run, starting from the session's folds as they stand, and the actor's end
     /// of it. `media` is where a tool result's media is captured while its call runs; the actor
     /// stores those bytes when it appends the result's record.
@@ -397,6 +422,7 @@ impl ActorWriter {
             Self {
                 queued_start: None,
                 payer: None,
+                payer_fence: None,
                 cache_evidence: None,
                 attempt_evidence: None,
                 message_ids: None,
@@ -404,6 +430,8 @@ impl ActorWriter {
                 request_shapes: None,
                 marks_spend_resumes: false,
                 admit_mid_run_apply: false,
+                model_follow: None,
+                records_model_request_facts: false,
                 started_unfrozen: session.operations().harness_freeze.is_none(),
                 names_selected_turn: session.names_selected_turn(),
                 names_refusal_mode: session.names_refusal_mode(),
@@ -830,6 +858,14 @@ impl Writer for ActorWriter {
 
     fn admit_mid_run_apply(&self) -> bool {
         self.admit_mid_run_apply
+    }
+
+    fn model_follow(&self) -> Option<&broca_session_store::record::ModelFollow> {
+        self.model_follow.as_ref()
+    }
+
+    fn records_model_request_facts(&self) -> bool {
+        self.records_model_request_facts
     }
 
     fn started_unfrozen(&self) -> bool {

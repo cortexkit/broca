@@ -249,6 +249,8 @@ pub enum ConnError {
     Rejected(RejectedMessage),
     /// Transport / protocol failure on the consumer connection.
     Transport(String),
+    /// The caller deliberately cut an enqueued tool call, not its route.
+    ToolCallCancelled,
     /// A control/route reply didn't match the expected shape.
     Protocol(String),
     /// A subscribe consumer stopped draining long enough to exhaust its bounded frame queue.
@@ -262,6 +264,9 @@ impl std::fmt::Display for ConnError {
         match self {
             ConnError::Rejected(m) => write!(f, "subc rejected: {m}"),
             ConnError::Transport(m) => write!(f, "subc transport: {m}"),
+            ConnError::ToolCallCancelled => {
+                f.write_str("subc transport: tool call abandoned: run cancelled or stopped")
+            }
             ConnError::Protocol(m) => write!(f, "subc protocol: {m}"),
             ConnError::StreamLagged { buffered } => write!(
                 f,
@@ -997,16 +1002,18 @@ impl Drop for ConnectionShared {
 
 /// A live consumer connection to a subc daemon. Every request snapshots one immutable socket
 /// generation; recovery swaps the shared generation pointer without moving an in-flight request.
+#[derive(Clone)]
 pub struct SubcConnection {
     shared: Arc<ConnectionShared>,
     /// Each target module's availability gate; every route open on this connection passes
     /// its module's gate (see [`ModuleGate`]).
-    module_gates: ModuleGates,
+    module_gates: Arc<ModuleGates>,
     #[cfg(feature = "test-clock")]
     route_open_attempts: Option<Arc<Mutex<Vec<time::Instant>>>>,
 }
 
 mod extractor;
+mod live_withdrawal;
 mod scoped_management;
 
 impl SubcConnection {
@@ -1426,7 +1433,7 @@ impl SubcConnection {
         });
         Ok(Self {
             shared,
-            module_gates: ModuleGates::default(),
+            module_gates: Arc::default(),
             #[cfg(feature = "test-clock")]
             route_open_attempts: None,
         })
@@ -2598,10 +2605,19 @@ impl SubcConnection {
                 accepted: false,
                 settled: false,
             });
-        self.receive_tool_call_body(runtime, route, corr, &mut rx, wait, Some(signals), yielding)
-            .await
-            .and_then(|reply| decode_tool_result(&reply))
-            .map_err(ApprovedCallError::AfterPush)
+        self.receive_tool_call_body(
+            runtime,
+            route,
+            corr,
+            &mut rx,
+            wait,
+            Some(signals),
+            yielding,
+            call_key,
+        )
+        .await
+        .and_then(|reply| decode_tool_result(&reply))
+        .map_err(ApprovedCallError::AfterPush)
     }
 
     fn raw_tool_call_body(
@@ -2666,7 +2682,7 @@ impl SubcConnection {
         self.send(&runtime, frame).await?;
         let wait = ToolReplyWait::enqueued(deadline, false, route.call_keepalive);
         log_tool_dispatch(route.channel, corr, operation);
-        self.receive_tool_call_body(runtime, route, corr, &mut rx, wait, None, None)
+        self.receive_tool_call_body(runtime, route, corr, &mut rx, wait, None, None, None)
             .await
     }
 
@@ -2680,6 +2696,7 @@ impl SubcConnection {
         wait: ToolReplyWait,
         signals: Option<&broca_core::tool_plane::DispatchSignals>,
         mut yielding: Option<YieldWatch<'_>>,
+        call_key: Option<&str>,
     ) -> ConnResult<Vec<u8>> {
         // Arm abandonment only after enqueue. A request canceled while reserving
         // writer capacity has no provider work to cancel.
@@ -2693,7 +2710,23 @@ impl SubcConnection {
                     Some(signals) => signals.caller_cancelled().await,
                     None => std::future::pending().await,
                 }
-            } => Err(ConnError::Transport("tool call abandoned: run cancelled or stopped".into())),
+            } => {
+                if let Some((key, reason)) = call_key.zip(signals.and_then(|signal| signal.person_stop())) {
+                    // A terminal already on this correlation wins over a simultaneous Stop.
+                    // Preserve a held reply too: its durable close-out owns that withdrawal.
+                    if let Some(terminal) = std::iter::from_fn(|| rx.try_recv().ok()).take(16)
+                        .find(|frame| matches!(frame.header.ty, FrameType::Response | FrameType::Error))
+                    {
+                        Ok(terminal)
+                    } else {
+                        self.withdraw_before_cut(route, key, reason, signals.and_then(|signal| signal.live_withdrawal())).await;
+                        abandon.flush_after_person_stop = true;
+                        Err(ConnError::ToolCallCancelled)
+                    }
+                } else {
+                    Err(ConnError::ToolCallCancelled)
+                }
+            },
             terminal = async {
                 if wait.absolute {
                     self.await_tool_terminal_absolute(&runtime, rx, wait).await
@@ -2980,6 +3013,7 @@ struct CancelOnAbandon {
     route: RouteHandle,
     corr: u64,
     armed: bool,
+    flush_after_person_stop: bool,
 }
 
 impl CancelOnAbandon {
@@ -2991,6 +3025,7 @@ impl CancelOnAbandon {
             route: *route,
             corr,
             armed: true,
+            flush_after_person_stop: false,
         }
     }
 
@@ -3012,9 +3047,8 @@ impl Drop for CancelOnAbandon {
         if !route_open {
             return;
         }
-        // `try_send`, not `send`: Drop cannot await. If the writer queue is full or closed the
-        // Cancel is lost and the provider finishes the call unobserved, which is what happened
-        // before this guard existed.
+        // Drop cannot wait for the writer. A person-stop withdrawal may have taken its last
+        // slot, so let the CANCEL wait for room in a detached task instead of dropping it.
         if let Ok(frame) = Frame::build(
             FrameType::Cancel,
             data_flags(),
@@ -3023,7 +3057,14 @@ impl Drop for CancelOnAbandon {
             self.corr,
             Vec::new(),
         ) {
-            let _ = self.write_tx.try_send(frame);
+            if let (Err(mpsc::error::TrySendError::Full(frame)), true) =
+                (self.write_tx.try_send(frame), self.flush_after_person_stop)
+            {
+                let writer = self.write_tx.clone();
+                tokio::spawn(async move {
+                    let _ = time::timeout(Duration::from_secs(5), writer.send(frame)).await;
+                });
+            }
         }
     }
 }
@@ -4702,7 +4743,9 @@ pub(crate) fn route_failure_is_known_dead(error: &ConnError) -> bool {
         ConnError::Rejected(message) => rejection_is_unknown_channel(message),
         ConnError::Transport(message) => message == ROUTE_GONE_MESSAGE,
         ConnError::StaleRouteHandle(_) => true,
-        ConnError::Protocol(_) | ConnError::StreamLagged { .. } => false,
+        ConnError::ToolCallCancelled | ConnError::Protocol(_) | ConnError::StreamLagged { .. } => {
+            false
+        }
     }
 }
 

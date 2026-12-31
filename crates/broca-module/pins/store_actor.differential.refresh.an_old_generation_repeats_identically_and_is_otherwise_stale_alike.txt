@@ -1,9 +1,9 @@
 == the answers
 [
     "active",
-    "Accepted { run_in_progress: false, applies_from_next_run: false }",
-    "Accepted { run_in_progress: false, applies_from_next_run: true }",
-    "Accepted { run_in_progress: false, applies_from_next_run: false }",
+    "Accepted { run_in_progress: false, applies_from_next_run: false, model_from: None }",
+    "Accepted { run_in_progress: false, applies_from_next_run: true, model_from: None }",
+    "Accepted { run_in_progress: false, applies_from_next_run: false, model_from: None }",
     "Refused(GenerationStale { accepted: 2 })",
 ]
 == the baselines

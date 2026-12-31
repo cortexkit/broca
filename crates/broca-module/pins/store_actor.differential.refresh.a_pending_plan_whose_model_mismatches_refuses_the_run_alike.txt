@@ -1,7 +1,7 @@
 == the answers
 [
     "active",
-    "Accepted { run_in_progress: false, applies_from_next_run: true }",
+    "Accepted { run_in_progress: false, applies_from_next_run: true, model_from: None }",
     "PlanRefused(PendingPlanModelMismatch { generation: 1, mismatch: PlanModelMismatch { provider: \"fixture\", plan_model: Object {\"id\": String(\"m2\"), \"provider\": String(\"stub\")}, send_model: Object {\"id\": String(\"m\"), \"provider\": String(\"stub\")} } })",
     "active",
 ]

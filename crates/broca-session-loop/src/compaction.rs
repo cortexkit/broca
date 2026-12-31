@@ -87,6 +87,14 @@ pub async fn earlier_context<W: Writer>(
             "the session names run {run} as its newest request's, but holds no start for it"
         ))
     };
+    if writer.operations().last_send_settings_seq.is_some()
+        || previous.is_some_and(|ended| ended.run == run && ended.model_changed)
+    {
+        return Ok(Some((
+            run.clone(),
+            accepted_context(writer, &run, parts).await?,
+        )));
+    }
     let start = writer.run_start(&run).await?.ok_or_else(missing)?;
     if start.compaction_plan_version.is_none() {
         return Ok(Some((run, None)));
@@ -102,6 +110,7 @@ pub async fn earlier_context<W: Writer>(
 /// The account a session's latest run last sent on, by the label a compaction call names it by.
 pub struct EndedOn {
     run: String,
+    model_changed: bool,
     /// `None` when the account is one the calls don't name (see
     /// [`broca_core::compaction::view::selection_account_label`]).
     account: Option<String>,
@@ -118,6 +127,7 @@ impl EndedOn {
         });
         Some(Self {
             run: run.run_id.clone(),
+            model_changed: run.model_placement().is_some(),
             account: selection
                 .and_then(|selection| serde_json::from_value(selection.clone()).ok())
                 .and_then(|selection| {
@@ -1363,14 +1373,44 @@ pub fn frozen(admission: &Admission) -> v2::host::Frozen<'_> {
 
 /// The context of the newest request the provider accepted, which a ride compares with the
 /// current run's. `None` before any.
-fn previous<W: Writer>(
+async fn accepted_context<W: Writer>(
+    writer: &W,
+    run_id: &str,
+    parts: &dyn crate::parts::Parts,
+) -> Result<Option<v2::conditions::SendContext>, LoopError> {
+    let run = crate::run::accepted_run(writer, run_id).await?;
+    if run
+        .start
+        .as_ref()
+        .and_then(|start| start.compaction_plan_version)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let admission = crate::run::mid_run::frozen_admission(&run, parts)?;
+    Ok(Some(send_context(&admission)))
+}
+
+async fn previous<W: Writer>(
     writer: &W,
     admission: &Admission,
     ctx: &Ctx,
+    parts: &dyn crate::parts::Parts,
 ) -> Result<Option<v2::conditions::SendContext>, LoopError> {
     match writer.operations().last_send_run.as_deref() {
         None => Ok(None),
-        Some(run) if run == admission.run_id => Ok(Some(send_context(admission))),
+        Some(run) if run == admission.run_id => {
+            if writer
+                .operations()
+                .run
+                .as_ref()
+                .is_some_and(|run| run.model_placement().is_some())
+            {
+                accepted_context(writer, run, parts).await
+            } else {
+                Ok(Some(send_context(admission)))
+            }
+        }
         Some(run) => match &ctx.earlier {
             Some((earlier, context)) if earlier == run => Ok(context.clone()),
             _ => Err(LoopError::Parts(format!(
@@ -1729,7 +1769,7 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
         conditions.rules.media = media::fallback_limits(&admission.render_config);
     }
     let current = send_context(admission);
-    let previous = previous(writer, moved_from.unwrap_or(admission), ctx)?;
+    let previous = previous(writer, moved_from.unwrap_or(admission), ctx, parts).await?;
     let plane = v2::runtime::BoundPlane {
         plane: seams.compaction_plane,
         provider: &ctx.provider,

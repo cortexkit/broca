@@ -19,6 +19,7 @@ use super::super::evidence::{Receipt, TransactionBinding};
 use super::super::handoff::{Placement, ENTRY, MODULE};
 use super::super::place::STAGE_DIR;
 use super::*;
+use crate::store_replacement::tree::copy_tree;
 
 mod checked_place_marker;
 mod import_checks;
@@ -138,7 +139,16 @@ impl Rig {
             .unwrap();
     }
 
-    fn placed(&self, evidence: &Evidence<'_>, mut addresses: Vec<SessionAddr>) -> Journal {
+    fn placed(&self, evidence: &Evidence<'_>, addresses: Vec<SessionAddr>) -> Journal {
+        self.placed_over(evidence, addresses, Vec::new())
+    }
+
+    fn placed_over(
+        &self,
+        evidence: &Evidence<'_>,
+        mut addresses: Vec<SessionAddr>,
+        replaced: Vec<SessionAddr>,
+    ) -> Journal {
         addresses.sort();
         let mut entry = FolderEntry::new(ENTRY, "entry");
         entry.digest = Some(
@@ -146,9 +156,10 @@ impl Rig {
                 .unwrap()
                 .sha256,
         );
-        let handoff = Handoff::new(MODULE, vec![entry])
+        let mut handoff = Handoff::new(MODULE, vec![entry])
             .with_restore_run(RUN)
             .with_undo(self.undo.to_str().unwrap());
+        handoff.this_computer = !replaced.is_empty();
         let original = serde_json::to_vec(&handoff).unwrap();
         write(&self.backup.join(DOCUMENT_NAME), &original);
         let binding = TransactionBinding {
@@ -160,6 +171,9 @@ impl Rig {
             undo: self.undo.clone(),
             resolved_undo: self.undo.canonicalize().unwrap(),
             addresses,
+            kept: Vec::new(),
+            replaced,
+            reserved: Vec::new(),
             original_present: self.live().is_dir(),
         };
         let placement = Placement {
@@ -221,6 +235,7 @@ fn settled(key: DeploymentKey) -> io::Result<PreparationKeys> {
     Ok(PreparationKeys {
         deployment: Arc::new(key),
         status: KeyStatus::Settled,
+        absent: Default::default(),
     })
 }
 
@@ -269,7 +284,7 @@ async fn only_selected_chat_data_and_proven_setup_join_the_unchanged_local_class
     let deleting = format!("{heads_a}/head.deleting");
     let cut = format!("logs/{}/sample.restore-cut-1000", a.0);
     let retained_a = format!("retained/{}", a.0);
-    let retained_b = format!("retained/{}", b.0);
+    let retained_local = format!("retained/{}", "a1".repeat(8));
     let (_, version) = rig.store().read_stored_head(&a).unwrap().unwrap();
     let occupied = format!("{heads_a}/v/{}", version + 1);
     let recovery_a = format!("recovery-candidates/{}", a.0);
@@ -291,7 +306,7 @@ async fn only_selected_chat_data_and_proven_setup_join_the_unchanged_local_class
     ] {
         write(&rig.entry().join(name), bytes);
     }
-    write(&rig.live().join(&retained_b), b"");
+    write(&rig.live().join(&retained_local), b"");
     write(&rig.live().join(&recovery_a), b"");
     write(&rig.live().join(&recovery_local), b"");
     write(&rig.live().join(&local_mark), b"unchanged");
@@ -358,17 +373,23 @@ async fn malformed_retained_mark_refuses_even_when_the_local_mark_exists() {
             let rig = Rig::new();
             let address = rig.chat(&plain(), "retained", Vec::new()).await;
             let mark = Path::new("retained").join(&address.0);
+            if local {
+                copy_tree(&rig.entry(), &rig.live(), TreeKind::Entry, |_| Ok(())).unwrap();
+                write(&rig.live().join(&mark), b"");
+            }
             if directory {
                 fs::create_dir_all(rig.entry().join(&mark)).unwrap();
             } else {
                 write(&rig.entry().join(&mark), b"not an empty mark");
             }
-            if local {
-                write(&rig.live().join(&mark), b"");
-            }
             let lock = rig.lock();
             let evidence = Evidence::new(&lock, RUN).unwrap();
-            let journal = rig.placed(&evidence, vec![address]);
+            let replaced = if local {
+                vec![address.clone()]
+            } else {
+                Vec::new()
+            };
+            let journal = rig.placed_over(&evidence, vec![address], replaced);
             assert_eq!(run(&lock, &evidence, &journal).await.err(), Some(BAD_INPUT));
             assert_eq!(rig.live().join(&mark).exists(), local);
             if local {

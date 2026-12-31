@@ -23,6 +23,35 @@ mod release;
 mod sign_in;
 mod stop_all;
 
+fn synthetic_session_hold(on: bool) -> broca_session_store::record::Record {
+    let rev = if on { 1 } else { 2 };
+    broca_session_store::record::Record::SessionHold(broca_session_store::record::SessionHold {
+        on,
+        rev,
+        reason: None,
+        at_ms: rev,
+    })
+}
+
+fn media_object_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                media_object_count(&path)
+            } else {
+                usize::from(
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains("-media-"),
+                )
+            }
+        })
+        .sum()
+}
+
 #[tokio::test]
 async fn run_awaits_held_call_is_active_on_all_surfaces() {
     let side = Side::new(

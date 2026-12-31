@@ -14,6 +14,29 @@ use cortexkit_role_llm_runner::delivery_order::PlanSender;
 #[cfg(test)]
 mod outgoing_tests;
 
+#[derive(Clone, Copy)]
+pub(super) enum QueueDelivery<'a> {
+    Ordinary(broca_protocol::Delivery),
+    Spending(
+        broca_protocol::Delivery,
+        queued_send_wait::SpendingRefusal,
+        u64,
+    ),
+    Selected(
+        &'a cortexkit_role_llm_runner::selected_turn::Request,
+        &'a SubmissionRequest,
+    ),
+}
+
+impl QueueDelivery<'_> {
+    fn behavior(self) -> broca_protocol::Delivery {
+        match self {
+            Self::Ordinary(delivery) | Self::Spending(delivery, _, _) => delivery,
+            Self::Selected(..) => broca_protocol::Delivery::Queue,
+        }
+    }
+}
+
 fn guard_fresh_send(
     selected: &Selected,
     key: &SendKey,
@@ -213,7 +236,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return;
             }
         };
-        if self.is_accepting_drain() {
+        if self.is_accepting_drain() || self.linked_payer() {
             phases.details.branch = Some("start_to_drain_queue");
             self.held.clear();
             let outcome = if let Some(provider) = prepared.refused.clone() {
@@ -221,7 +244,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             } else {
                 self.queue_transformed(
                     start,
-                    delivery,
+                    QueueDelivery::Ordinary(delivery),
                     prepared,
                     selected_tier.as_deref(),
                     &staged,
@@ -229,11 +252,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 )
                 .await
             };
+            if self.linked_payer() && !self.is_accepting_drain() {
+                if let SendOutcome::Pending { submission_id, .. } = outcome {
+                    self.drain_for(Some((submission_id, reply)), mailbox, phases)
+                        .await;
+                    return;
+                }
+            }
             let _ = reply.send(outcome);
             return;
         }
         // A fresh run still starts if a transform refused its input, then ends with that
         // refusal before any model call.
+        let deferred =
+            (self.waits_for_spending_checks() && prepared.refused.is_none()).then(|| {
+                Box::new(super::immediate_spending::Deferred {
+                    start: start.clone(),
+                    prepared: prepared.clone(),
+                    tier: selected_tier.clone(),
+                    staged,
+                    delivery,
+                })
+            });
         start.request.service_tier_level = selected_tier;
         start.prepared.at_ms = prepared.at_ms;
         start.prepared.pre_model_error = prepared
@@ -251,6 +291,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             phases,
         )
         .await;
+        if let Some(active) = &mut self.run {
+            active.deferred_spending = deferred;
+        }
     }
 
     /// Picks the first send that starts a run, or that must keep its place without starting one.
@@ -267,6 +310,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if id_is_ambiguous {
                 // The caller must fence the shared ID before reading a particular occurrence.
                 return Ok(FirstToDrain::Ready(pending.submission_id.clone(), None));
+            }
+            if pending.selected_turn == Some(true) && self.runs_selected_turns() {
+                return Ok(self.selected_turn_to_drain(&pending.submission_id).await);
             }
             let original = self.pending_original(pending).await;
             if (matches!(original, PendingOriginal::Marked)
@@ -526,7 +572,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// it when the sender stops waiting.
     pub(super) async fn queue(
         &mut self,
-        mut start: Start,
+        start: Start,
         delivery: broca_protocol::Delivery,
         reply: &mut oneshot::Sender<SendOutcome>,
         mailbox: Option<&mut Commands>,
@@ -548,6 +594,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         ) {
             return retry;
         }
+        self.prepare_queued_send(
+            start,
+            QueueDelivery::Ordinary(delivery),
+            reply,
+            mailbox,
+            phases,
+        )
+        .await
+    }
+
+    pub(super) async fn prepare_queued_send(
+        &mut self,
+        mut start: Start,
+        delivery: QueueDelivery<'_>,
+        reply: &mut oneshot::Sender<SendOutcome>,
+        mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
+    ) -> SendOutcome {
         let selected_tier = match send_phase!(
             phases,
             FrozenSettings,
@@ -572,7 +636,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .transform_send(
                 start.prepared.list_wait.as_ref(),
                 SentWords::of(&mut start.request.input, &mut start.title),
-                delivery,
+                delivery.behavior(),
                 start.manifest.as_deref().filter(|_| first_deferred),
                 start.scope.as_ref(),
                 self.retention_timestamp()
@@ -743,14 +807,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn queue_transformed(
         &mut self,
         start: Start,
-        delivery: broca_protocol::Delivery,
+        delivery_mode: QueueDelivery<'_>,
         prepared: crate::actor::pre_user::PreparedInput,
         selected_tier: Option<&str>,
         staged: &[send_media::SendMedia],
         phases: &mut send_preview::SendPhases,
     ) -> SendOutcome {
+        let delivery = delivery_mode.behavior();
         let Start {
-            run_id,
+            mut run_id,
             one_shot,
             mut request,
             title,
@@ -758,18 +823,58 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             identity,
             conversation_key,
             sent_by,
-            scope,
+            mut scope,
             manifest,
             session_class,
             prepared: start_prepared,
             message_marks,
         } = start;
+        if let QueueDelivery::Selected(selected, original) = delivery_mode {
+            let owner = match self.selected_turn_sender(original) {
+                Ok(owner) => owner,
+                Err(outcome) => return outcome,
+            };
+            let run_principal = owner.as_ref().or(original.principal.as_ref());
+            if run_principal != request.principal.as_ref() {
+                return SendOutcome::Transient(super::READ_PLAN_RETRY.into());
+            }
+            scope = match self.authorize_scope(run_principal, &request.scope).await {
+                Ok((_, decision)) => decision.scope().cloned(),
+                Err(outcome) => return outcome,
+            };
+            if self.harness_frozen() {
+                return SendOutcome::HarnessFrozen;
+            }
+            let sender = original
+                .principal
+                .as_ref()
+                .expect("selected turn has an attested sender");
+            // Input hooks can yield the actor to other commands. Repeat the durable decision
+            // now, and keep the actor until the queue record and its media are synced.
+            if let Err(outcome) = self.selected_identity(selected, sender).await {
+                return outcome;
+            }
+            let key = crate::session_cmd::SendKey::SendId(selected.send_id().into());
+            let base_run = match self.send_run_id(None, &key, phases).await {
+                Ok(run_id) => run_id,
+                Err(outcome) => return outcome,
+            };
+            run_id = match self
+                .sender_run_id(None, &base_run, &key, Some(sender))
+                .await
+            {
+                Ok((run_id, _)) => run_id,
+                Err(error) => return super::read_failed(&error, super::SEND_RECORD),
+            };
+        }
         let submission_id = broca_protocol::SubmissionId(format!("sub-{}", run_id.0));
         request.staged_uploads = None;
         // A send accepted while no run may start can be the session's first, or adopt or reopen its
         // scope. Its record keeps the new scope, so the run that starts later opens tool routes
         // under it, also when that is after a restart.
-        let left_for_later = self.leaves_runs_for_later();
+        let left_for_later = self.leaves_runs_for_later()
+            || self.linked_payer()
+            || matches!(delivery_mode, QueueDelivery::Spending(..));
         let first_deferred = left_for_later && self.session.operations().owner.needs_admission();
         let saves_plan_tier = first_deferred
             && manifest
@@ -857,8 +962,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return SendOutcome::Error(SAVE_SEND_FAILED.into());
             }
         };
+        if let QueueDelivery::Selected(selected, _) = delivery_mode {
+            queued.delivery = Some("selected_turn".into());
+            queued.replaces_send_id = Some(selected.replaces().send_id.clone());
+        }
         // A send that left its model to the session takes the default tier with it, at its turn.
         if request.service_tier.is_none() && !session_model::leaves_model(&request) {
+            let selected_tier = match delivery_mode {
+                QueueDelivery::Selected(selected, _) => {
+                    selected.model().service_tier.map(|tier| tier.as_str())
+                }
+                QueueDelivery::Ordinary(_) | QueueDelivery::Spending(..) => selected_tier,
+            };
             if let Err(error) = queue::freeze_queued_tier(&mut queued, selected_tier) {
                 warn_refusal(
                     &self.key,
@@ -876,7 +991,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         // Register for boot recovery before acknowledging the queue write, even if no run has
         // registered this session yet.
-        if left_for_later {
+        if left_for_later || matches!(delivery_mode, QueueDelivery::Selected(..)) {
             if let Err(error) = self.track_recovery() {
                 warn_refusal(
                     &self.key,
@@ -887,6 +1002,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return unsaved(&SessionError::Backend(error.into()));
             }
         }
+        let person_stop = self.is_person_interrupt(&queued);
         let record = Record::QueuedSend(queued);
         let mut batch = self.with_retention_set(record, start_prepared.retention_policy);
         // An interrupt accepted while a provider holds one of the running run's calls owes that
@@ -894,29 +1010,47 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // pause is written or while its task hands the written pause back, and then it no longer
         // looks at its cancel token. Record the cancellation with the queued send: the pause's
         // write reads it and ends the run instead, and on reopen, where a queue entry alone still
-        // waits for held calls, it ends the run too. Every other pause ends for the queued
+        // waits for held calls, it ends the run too. For a person's own interrupt, keep the
+        // reason with the queued send so recovery knows why to withdraw the run's calls.
+        // Every other pause ends for the queued
         // interrupt itself (`pause_interrupt_waits`). A marked run waiting on a provider is
         // not interrupted, even if a close-out task is already working on a Stop.
         if delivery == broca_protocol::Delivery::Interrupt {
             if let Some(run) = self.unfinished_run().filter(|run| {
                 !run.is_marked()
-                    && (run.paused == Some(broca_protocol::PauseReason::ToolHeld)
+                    && (person_stop
+                        || run.paused == Some(broca_protocol::PauseReason::ToolHeld)
                         || held_release::open_holds(run).next().is_some())
-                    && run.cancel != Some(CancelPoint::Now)
-                    && self
-                        .run
-                        .as_ref()
-                        .is_some_and(|active| active.run_id.0 == run.run_id)
+                    && (run.cancel != Some(CancelPoint::Now)
+                        || (person_stop && run.cancel_reason.is_none()))
+                    && self.run.as_ref().is_some_and(|active| {
+                        active.run_id.0 == run.run_id
+                            && (!person_stop || active.terminal_retry.is_none())
+                    })
             }) {
                 batch.push(Record::CancelRequest(CancelRequest {
                     run_id: run.run_id.clone(),
                     at: CancelPoint::Now,
+                    reason: person_stop.then(|| {
+                        cortexkit_role_llm_runner::run::cancel_reason::PERSON_STOPPED.into()
+                    }),
                 }));
             }
         }
         if let Err(outcome) = self.recheck_send_list(start_prepared.list_wait.as_ref()) {
             return outcome;
         }
+        let spending = if let QueueDelivery::Spending(_, refused, since) = delivery_mode {
+            match self.initial_spending_wait(&submission_id, &run_id, refused, since) {
+                Ok((record, ending)) => {
+                    batch.push(record);
+                    Some((refused, since, ending))
+                }
+                Err(_) => return SendOutcome::Error(SAVE_SEND_FAILED.into()),
+            }
+        } else {
+            None
+        };
         if let Err(error) = send_phase!(
             phases,
             QueueWrite,
@@ -933,6 +1067,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.bring_account_check_forward();
         if one_shot {
             self.one_shot_submissions.insert(submission_id.clone());
+        }
+        if let Some((refused, since, ending)) = spending {
+            if let Some(ending) = ending {
+                self.one_shot_submissions.remove(&submission_id);
+                return ending;
+            }
+            if let queued_send_wait::SpendingRefusal::Unanswered { delay_ms } = refused {
+                self.arm_spending_wait(&submission_id, since, since, delay_ms);
+            }
         }
         self.pending_reply(submission_id, send_awaits.as_ref(), None)
             .await
@@ -1099,6 +1242,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let mut frozen_tier = queue::has_frozen_tier(&send);
         let mut request = queue::request_of_for_idle(&send, &self.parts)?;
+        let selected_model = send.is_selected_turn().then(|| {
+            let mut selected = cortexkit_role_llm_runner::head_selection::PlanModel::new(
+                request.model.provider_module_id.as_str(),
+                &request.model.model_id,
+            );
+            selected.variant.clone_from(&request.variant);
+            selected.service_tier = request
+                .service_tier_level
+                .as_deref()
+                .and_then(cortexkit_role_llm_runner::service_tier::ServiceTier::parse);
+            selected
+        });
         if session_model::leaves_model(&request) {
             // An older build recorded the default tier of its time with such a send. Only a level
             // that the sender named goes with it to the model it gets now.
@@ -1106,6 +1261,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 queue::service_tier_level(&send).map_err(PartReadError::Damaged)?;
             frozen_tier = request.service_tier_level.is_some();
         }
+        let model_follow = super::model_choice::model_follow(&request);
         request.principal = principal("principal")?;
         // The send's marks, as its queued record kept them.
         let message_marks: Option<broca_protocol::MessageMarks> = send
@@ -1172,6 +1328,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             prepared: Prepared {
+                model_follow,
                 retention: queue::receipt_field(&send, "retention")
                     .as_ref()
                     .and_then(serde_json::Value::as_u64),
@@ -1196,6 +1353,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Drained {
                 submission,
                 account_attempt,
+                selected_model,
                 frozen_tier,
                 written_at_ms,
                 hooks,

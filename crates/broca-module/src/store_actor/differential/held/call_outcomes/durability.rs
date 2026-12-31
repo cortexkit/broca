@@ -105,6 +105,7 @@ async fn an_end_whose_write_failed_is_never_told_or_served() {
                     broca_session_store::record::CancelRequest {
                         run_id: "r1".into(),
                         at: broca_session_store::record::CancelPoint::Now,
+                        reason: None,
                     }
                 )],
                 true,

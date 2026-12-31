@@ -49,7 +49,7 @@ exclude = ["crates/broca-session-store/fuzz"]
 # checkouts are used only to build integration-test rig binaries.
 
 [workspace.package]
-version = "0.4.304"
+version = "0.4.305"
 edition = "2021"
 rust-version = "1.96"
 license = "MIT"
@@ -92,22 +92,22 @@ cortexkit-log = "=0.3.11"
 cortexkit-cli-output = "=0.1.0"
 cortexkit-doctor = "=0.7.9"
 cortexkit-causes = "=0.1.3"
-cortexkit-restore = "=0.1.10"
+cortexkit-restore = "=0.1.22"
 cortexkit-doctor-conformance = "=0.7.9"
 cortexkit-windows-program-info = "=0.1.2"
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-role-harness = "=0.1.1"
-cortexkit-role-tool-provider = "=0.15.49"
+cortexkit-role-tool-provider = "=0.15.50"
 cortexkit-llm-tools = "=0.4.0"
-cortexkit-role-tool-provider-conformance = "=0.15.54"
-cortexkit-role-budget = "=0.1.32"
-cortexkit-role-llm-runner = "=0.10.119"
+cortexkit-role-tool-provider-conformance = "=0.15.55"
+cortexkit-role-budget = "0.1.36"
+cortexkit-role-llm-runner = "0.10.126"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "0.7.48" }
 cortexkit-bus-naming = "0.5.38"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.128"
+cortexkit-role-llm-runner-conformance = "=0.19.136"
 cortexkit-usage-steps = "=0.2.13"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.
@@ -118,7 +118,7 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-
 cortexkit-role-agent-data = "=0.5.3"
 cortexkit-role-step-transform-provider = "=0.6.3"
 cortexkit-role-compaction-provider = "=0.7.14"
-cortexkit-role-compaction = "0.5.7"
+cortexkit-role-compaction = "0.5.8"
 cortexkit-tokens = "0.2.1"
 cortexkit-compaction-view = "0.8.0"
 # System One: the one-pass decision-model role and the batch rules it shares with extraction.
@@ -126,7 +126,7 @@ cortexkit-role-classifier = "=0.6.10"
 cortexkit-role-classifier-conformance = "=0.8.10"
 cortexkit-role-extractor = "=0.3.2"
 cortexkit-role-extractor-conformance = "=0.5.2"
-cortexkit-role-routing = "=0.10.39"
+cortexkit-role-routing = "=0.10.42"
 cortexkit-model-batch = "=0.3.4"
 # The vault's scoped-inventory watch notice and its tracker. Default features off: broca reads
 # the watch over its own subc connection, so only the pure decoder and tracker are linked.

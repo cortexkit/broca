@@ -96,18 +96,16 @@ impl WireFamily for BedrockConverse {
         media: &[crate::media_render::InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Value {
-        let media = crate::media_render::MediaRender {
-            frozen,
-            payloads: media,
-        };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| body.to_value(),
-        )
+        crate::media_render::tracked(frozen, media, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| body.to_value(),
+            )
+        })
     }
 
     fn render_with_media_and_provenance(
@@ -117,18 +115,16 @@ impl WireFamily for BedrockConverse {
         media: &[crate::media_render::InlineMedia<'_>],
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Vec<u8> {
-        let media = crate::media_render::MediaRender {
-            frozen,
-            payloads: media,
-        };
-        with_request_body(
-            frozen,
-            None,
-            opts,
-            frozen.media.as_ref().map(|_| &media),
-            provenance,
-            |body| body.canonical_bytes(),
-        )
+        crate::media_render::tracked(frozen, media, provenance, |media, provenance| {
+            with_request_body(
+                frozen,
+                None,
+                opts,
+                frozen.media.as_ref().map(|_| media),
+                provenance,
+                |body| body.canonical_bytes(),
+            )
+        })
     }
 
     fn endpoint(
@@ -877,6 +873,9 @@ fn media_block(
                 ),
                 _ => return media_marker(reference, MediaMarkerReason::Mime),
             };
+            if let Some(media) = media {
+                media.carried(reference, base64.len());
+            }
             let mut block = json!({"format":format, "source":{"bytes":base64}});
             if kind == "document" {
                 // A neutral deterministic name satisfies Converse without forwarding an

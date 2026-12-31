@@ -147,6 +147,19 @@ macro_rules! query_table {
                 ) => AuthorizationRead: Result<(), ServeError>
             )
             (
+                unit
+                /// The frozen scope of a chat with a recorded linked payer.
+                LinkedScope => LinkedScope: Option<broca_protocol::SessionScope>
+            )
+            (
+                tuple
+                /// Cached model and request facts, admitted against the same snapshot as head.
+                ModelChangeCosts(
+                    model: Box<cortexkit_role_llm_runner::head_selection::PlanModel>,
+                    principal: Option<BindPrincipal>,
+                ) => ModelChangeCosts: Result<Box<cortexkit_role_llm_runner::head_selection::ModelChangeCosts>, ServeError>
+            )
+            (
                 tuple
                 /// Internal authorization only: the immutable sender of a queued submission.
                 AuthorizationSubmissionSender(

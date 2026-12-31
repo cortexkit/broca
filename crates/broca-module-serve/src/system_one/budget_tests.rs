@@ -12,7 +12,10 @@ use broca_protocol::spend_budget::{
 };
 use broca_protocol::{BindIdentity, SessionScope};
 use broca_provider::spec::CostSchedule;
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+use broca_session_loop::spend_limit::{
+    BudgetOwner, BudgetReply, CallSpendContext, Question, RecheckGuard, SpendCheckOwner,
+    SpendCheckReply,
+};
 use broca_store::grants::GrantsStore;
 use broca_store::system_one::{BatchClaim, BatchScope, Claimed};
 use broca_subc::{ConsentRecord, ConsentState};
@@ -97,13 +100,18 @@ pub(super) enum Says {
     /// The next question gets no answer.
     LoseOneReply,
     NotInstalled,
+    Damaged,
+    /// The question doesn't fit an earlier one with the same id.
+    Mismatch,
 }
 
 /// The spending service: what it says, what it was asked and which holds were released.
 pub(super) struct Tracker {
+    module: &'static str,
     says: Mutex<Says>,
     takes_unpriced: bool,
     subscription: bool,
+    wait: bool,
     asked: Mutex<Vec<Value>>,
     released: Mutex<Vec<String>>,
     /// Runs once, while a question waits for its answer.
@@ -117,13 +125,28 @@ impl Tracker {
 
     fn with(says: Says, takes_unpriced: bool, subscription: bool) -> Arc<Self> {
         Arc::new(Self {
+            module: "astrocyte",
             says: Mutex::new(says),
             takes_unpriced,
             subscription,
+            wait: false,
             asked: Mutex::default(),
             released: Mutex::default(),
             during: Mutex::default(),
         })
+    }
+
+    /// The same service under another module's name.
+    pub(super) fn named(says: Says, module: &'static str) -> Arc<Self> {
+        let mut tracker = Self::new(says);
+        Arc::get_mut(&mut tracker).unwrap().module = module;
+        tracker
+    }
+
+    fn waiting(says: Says) -> Arc<Self> {
+        let mut tracker = Self::new(says);
+        Arc::get_mut(&mut tracker).unwrap().wait = true;
+        tracker
     }
 
     pub(super) fn say(&self, says: Says) {
@@ -161,13 +184,61 @@ impl Tracker {
                 self.say(Says::Allow);
                 std::future::pending().await
             }
+            Says::Mismatch => Verdict::PlacementMismatch,
             Says::NotInstalled => return BudgetReply::Removed,
+            Says::Damaged => panic!("a damaged Tracker sends a transport error, not a verdict"),
         })
     }
 }
 
 #[async_trait]
 impl BudgetOwner for Tracker {
+    fn writes_spend_checks(&self) -> bool {
+        self.wait
+    }
+    fn must_wait_for_verdict(&self) -> bool {
+        self.wait
+    }
+
+    async fn spend_check_owner(&self) -> Option<SpendCheckOwner> {
+        Some(SpendCheckOwner {
+            issuer: self.module.into(),
+            instance: None,
+            running: true,
+            accepts_unpriced: true,
+            extends_unpriced: false,
+            reports_limits: true,
+            approves_runs: false,
+            approves_at_placement: false,
+        })
+    }
+
+    async fn exact_step_verdict(
+        &self,
+        _: &SpendCheckOwner,
+        request: Value,
+        guard: RecheckGuard<'_>,
+        deadline: Instant,
+        _payer: Option<broca_session_loop::spend_limit::ExactPayer<'_>>,
+    ) -> SpendCheckReply {
+        if *self.says.lock().unwrap() == Says::Damaged {
+            self.asked.lock().unwrap().push(request);
+            return SpendCheckReply::Damaged(broca_session_loop::spend_limit::TrackerDamage {
+                message: "The spending ledger needs repair.".into(),
+                causes: Some(json!([{"code":"database_damaged"}])),
+            });
+        }
+        tokio::select! {
+            biased;
+            () = guard.cancel.cancelled() => SpendCheckReply::Unanswered,
+            () = tokio::time::sleep_until(deadline) => SpendCheckReply::Unanswered,
+            reply = self.answer(request) => match reply {
+                BudgetReply::Answer(answer) => SpendCheckReply::Answer(answer),
+                _ => SpendCheckReply::Unanswered,
+            },
+        }
+    }
+
     fn needs_check(&self, selection: &AuthSelection) -> bool {
         assert!(selection.resolved_credential_id.is_some());
         !self.subscription
@@ -208,6 +279,10 @@ impl BudgetOwner for Tracker {
     async fn release(&self, _: &str, hold_id: String) -> bool {
         self.released.lock().unwrap().push(hold_id);
         *self.says.lock().unwrap() != Says::NotInstalled
+    }
+
+    async fn release_at(&self, run_id: &str, hold_id: String, issuer: &str) -> bool {
+        issuer == self.module && self.release(run_id, hold_id).await
     }
 }
 
@@ -462,8 +537,8 @@ fn decoded(reply: Result<Box<RawValue>, Vec<u8>>) -> Result<Value, Value> {
     reply
         .map(|reply| serde_json::from_str(reply.get()).unwrap())
         .map_err(|body| {
-            let refusal: Refusal = serde_json::from_slice(&body).expect("the role's refusal shape");
-            serde_json::to_value(refusal).unwrap()
+            let _: Refusal = serde_json::from_slice(&body).expect("the role's refusal shape");
+            serde_json::from_slice(&body).unwrap()
         })
 }
 
@@ -577,7 +652,17 @@ async fn spend_limit_lost_answer_sends_the_work_and_is_not_asked_again() {
         let rig = Rig::new(Tracker::new(Says::LoseOneReply)).await;
         rig.cloudflare.script("item", vec![path.answer()]);
         let started = std::time::Instant::now();
-        let reply = rig.send(path, "lost", &["item"], None).await.unwrap();
+        let context = CallSpendContext::default();
+        let cancel = context.cancel.clone();
+        rig.tracker
+            .during
+            .lock()
+            .unwrap()
+            .replace(Box::new(move || cancel.cancel()));
+        let reply = context
+            .scope(rig.send(path, "lost", &["item"], None))
+            .await
+            .unwrap();
         assert!(started.elapsed() >= broca_session_loop::spend_limit::CHECK_BOUND);
         assert!(answered(&reply), "{path:?}: {reply}");
         assert_eq!(rig.sent(), 1);
@@ -589,6 +674,108 @@ async fn spend_limit_lost_answer_sends_the_work_and_is_not_asked_again() {
         assert_eq!(asked.len(), 2, "{path:?}");
         let hold = format!("hold-{}", asked[1]["request_id"].as_str().unwrap());
         assert_eq!(rig.tracker.released(), [hold], "{path:?}");
+    }
+}
+
+#[tokio::test]
+async fn extra_spending_batch_retries_the_exact_question_and_replays_its_answer() {
+    for path in PATHS {
+        let rig = Rig::new(Tracker::waiting(Says::LoseOneReply)).await;
+        rig.cloudflare.script("item", vec![path.answer()]);
+        let reply = rig.send(path, "wait", &["item"], None).await.unwrap();
+        assert!(answered(&reply), "{path:?}: {reply}");
+        let asks = rig.tracker.asked();
+        assert_eq!(asks.len(), 2, "{path:?}");
+        assert_eq!(asks[0], asks[1]);
+        assert_eq!(asks[0]["card"], "never");
+        assert_eq!(
+            rig.tracker.released(),
+            [format!("hold-{}", asks[0]["request_id"].as_str().unwrap())]
+        );
+        assert_eq!((rig.sent(), rig.charges()), (1, 1));
+        assert_eq!(
+            rig.send(path, "wait", &["item"], None).await.unwrap(),
+            reply
+        );
+        assert_eq!(rig.tracker.asked(), asks);
+        assert_eq!((rig.sent(), rig.charges()), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn extra_spending_cancelled_batch_releases_its_claim_without_sending() {
+    for path in PATHS {
+        let rig = Rig::new(Tracker::waiting(Says::LoseOneReply)).await;
+        let context = CallSpendContext::default();
+        let cancel = context.cancel.clone();
+        rig.tracker
+            .during
+            .lock()
+            .unwrap()
+            .replace(Box::new(move || cancel.cancel()));
+        let refusal = context
+            .scope(rig.send(path, "stopped", &["item"], None))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal["code"], "spend_check_unavailable", "{path:?}");
+        assert_eq!(refusal["detail"]["class"], "permanent");
+        assert_eq!(
+            refusal["detail"].get("no_spend"),
+            path.is_tool().then_some(&json!(true))
+        );
+        assert_eq!(rig.tracker.asked().len(), 1);
+        assert!(rig.tracker.released().is_empty());
+        assert_eq!((rig.sent(), rig.charges()), (0, 0));
+        // The claim is no longer live, even when the call reused a saved batch.
+        rig.cloudflare.script("item", vec![path.answer()]);
+        let reply = rig.send(path, "stopped", &["item"], None).await.unwrap();
+        assert!(answered(&reply), "{path:?}: {reply}");
+        assert_eq!((rig.sent(), rig.charges()), (1, 1));
+        assert_eq!(rig.tracker.asked().len(), 2);
+        assert_eq!(rig.tracker.released().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn extra_spending_batch_damage_keeps_the_causes_and_tool_spend_mark() {
+    for path in PATHS {
+        let rig = Rig::new(Tracker::waiting(Says::Damaged)).await;
+        let refusal = rig
+            .send(path, "damaged", &["item"], None)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal["code"], "spend_check_unavailable", "{path:?}");
+        assert_eq!(refusal["message"], "The spending ledger needs repair.");
+        assert_eq!(
+            refusal["detail"]["causes"],
+            json!([{"code":"database_damaged"}])
+        );
+        assert_eq!(
+            refusal["detail"].get("no_spend"),
+            path.is_tool().then_some(&json!(true))
+        );
+        assert_eq!(rig.tracker.asked().len(), 1);
+        assert!(rig.tracker.released().is_empty());
+        assert_eq!((rig.sent(), rig.charges()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn extra_spending_batch_sends_nothing_when_its_question_fits_no_earlier_one() {
+    for path in PATHS {
+        let rig = Rig::new(Tracker::waiting(Says::Mismatch)).await;
+        rig.cloudflare.script("item", vec![path.answer()]);
+        let refusal = rig
+            .send(path, "mismatch", &["item"], None)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal["code"], "spend_check_unavailable", "{path:?}");
+        assert_eq!(
+            refusal["detail"].get("no_spend"),
+            path.is_tool().then_some(&json!(true))
+        );
+        assert!(rig.tracker.released().is_empty());
+        assert_eq!((rig.sent(), rig.charges()), (0, 0));
     }
 }
 

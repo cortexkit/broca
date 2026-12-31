@@ -1,6 +1,12 @@
 use std::cell::RefCell;
+use std::io;
 use std::path::Path;
 
+use cortexkit_restore::answer::{codes, Answer, AnswerResult, ProgressStatus};
+use cortexkit_restore::call::Call;
+use cortexkit_restore::run::RestoreRunReply;
+
+use super::command::{self, UndoOutcome};
 use super::{CheckError, CheckResult};
 
 mod chats;
@@ -17,6 +23,60 @@ mod start_checks;
 mod startup_receipts;
 
 const STOP: CheckError = CheckError::NotFinished;
+
+pub(super) async fn receive_reply(
+    call: &Call,
+    at_ms: u64,
+    progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
+    mut request: impl AsyncFnMut() -> CheckResult<RestoreRunReply>,
+) -> CheckResult<Answer> {
+    command::receive_with(
+        call,
+        None,
+        at_ms,
+        progress,
+        async { Ok(()) },
+        async |_, _| request().await,
+        |root| fs2::available_space(root),
+    )
+    .await
+}
+
+pub(super) async fn receive_undo(
+    call: &Call,
+    progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
+    request: impl AsyncFnOnce() -> CheckResult<RestoreRunReply>,
+) -> CheckResult<UndoOutcome> {
+    let mut request = Some(request);
+    let answer = receive_reply(call, 0, progress, async || {
+        (request.take().expect("Undo must confirm exactly once"))().await
+    })
+    .await?;
+    if answer.result == AnswerResult::Refused {
+        let code = [
+            codes::HERE_UNREADABLE,
+            codes::IN_USE,
+            codes::NO_DESTINATION,
+            codes::NO_ROOM,
+            codes::PLAN_CHANGED,
+            codes::RUN_UNKNOWN,
+            codes::UPDATE_REQUIRED,
+            super::CHAT_DELETION_UNFINISHED,
+            super::CHAT_MOVED_SINCE,
+            super::NEWER_RESTORE,
+        ]
+        .into_iter()
+        .find(|code| *code == answer.code)
+        .unwrap_or_else(|| panic!("unexpected Undo refusal: {answer:?}"));
+        return Err(CheckError::Refused(code));
+    }
+    assert_eq!(answer.result, AnswerResult::Undone);
+    match answer.extra.get("pending_start") {
+        None => Ok(UndoOutcome::Completed),
+        Some(serde_json::Value::Bool(true)) => Ok(UndoOutcome::Staged),
+        other => panic!("unexpected pending_start: {other:?}"),
+    }
+}
 
 pub(super) const RESOLVE_SERVICE_FOLDER: &str = "resolve service folder";
 pub(super) const CONFIRM_RESTORE_STEP: &str = "confirm restore step";

@@ -59,6 +59,27 @@ pub(super) struct ClientRefusal<'a> {
     pub continued: bool,
 }
 
+/// A payer refusal leaves no fallback to schedule, but the model's first refusal was billable.
+pub(super) fn before_withheld_retry(
+    admission: &Admission,
+    step_id: u64,
+    step: &Step,
+    now: u64,
+) -> Result<Record, LoopError> {
+    client_record(
+        admission,
+        step_id,
+        step,
+        ClientRefusal {
+            schedule: None,
+            category: "",
+            credited: true,
+            continued: false,
+        },
+        Some(now).filter(|time| *time != 0),
+    )
+}
+
 /// The `StepRefused` record of a `client`-mode refusal, written before its in-request retry is
 /// sent. It is marked `credited`: replay neither marks its step as re-sent nor applies its
 /// schedule (the schedule a served retry starts rides the step's end), so a resume starts the

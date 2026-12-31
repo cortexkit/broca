@@ -11,12 +11,16 @@ use broca_session_store::keys::Cipher;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
-use super::{core, from, plan, prompts, reading, run_story, store, Pair};
+use super::{
+    core, from, marked, module, plan, prompts, reading, run_story, scoped, store, OpaqueJson, Pair,
+    Record,
+};
 use crate::actor::{LineageCmd, SendKey, SendOutcome, SendPlan};
 use crate::executor::RunKind;
 
 cipher_tests!(
     an_interrupt_ends_a_sign_in_pause_and_runs_alike,
+    an_interrupt_on_a_paused_run_says_whether_a_person_stopped_it,
     a_queued_ordered_send_is_retracted_alike,
     an_ended_or_delivered_ordered_sends_retry_is_answered_alike,
     a_steer_leaving_its_model_meets_the_plans_model_check_alike,
@@ -50,6 +54,53 @@ async fn an_interrupt_ends_a_sign_in_pause_and_runs_alike(cipher: Cipher) {
         run_story(&ledger),
         ["start r1", "end cancelled", "start i1", "end completed"]
     );
+}
+
+/// A person's own message that interrupts a paused run is recorded as the person's stop, so what the
+/// run left open is withdrawn as stopped by a person. A notice that interrupts it isn't.
+async fn an_interrupt_on_a_paused_run_says_whether_a_person_stopped_it(cipher: Cipher) {
+    let mut manifest = (*plan()).clone();
+    manifest.plan = OpaqueJson::from_json_text(
+        json!({"senders": [{"module": "gateway", "person": true, "interrupt": true}]}).to_string(),
+    )
+    .unwrap();
+    let manifest = Arc::new(manifest);
+    for person in [true, false] {
+        let pair = Pair::new(
+            vec![store::auth_failure(), store::text_step("a2", "done")],
+            false,
+            cipher,
+        )
+        .await;
+        let first = pair
+            .send("r1", scoped("first"), None, Some(manifest.clone()), None)
+            .await;
+        assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+        pair.idle().await;
+        let mut interrupt = from(module("gateway"), "stop and do this");
+        if !person {
+            interrupt = marked(interrupt, json!({"notice": true}));
+        }
+        let outcome = pair
+            .send_as("i1", interrupt, Delivery::Interrupt, None, None, None)
+            .await;
+        assert!(
+            matches!(outcome, SendOutcome::Pending { .. }),
+            "{outcome:?}"
+        );
+        pair.idle().await;
+        drop(pair.commands);
+        let session = pair.served.await.unwrap();
+        let records = session.open_log_records().await.unwrap();
+        assert!(records.iter().any(|(_, record)| {
+            matches!(record, Record::RunEnd(end) if end.run_id == "r1" && end.reason == broca_protocol::RunFinishReason::Cancelled)
+        }));
+        let reason = records.iter().find_map(|(_, record)| match record {
+            Record::CancelRequest(cancel) if cancel.run_id == "r1" => cancel.reason.as_deref(),
+            _ => None,
+        });
+        assert_eq!(reason, person.then_some("person_stopped"));
+    }
 }
 
 /// Retracts the queued send `submission_id`, its reply pinned.

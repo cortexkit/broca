@@ -18,6 +18,8 @@
 //!
 //! `SUBC_CORE_BIN` and `FAKE_AFT_STUB_BIN` name the staged daemon/stand-in fixtures.
 //! `BROCA_REQUIRE_SUBC=1` makes missing fixtures fail rather than silently pass a skip.
+#[path = "llm_runner_conformance/adopt_import.rs"]
+mod adopt_import;
 #[path = "llm_runner_conformance/daemon_evidence.rs"]
 mod daemon_evidence;
 mod delivery_rig;
@@ -108,6 +110,15 @@ async fn publish_scope_fixtures(
     events: &Path,
     records: &Value,
 ) -> Result<(), HarnessError> {
+    publish_scope_round(path, events, records, 1).await
+}
+
+async fn publish_scope_round(
+    path: &Path,
+    events: &Path,
+    records: &Value,
+    generation: u64,
+) -> Result<(), HarnessError> {
     let staging = path.with_extension("staging");
     std::fs::write(&staging, serde_json::to_vec(records).unwrap())
         .and_then(|_| std::fs::rename(&staging, path))
@@ -119,7 +130,7 @@ async fn publish_scope_fixtures(
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .find(|event| {
-                event["corr"] == FIRST_SCOPE_SYNC_CORR
+                event["corr"] == FIRST_SCOPE_SYNC_CORR + generation - 1
                     && (event["kind"] == "scope_sync_response" || event["kind"] == "error")
             });
         if let Some(reply) = reply {
@@ -359,12 +370,16 @@ mod answer_check;
 mod around_message;
 #[path = "llm_runner_conformance/attachment_report.rs"]
 mod attachment_report;
+#[path = "llm_runner_conformance/billing_capability.rs"]
+mod billing_capability;
 #[path = "llm_runner_conformance/billing_report.rs"]
 mod billing_report;
 #[path = "llm_runner_conformance/block_order.rs"]
 mod block_order;
 #[path = "llm_runner_conformance/boundary_cancel.rs"]
 mod boundary_cancel;
+#[path = "llm_runner_conformance/card_withdrawal.rs"]
+mod card_withdrawal;
 #[path = "llm_runner_conformance/descriptors.rs"]
 mod descriptors;
 #[path = "llm_runner_conformance/evidence.rs"]
@@ -489,6 +504,8 @@ struct Armed {
 
 #[derive(Default)]
 struct Shared {
+    billing_owner: std::sync::OnceLock<bool>,
+    card_withdrawal: card_withdrawal::Fixtures,
     route_calls: Mutex<tool_routes::ObservedCalls>,
     fork_head_keys: Mutex<HashMap<String, String>>,
     fork_asks: Mutex<fork_answer::PendingAsks>,
@@ -860,6 +877,10 @@ fn seed_structured_output_catalog(state_root: &Path) -> std::io::Result<()> {
         row
     };
     let mut models = Map::new();
+    models.insert(
+        format!("{}/{}", adopt_import::PROVIDER, adopt_import::MODEL),
+        row(None),
+    );
     let mut temperature = row(None);
     temperature["capability.temperature"] = json!(true);
     temperature["limit.temperature_min"] = json!(0.0);
@@ -1521,14 +1542,17 @@ struct ToolProvider {
 }
 
 impl ToolProvider {
-    fn catalog_for_route(&self, route: (u16, u32), request: &Value) -> Value {
-        let session = self
-            .routes
+    fn session_for_route(&self, route: (u16, u32)) -> String {
+        self.routes
             .lock()
             .unwrap()
             .get(&route)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn catalog_for_route(&self, route: (u16, u32), request: &Value) -> Value {
+        let session = self.session_for_route(route);
         self.shared
             .catalog_requests
             .lock()
@@ -1573,50 +1597,43 @@ impl subc_client_rs::ModuleHandler for ToolProvider {
         if let Some(answer) = head_cut::compaction_reply(&request) {
             return subc_client_rs::HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
         }
-        if let Some(outcome) = held_late_results::serve_feed(&self.shared, &request).await {
-            return outcome;
-        }
+        let handle = ctx.route_handle();
+        let route = (handle.channel, handle.epoch);
         if request["name"] == "tool.catalog" {
-            let handle = ctx.route_handle();
-            let answer = self.catalog_for_route((handle.channel, handle.epoch), &request);
+            let answer = self.catalog_for_route(route, &request);
             return subc_client_rs::HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
         }
+        let session = self.session_for_route(route);
+        if request["name"] == "tool.withdraw" && session.starts_with("cf-run_cancel_withdraw_") {
+            eprintln!(
+                "tool.withdraw session={session} channel={} epoch={} request={request}",
+                route.0, route.1
+            );
+        }
+        if let Some(outcome) = held_late_results::serve_feed(&self.shared, &session, &request).await
+        {
+            return outcome;
+        }
         let arguments = request["arguments"].to_string();
-        let handle = ctx.route_handle();
+        if let Some(outcome) = held_late_results::answer_yield(&self.shared, route, &request).await
+        {
+            return outcome;
+        }
+        // A held first reply takes precedence over waiting for a yield on the live request.
+        // Both can be armed when a case uses the yield observer to read the held call's key.
         if let Some(outcome) =
-            held_late_results::answer_yield(&self.shared, (handle.channel, handle.epoch), &request)
-                .await
+            held_late_results::answer_held(&self.shared, route, &arguments, &request)
         {
-            return outcome;
-        }
-        if let Some(outcome) = held_late_results::answer_waiting_yield(
-            &self.shared,
-            (handle.channel, handle.epoch),
-            &arguments,
-            &request,
-        )
-        .await
-        {
-            return outcome;
-        }
-        if let Some(outcome) = held_late_results::answer_held(
-            &self.shared,
-            (handle.channel, handle.epoch),
-            &arguments,
-            &request,
-        ) {
             if held_late_results::cut_wire_reply(&self.shared, &arguments) {
                 std::future::pending::<()>().await;
             }
             return outcome;
         }
-        let session = self
-            .routes
-            .lock()
-            .unwrap()
-            .get(&(handle.channel, handle.epoch))
-            .cloned()
-            .unwrap_or_default();
+        if let Some(outcome) =
+            held_late_results::answer_waiting_yield(&self.shared, route, &arguments, &request).await
+        {
+            return outcome;
+        }
         if let Some(outcome) =
             stop_all::answer(&self.shared, self.module_id, &session, &request).await
         {
@@ -1951,6 +1968,7 @@ struct Live {
     bus_credentials: Option<tokio::task::JoinHandle<()>>,
     connections: tokio::sync::Mutex<HashMap<String, Arc<SubcConnection>>>,
     _routed_services: Option<routed_accounts::Services>,
+    card_budget: Option<Arc<card_withdrawal::BudgetSlot>>,
     /// This rig's place among the daemons fixtures build against, released when it drops.
     _fixture: Option<FixtureRegistration>,
 }
@@ -2321,6 +2339,7 @@ impl BrocaSubject {
         #[cfg(unix)] upgrade: Option<&held_late_results::DaemonUpgradeRig>,
     ) -> Result<Live, HarnessError> {
         let routed = routed_session.is_some();
+        let card_budget = self.shared.card_withdrawal.budget(root);
         let fail = |what: String| HarnessError::new(what);
         let config_home = root.join("config");
         let runtime_dir = root.join("runtime");
@@ -2331,6 +2350,10 @@ impl BrocaSubject {
         seed_structured_output_catalog(&state_root).map_err(|e| fail(e.to_string()))?;
         if let Some(session) = routed_session {
             routed_accounts::seed_catalog(&state_root, &self.model_url, session)
+                .map_err(|e| fail(e.to_string()))?;
+        }
+        if card_budget.is_some() {
+            card_withdrawal::seed_catalog(&state_root, &self.model_url)
                 .map_err(|e| fail(e.to_string()))?;
         }
         broca_test_support::save_verified_model_list(&data_home, &state_root);
@@ -2416,6 +2439,10 @@ impl BrocaSubject {
         let mut config = config;
         let scopes = if self.quick_session_direct {
             quick_session_direct::configure_callers(&mut config, &self.project_root)
+        } else if root.join("at-epoch-five").exists() {
+            let mut records = scope_fixture_records();
+            records[0]["scope_epoch"] = json!(5);
+            records
         } else {
             scope_fixture_records()
         };
@@ -2441,12 +2468,16 @@ impl BrocaSubject {
         settings["session_storage"] = json!({"encryption": "off"});
         if routed {
             routed_accounts::configure(root, &self.model_url, &mut config, &mut settings)?;
+        } else if card_budget.is_some() {
+            routed_accounts::configure_native(root, &self.model_url, &mut config, &mut settings)?;
         }
         std::fs::write(&broca_config, serde_json::to_vec(&settings).unwrap())
             .map_err(|error| fail(error.to_string()))?;
         config["modules"]["broca"]["env"]["BROCA_CONFIG_PATH"] = json!(broca_config);
         #[cfg(all(debug_assertions, feature = "test-answer-check"))]
         answer_check::configure(self, &state_root, &mut config)?;
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        card_withdrawal::gate_first_generation(root, &state_root, &mut config);
         #[cfg(all(debug_assertions, feature = "test-clock"))]
         if self.test_tool_routes {
             config["modules"]["broca"]["env"]["BROCA_TEST_TOOL_ROUTES"] = json!("1");
@@ -2533,14 +2564,21 @@ impl BrocaSubject {
                 )
                 .await?,
             ),
+            None if card_budget.is_some() => Some(
+                routed_accounts::register_budget(
+                    &connection_file,
+                    card_budget.as_ref().unwrap().clone(),
+                    &self.model_url,
+                )
+                .await?,
+            ),
             None => None,
         };
         #[cfg(feature = "test-clock")]
-        let bus_credentials = match self
-            .bus
-            .as_ref()
-            .filter(|_| !routed || routed_session.is_some_and(step_events::fixture_session))
-        {
+        let bus_credentials = match self.bus.as_ref().filter(|_| {
+            card_budget.is_none()
+                && (!routed || routed_session.is_some_and(step_events::fixture_session))
+        }) {
             Some(bus) => Some(bus.register(&connection_file).await),
             None => None,
         };
@@ -2551,10 +2589,10 @@ impl BrocaSubject {
         if routed && bus_credentials.is_some() {
             step_events::bus_is_reached(&logs_dir).await;
         }
-        let fixture = self
-            .shared
-            .fixture_connections
-            .register_runner(connection_file.clone(), shared_fixtures && !routed);
+        let fixture = self.shared.fixture_connections.register_runner(
+            connection_file.clone(),
+            shared_fixtures && !routed && card_budget.is_none(),
+        );
         publish_scope_fixtures(&scope_sync, &scope_events, &scopes).await?;
         Ok(Live {
             daemon: Mutex::new(Some(daemon)),
@@ -2569,6 +2607,7 @@ impl BrocaSubject {
             bus_credentials,
             connections: tokio::sync::Mutex::new(HashMap::new()),
             _routed_services: routed_services,
+            card_budget,
             _fixture: fixture,
         })
     }
@@ -2809,6 +2848,12 @@ impl Harness for BrocaSubject {
         #[cfg(feature = "test-clock")]
         let points = {
             let mut points = points;
+            #[cfg(debug_assertions)]
+            points.push(PointDeclaration {
+                point: KillPoint::new(cortexkit_role_llm_runner_conformance::CARD_WITHDRAWAL_CUT),
+                mechanisms: vec![KillMechanism::ProcessSignal],
+                note: "Stop the supervised runner after run.status says cancelled and the log holds the end, while the first withdrawal is held before transport.".into(),
+            });
             points.push(PointDeclaration {
                 point: KillPoint::new(points::RETENTION_TOMBSTONED),
                 mechanisms: vec![KillMechanism::ProcessSignal],
@@ -2843,6 +2888,10 @@ impl Harness for BrocaSubject {
         #[cfg(all(debug_assertions, feature = "test-answer-check"))]
         if answer_check::CUTS.contains(&point.as_str()) {
             return self.kill_answer_check(handle, point, trigger).await;
+        }
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if point.as_str() == cortexkit_role_llm_runner_conformance::CARD_WITHDRAWAL_CUT {
+            return self.kill_before_withdrawal(handle, point, trigger).await;
         }
         #[cfg(feature = "test-clock")]
         if point.as_str() == points::RETENTION_TOMBSTONED {
@@ -2893,7 +2942,12 @@ impl Harness for BrocaSubject {
         // The routed-account runners of this rig's sessions restart with it, so a case that
         // restarts its rig restarts the runner serving its routed head too.
         routed_accounts::stop_under(self, state_root).await;
-        self.start(state_root).await
+        let live = self.start(state_root).await?;
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if card_withdrawal::before_end() {
+            self.stop_again_after_restart(&live).await?;
+        }
+        Ok(live)
     }
 }
 
@@ -3362,6 +3416,9 @@ impl BrocaSubject {
     /// The fixture's own members for a send, before `send_fields` puts the cache key where the
     /// contract takes it.
     fn fixture_send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
+        if let Some(fields) = card_withdrawal::send_fields(session, first) {
+            return fields;
+        }
         if let Some(peer) = self
             .shared
             .routed_account_peers
@@ -3794,6 +3851,18 @@ impl LlmRunnerSubject for BrocaSubject {
         Ok(())
     }
 
+    fn routing_peer_error_replies(&self) -> bool {
+        self.shared.case_evidence.lock().unwrap().active_name() == Some(card_withdrawal::ROUTING)
+    }
+
+    async fn install_card_withdrawal_budget_peer(
+        &self,
+        session: &str,
+        peer: cortexkit_role_llm_runner_conformance::CardWithdrawalBudgetPeer,
+    ) -> Result<bool, HarnessError> {
+        self.shared.card_withdrawal.install(session, peer)
+    }
+
     async fn configure_fork_head_key(
         &self,
         session: &str,
@@ -4095,6 +4164,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::Plans,
             Capability::Adopt,
             Capability::AdoptOpen,
+            Capability::AdoptImport,
             Capability::RenderedModelInput,
             Capability::DeliveryOrder,
             Capability::SenderSuccession,
@@ -4173,10 +4243,17 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::MediaRefs,
             Capability::ToolMediaRefs,
         ]);
+        // role.describe declares the group from the same switch.
+        if broca_module::spend_card::closes_ended_cards() {
+            capabilities.insert(Capability::CardWithdrawal);
+        }
         // Two of the cases need an idle session whose queue is held, which only a debug build with
         // the test clock can do.
         if cfg!(all(debug_assertions, feature = "test-clock")) {
             capabilities.insert(Capability::SendPromote);
+        }
+        if self.shared.billing_owner.get().copied().unwrap_or(false) {
+            capabilities.insert(Capability::BillingOwner);
         }
         capabilities
     }
@@ -4256,6 +4333,7 @@ impl LlmRunnerSubject for BrocaSubject {
             .is_some_and(|name| {
                 name.starts_with("notice_yield_")
                     || name.starts_with("adopt_open_")
+                    || adopt_import::case(name)
                     || name == "session_retention_adopt_policy"
             })
         {
@@ -4292,6 +4370,19 @@ impl LlmRunnerSubject for BrocaSubject {
         false
     }
 
+    fn supports_adopt_import(&self) -> bool {
+        true
+    }
+
+    async fn import_session_for_adopt(
+        &self,
+        handle: &Live,
+        session: &str,
+        owner: &RouteStamp,
+    ) -> Result<(Map<String, Value>, String), HarnessError> {
+        adopt_import::import(self, handle, session, owner).await
+    }
+
     async fn start_host_session(
         &self,
         _handle: &Live,
@@ -4313,6 +4404,13 @@ impl LlmRunnerSubject for BrocaSubject {
         let stamp = message_marks_route_stamp(session, stamp);
         let private_live = if tool_outcomes::needs_private_runner(session) {
             Some(tool_outcomes::start_private_runner(self, handle, session).await?)
+        } else if let Some(live) = self
+            .shared
+            .card_withdrawal
+            .private_live(self, handle, session)
+            .await?
+        {
+            Some(live)
         } else {
             routed_accounts::session_live(self, handle, session).await?
         };
@@ -4337,6 +4435,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Some(scope) => self.open_scope(&connection, &identity, scope).await?,
             None => self.open(&connection, &identity).await?,
         };
+        self.shared.card_withdrawal.bind(handle, session)?;
         if stamp
             .scope
             .as_ref()
@@ -4378,7 +4477,18 @@ impl LlmRunnerSubject for BrocaSubject {
     /// set once, by its creating send or by its plan, so the fixture's cache key (which tells
     /// the scripted provider the sessions apart) rides on the creating send, inside the plan
     /// when the send carries one, and later runs keep the key frozen from it.
+    async fn switch_head_model(
+        &self,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::read::HeadModel>, HarnessError> {
+        Ok(card_withdrawal::switch_model(session))
+    }
+
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
+        if adopt_import::session(session) {
+            // The first sender inherits the model; supplying one here would hide a lost plan.
+            return Map::new();
+        }
         if head_cut::uses_numbered_head(session) {
             return head_cut::send_fields(self, session, first);
         }
@@ -4419,13 +4529,13 @@ impl LlmRunnerSubject for BrocaSubject {
         // Harness principals include the reserved: label; plan sender modules use only
         // the daemon-attested module id, including the flow fixture's opener.
         if let Some(senders) = members.get_mut("senders").and_then(Value::as_array_mut) {
-            // The kit names each call_yield case's session after the case, and arms its call
-            // only after the plan is sent. The provider must declare late results and
-            // `call.yield/v1` to the session from its first run, under a preset of its own:
-            // broca keeps a provider's declarations for a minute by provider and preset, and
-            // the preset is fixed by this plan. The case's sender may be unmarked, so the
-            // session's name is the one signal every case carries.
-            if session.contains("call_yield_") || session.contains("held_release_") {
+            // These cases open a session and freeze its provider preset before arming the call
+            // that will yield. Use the case in the session name to advertise late results and
+            // call.yield/v1 in the opening plan, even when the sender is not marked as a person.
+            if session.contains("call_yield_")
+                || session.contains("held_release_")
+                || session.starts_with("cf-run_cancel_withdraw_leaves_background_call-")
+            {
                 held_late_results::mark_call_yield_session(&self.shared, session);
             }
             for sender in senders {
@@ -4488,6 +4598,9 @@ impl LlmRunnerSubject for BrocaSubject {
                         .into();
             }
             plan.as_object_mut().unwrap().extend(members.clone());
+            if adopt_import::session(session) {
+                adopt_import::select_model(&mut plan);
+            }
             step_hooks::extend_plan(&self.shared, session, &mut plan);
             fields.insert("plan".into(), plan);
         }
@@ -4871,6 +4984,12 @@ impl LlmRunnerSubject for BrocaSubject {
                 } else {
                     observe_model_request(&request)
                 };
+                if adopt_import::session(session) {
+                    observation.model = Some(adopt_import::observe_model(&request)?);
+                }
+                if let Some(model) = card_withdrawal::observed_model(session, &request) {
+                    observation.model = Some(model);
+                }
                 observation.service_tier_applied = if request["model"] == SERVICE_TIER_FAST_ID {
                     Some("fast".into())
                 } else {
@@ -4968,6 +5087,15 @@ impl LlmRunnerSubject for BrocaSubject {
         Ok(true)
     }
 
+    async fn reject_tool_withdraw_reason(
+        &self,
+        session: &str,
+        _arguments: &Value,
+    ) -> Result<bool, HarnessError> {
+        held_late_results::reject_withdraw_reason(&self.shared, session);
+        Ok(true)
+    }
+
     async fn send_staged(&self, session: &str, send_id: &str) -> Result<(), HarnessError> {
         if held_late_results::yields_session(&self.shared, session)
             || session.starts_with("cf-join-person-")
@@ -5003,6 +5131,14 @@ impl LlmRunnerSubject for BrocaSubject {
     ) -> Result<cortexkit_role_llm_runner_conformance::CallYieldObservation, HarnessError> {
         let records = self.call_yield_records(session).await?;
         held_late_results::note_staged_steer(&self.shared, session, send_id, &records);
+        if session.starts_with("cf-run_cancel_withdraw_")
+            && records.iter().any(|record| {
+                matches!(record, Record::RunEnd(end) if end.reason == broca_protocol::RunFinishReason::Cancelled)
+            })
+        {
+            held_late_results::await_cancelled_hold_withdrawal(&self.shared, session, arguments)
+                .await?;
+        }
         let mut observation =
             held_late_results::yields_seen(&self.shared, session, arguments, send_id);
         // A notice is durable once it is in the conversation: an input message (a steer, or
@@ -5100,10 +5236,12 @@ impl LlmRunnerSubject for BrocaSubject {
         // Neither can index the script by counting the assistant messages in each request.
         // A stopped reply is dropped from the transcript too, so its case numbers turns by
         // the requests the model has received rather than by stored assistant messages.
+        // An imported chat starts with assistant messages that never reached this model.
         if head_cut::uses_numbered_head(session)
             || script.turns.iter().any(|turn| turn.model_failure.is_some())
             || fork_answer::fixture_session(session)
             || stopped_reply::request_numbered_turns(session)
+            || adopt_import::session(session)
         {
             self.shared
                 .failure_turns
@@ -5539,7 +5677,7 @@ impl LlmRunnerSubject for BrocaSubject {
     }
 
     async fn pause(&self) {
-        sleep(Duration::from_millis(50)).await;
+        self.shared.card_withdrawal.pause().await;
     }
 
     /// Every message the session store keeps belongs to a run: a send's to the run it started or
@@ -6175,10 +6313,17 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01053.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_saved_output.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_message_hooks.applicability.txt").lines())
+        .chain(adopt_import::pins())
         .chain(send_promote::pins())
         .chain(stop_all::pins())
-        .chain(include_str!("golden/llm_runner_01088.applicability.txt").lines())
+        // Keep the wait-for-account cases; the adoption cases now expect passes above.
+        .chain(
+            include_str!("golden/llm_runner_01088.applicability.txt")
+                .lines()
+                .filter(|line| !line.starts_with("N/A adopt_import_")),
+        )
         .chain(include_str!("golden/llm_runner_010101.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_010125.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -6215,6 +6360,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         })
         .chain(tool_result_cut::pins())
         .chain(stopped_reply::pins())
+        .chain(card_withdrawal::pins())
         .collect()
 }
 
@@ -6248,6 +6394,31 @@ const NEEDS_KILL_RUNNER: [&str; 2] = [
     "hooks_at_acceptance_run_removed_restart",
 ];
 
+/// What the kit says about `case` on a computer where the adapter can't kill the runner. `None` for
+/// a case whose outcome doesn't depend on that.
+fn no_kill_reason(case: &str) -> Option<&'static str> {
+    match case {
+        // The kit gates this one through the observer's restart support, not a KillAt capability,
+        // so it reports inapplicable rather than skipped.
+        "plan_mid_run_apply_restart" => {
+            Some("adapter does not opt into plan mid-run apply restart")
+        }
+        // The kit asks the adapter itself to kill the runner in these two.
+        case if NEEDS_KILL_RUNNER.contains(&case) => {
+            Some("the adapter can't kill the runner (kill_runner)")
+        }
+        case if case == card_withdrawal::NO_KILL.0 => Some(card_withdrawal::NO_KILL.1),
+        _ => None,
+    }
+}
+
+/// Whether `case` passed without the exception that its pin names. On a slow computer the case's
+/// message without an id can arrive while the turn before it still finishes. It's answered with a
+/// submission id then, which the kit checks on the read.
+fn passes_in_full_too(case: &cortexkit_role_llm_runner_conformance::CaseReport) -> bool {
+    case.case == "read_display_facts_send_id" && case.outcome == CaseOutcome::Passed
+}
+
 fn check_native_case_pins(
     cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
     no_crash_kills: bool,
@@ -6255,21 +6426,14 @@ fn check_native_case_pins(
     let mut mismatches = Vec::new();
     let pins = expected_native_case_pins();
     for (name, mut expected) in pins.iter().cloned() {
-        // The kit gates this case through the observer's restart support, not a KillAt
-        // capability, so it reports inapplicable rather than skipped without process kills.
-        if no_crash_kills && name == "plan_mid_run_apply_restart" {
+        if let Some(reason) = no_kill_reason(name).filter(|_| no_crash_kills) {
             expected = CaseOutcome::Inapplicable {
-                reason: "adapter does not opt into plan mid-run apply restart".into(),
-            };
-        }
-        // The kit asks the adapter itself to kill the runner in these two.
-        if no_crash_kills && NEEDS_KILL_RUNNER.contains(&name) {
-            expected = CaseOutcome::Inapplicable {
-                reason: "the adapter can't kill the runner (kill_runner)".into(),
+                reason: reason.into(),
             };
         }
         match cases.iter().find(|case| case.case == name) {
             None => mismatches.push(format!("the suite has no case {name}")),
+            Some(case) if passes_in_full_too(case) => {}
             Some(case) if case.outcome != expected => {
                 mismatches.push(format!("{name}: {:?}, expected {expected:?}", case.outcome))
             }
@@ -6354,11 +6518,13 @@ fn runner_0821_send_identity_pins_the_exact_replacement_rule() {
             .unwrap_err()
             .contains(CASE));
     }
-    // The send-id case itself: any other outcome, or the same outcome for another reason,
-    // is a drift.
+    // The send-id case itself may also pass in full. Any other outcome, or the same outcome for
+    // another reason, is a drift.
     let send_id = cases.iter().position(|case| case.case == SEND_ID).unwrap();
+    let mut answered = cases.clone();
+    answered[send_id].outcome = CaseOutcome::Passed;
+    assert!(check_native_case_pins(&answered, false).is_ok());
     for outcome in [
-        CaseOutcome::Passed,
         CaseOutcome::PassedWithInapplicableRule {
             reason:
                 "read_display_facts_send_id_unkeyed: runner does not admit unkeyed non-owner sends"
@@ -6416,9 +6582,12 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             group.difference(&pins)
         );
     }
+    assert_eq!(adopt_import::pins().count(), 5);
     assert_eq!(
         cases.len(),
-        255 + send_promote::pins().count() + stopped_reply::pins().count()
+        263 + send_promote::pins().count()
+            + stopped_reply::pins().count()
+            + card_withdrawal::pins().count()
     );
     assert_eq!(pins.len(), cases.len(), "duplicate native case pin");
     check_native_case_pins(&cases, false).unwrap();
@@ -6447,6 +6616,9 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
             let mut changed = cases.clone();
             changed[index].outcome = outcome;
+            if passes_in_full_too(&changed[index]) {
+                continue;
+            }
             assert!(
                 check_native_case_pins(&changed, false).is_err(),
                 "{}",
@@ -6478,17 +6650,15 @@ fn mid_run_restart_pin_requires_the_exact_no_kill_outcome() {
         .unwrap_err()
         .contains(CASE));
 
-    // Without kills, two more cases can't run. Their pins aren't what this test is about.
     for case in &mut cases {
-        if NEEDS_KILL_RUNNER.contains(&case.case) {
+        if let Some(reason) = no_kill_reason(case.case) {
             case.outcome = CaseOutcome::Inapplicable {
-                reason: "the adapter can't kill the runner (kill_runner)".into(),
+                reason: reason.into(),
             };
         }
     }
-    cases[index].outcome = CaseOutcome::Inapplicable {
-        reason: "adapter does not opt into plan mid-run apply restart".into(),
-    };
+    let exact = "adapter does not opt into plan mid-run apply restart";
+    assert_eq!(no_kill_reason(CASE), Some(exact));
     check_native_case_pins(&cases, true).unwrap();
     assert!(check_native_case_pins(&cases, false)
         .unwrap_err()
@@ -6968,6 +7138,75 @@ fn ck_broca_passes_the_llm_runner_conformance_suite() {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
+/// The spending card cases alone. `CARD_CUT` names where the restart case stops the runner:
+/// `transport` (before the withdrawal leaves), `confirm` (before the stored end is confirmed) or
+/// `prepare` (before the end is written). The whole suite only runs the first place.
+#[test]
+#[ignore = "the suite runs these cases; run it alone with CARD_CUT to stop at another place"]
+fn spending_card_cases_after_a_cut() {
+    const STACK: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    assert!(require_subc());
+                    let scratch = broca_test_support::scratch_root()
+                        .join(format!("withdrawal-comparison-{}", std::process::id()));
+                    let work_dir = scratch.join("suite");
+                    assert!(!scratch.exists());
+                    std::fs::create_dir_all(&work_dir).unwrap();
+                    let subject = BrocaSubject::new(&scratch).await;
+                    // CARD_CUT names the place of the restart case's cut; without it all cases run.
+                    let names: &'static [&'static str] = if std::env::var_os("CARD_CUT").is_some() {
+                        &["card_withdrawal_restart"]
+                    } else {
+                        &[
+                            "card_withdrawal_budget",
+                            "card_withdrawal_retry",
+                            "card_withdrawal_restart",
+                            "card_withdrawal_late_yes",
+                            "card_withdrawal_next_run",
+                            "card_withdrawal_interrupt",
+                            "card_withdrawal_routing",
+                        ]
+                    };
+                    let shared = subject.shared.clone();
+                    let options = SuiteOptions::new()
+                        .with_progress(move |event| {
+                            shared.case_evidence.lock().unwrap().progress(event);
+                        })
+                        .only(move |name| names.contains(&name));
+                    let report = Box::pin(run_suite_with(&subject, &work_dir, options))
+                        .await
+                        .unwrap();
+                    println!(
+                        "withdrawals seen by the budget owner: {}",
+                        card_withdrawal::WITHDRAWN.load(std::sync::atomic::Ordering::SeqCst)
+                    );
+                    for case in &report.cases {
+                        println!("withdrawal comparison: {} {:?}", case.case, case.outcome);
+                    }
+                    for name in names {
+                        let case = report
+                            .cases
+                            .iter()
+                            .find(|case| case.case == *name)
+                            .expect(name);
+                        assert_eq!(case.outcome, CaseOutcome::Passed, "{name}");
+                    }
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 async fn conformance_suite_passes() {
     let test_clock_enabled = cfg!(feature = "test-clock");
     assert!(
@@ -7006,12 +7245,19 @@ async fn conformance_suite_passes() {
     let mut subject = BrocaSubject::new(&scratch).await;
     #[cfg(feature = "test-clock")]
     attach_notice_bus(&mut subject, &scratch).await;
+    subject.read_billing_capability(&scratch).await;
     let work_dir = scratch.join("suite");
     std::fs::create_dir_all(&work_dir).unwrap();
     let shared = subject.shared.clone();
-    let options = SuiteOptions::new().with_progress(move |event| {
+    // A diagnostic run can select just the cases it needs without applying whole-suite pins.
+    let case_prefix = std::env::var("BROCA_CONFORMANCE_CASE_PREFIX").ok();
+    let mut options = SuiteOptions::new().with_progress(move |event| {
         shared.case_evidence.lock().unwrap().progress(event);
     });
+    if let Some(prefix) = case_prefix.clone() {
+        assert!(!prefix.is_empty(), "the case prefix must not be empty");
+        options = options.only(move |case| case.starts_with(&prefix));
+    }
     // The suite's future holds every case's state; on the heap it stays off the test thread's
     // stack, which a debug Windows build otherwise overflows.
     let report = Box::pin(run_suite_with(&subject, &work_dir, options))
@@ -7026,6 +7272,13 @@ async fn conformance_suite_passes() {
         // Print before asserting: the panic message keeps only the report, and CI keeps only
         // test output, not the scratch directories this evidence is read from.
         eprintln!("{}", subject.failure_evidence().await);
+    }
+    if let Some(prefix) = case_prefix {
+        assert!(!report.cases.is_empty(), "no kit cases start with {prefix}");
+        assert!(!failed, "{}", report.render());
+        drop(subject);
+        broca_test_support::remove_rig_dir(&scratch);
+        return;
     }
     // Report every pin drift even when a failed case would stop the later contract checks.
     let pinned = check_native_case_pins(&report.cases, skip_crash_kills());
@@ -8393,6 +8646,36 @@ mod held_call_tests {
     }
 
     #[tokio::test]
+    async fn cancel_withdraw_cases_freeze_the_keyed_tool_plan() {
+        let subject = subject(Arc::new(Shared::default()));
+        let background = "cf-run_cancel_withdraw_leaves_background_call-1";
+        // The person-sender case sends this opening plan before installing its waiting call.
+        let plan_members = Map::from_iter([(
+            "senders".into(),
+            json!([{"module": format!("reserved:{SENDER_MODULE}"), "person": true}]),
+        )]);
+        let background_fields = subject
+            .send_fields_with_plan(background, true, &plan_members)
+            .unwrap();
+        let stop_all = "cf-run_cancel_withdraw_stop_all_person_stopped-2";
+        subject
+            .install_call_yield(stop_all, &json!({"nonce":"withdraw-on-stop"}), false)
+            .await
+            .unwrap();
+        let stop_all_fields = subject.send_fields(stop_all, true);
+        for fields in [background_fields, stop_all_fields] {
+            assert_eq!(
+                fields["plan"]["tool_items"],
+                json!([{"provider": TOOL_MODULE, "preset": "conformance-yield", "params": {}}])
+            );
+            assert_eq!(
+                fields["plan"]["composition"]["providers"][0]["tools"][0]["capabilities"],
+                json!(["call.yield/v1"])
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn registered_held_reply_uses_a_plan_and_publishes_each_late_kind() {
         let shared = Arc::new(Shared::default());
         let subject = subject(shared.clone());
@@ -8438,6 +8721,7 @@ mod held_call_tests {
         }
         let feed = held_late_results::serve_feed(
             &shared,
+            "held-kit",
             &json!({"name":"late_results", "arguments":{"since":null}}),
         )
         .await

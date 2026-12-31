@@ -334,7 +334,13 @@ impl Chat {
         let noticed = self
             .inner
             .delivery
-            .notice(&registration, &call, &late_entry(&registration.call_key))
+            .notice(
+                &registration,
+                &call,
+                crate::late_results_puller::LateAnswer::Matched(&late_entry(
+                    &registration.call_key,
+                )),
+            )
             .await;
         assert!(matches!(noticed, Ok(NoticeOutcome::Delivered)));
     }

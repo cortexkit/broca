@@ -614,7 +614,7 @@ async fn cleanup_refuses_a_symbolic_link_without_following_it() {
 }
 
 #[tokio::test]
-async fn immediate_undo_does_not_remove_the_checkpoint_or_pointer() {
+async fn stopped_undo_does_not_remove_the_checkpoint_or_pointer() {
     for boundary in ["intent journal synced", "after complete receipt"] {
         let rig = placed().await;
         stop_start(&rig, Boundary::Step(boundary)).await;
@@ -623,9 +623,16 @@ async fn immediate_undo_does_not_remove_the_checkpoint_or_pointer() {
         let files = checkpoint_files(&rig);
         assert_eq!(files.len(), 1);
         let checkpoint = fs::read(&files[0]).unwrap();
-        rig.undo(&Attempt::default()).await.unwrap();
-        rig.acknowledged();
-        rig.assert_original(true);
+        use crate::store_replacement::command::UndoOutcome;
+        let outcome = rig.undo(&Attempt::default()).await.unwrap();
+        if boundary == "after complete receipt" {
+            assert_eq!(outcome, UndoOutcome::Staged);
+            assert!(rig.sentinel().is_file());
+        } else {
+            assert_eq!(outcome, UndoOutcome::Completed);
+            rig.acknowledged();
+            rig.assert_original(true);
+        }
         assert_eq!(
             pointer.is_file().then(|| fs::read(&pointer).unwrap()),
             published

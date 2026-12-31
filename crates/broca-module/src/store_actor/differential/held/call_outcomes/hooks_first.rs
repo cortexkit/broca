@@ -14,10 +14,13 @@ use cortexkit_role_tool_provider::late_results::{kinds, LateEntry};
 use super::super::harness_freeze::{freeze_live, thaw_parked};
 use super::*;
 use crate::held_slots::{HeldIntake, HeldIntakeDecision, LateNotice, LateSettlement, SlotDelivery};
-use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
+use crate::late_results_puller::{
+    HeldDelivery, HeldDeliveryOutcome, LateAnswer, NoticeOutcome, YieldedCall,
+};
 
 mod data;
 mod saved;
+mod sleeping;
 
 const KEY: &str = "sk-live-0123456789-tail-of-the-key";
 /// The pieces a cut could leave of [`KEY`].
@@ -48,6 +51,8 @@ pub(crate) struct PostTool {
     data: Mutex<Option<Value>>,
     /// The data it was told of, for each result it was asked about.
     told: Mutex<Vec<Option<Value>>>,
+    /// The scope under which each post-tool hook was called.
+    scopes: Mutex<Vec<Option<broca_protocol::SessionScope>>>,
     /// The data folder in which the whole text of cut results is saved.
     outputs: Mutex<Option<broca_core::saved_output::OutputFolder>>,
 }
@@ -65,8 +70,10 @@ impl PostTool {
         &self,
         blocks: Vec<String>,
         data: Option<serde_json::Map<String, Value>>,
+        scope: Option<&broca_protocol::SessionScope>,
     ) -> HookAnswer {
         self.told.lock().unwrap().push(data.map(Value::Object));
+        self.scopes.lock().unwrap().push(scope.cloned());
         self.seen.lock().unwrap().push(blocks.clone());
         self.asked.notify_one();
         if self.stuck.load(Ordering::SeqCst) {
@@ -237,6 +244,20 @@ impl Masked {
     }
 
     async fn send_with(&self, change: impl FnOnce(&mut SubmissionRequest)) {
+        self.send_run_with("r1", change).await;
+    }
+
+    async fn send_run_with(&self, run_id: &str, change: impl FnOnce(&mut SubmissionRequest)) {
+        self.send_run_with_plan(run_id, masked_plan(self.hook().data().is_some()), change)
+            .await;
+    }
+
+    async fn send_run_with_plan(
+        &self,
+        run_id: &str,
+        plan: SendPlan,
+        change: impl FnOnce(&mut SubmissionRequest),
+    ) {
         let mut request = planned_request(json!([{"type": "step_count", "n": 9}]));
         change(&mut request);
         request.principal = Some(owner());
@@ -253,13 +274,13 @@ impl Masked {
                     stop_sequences_named: false,
                     conversation_key: None,
                     title: None,
-                    run_id: Some(RunId("r1".into())),
+                    run_id: Some(RunId(run_id.into())),
                     request: Box::new(request),
                     kind: RunKind::FreshOrResume,
                     key: SendKey::Minted,
                     skip_materialization: false,
                     delivery: broca_protocol::Delivery::Queue,
-                    plan: Some(Box::new(masked_plan(self.hook().data().is_some()))),
+                    plan: Some(Box::new(plan)),
                     order: None,
                 },
             )
@@ -296,7 +317,11 @@ impl Masked {
         let registration = self.registration(id);
         let entry = late_entry(&registration.call_key);
         self.delivery
-            .deliver_outcome(&registration, &ToolCallId(id.into()), &entry)
+            .deliver_outcome(
+                &registration,
+                &ToolCallId(id.into()),
+                crate::late_results_puller::LateAnswer::Matched(&entry),
+            )
             .await
     }
 
@@ -494,7 +519,11 @@ async fn no_path_of_a_result_keeps_a_piece_of_a_key_that_a_hook_takes_out() {
     };
     let noticed = masked
         .delivery
-        .notice(&registration, &call, &late_entry(&registration.call_key))
+        .notice(
+            &registration,
+            &call,
+            crate::late_results_puller::LateAnswer::Matched(&late_entry(&registration.call_key)),
+        )
         .await;
     assert!(matches!(noticed, Ok(NoticeOutcome::Delivered)));
     assert_eq!(masked.hook().count(), 5);
@@ -699,7 +728,9 @@ async fn a_hook_sees_a_late_result_with_a_picture_like_one_that_came_at_once() {
     let registration = masked.registration("held");
     let entry = late_entry(&registration.call_key);
     let id = ToolCallId("held".into());
-    let delivered = delivery.deliver_outcome(&registration, &id, &entry).await;
+    let delivered = delivery
+        .deliver_outcome(&registration, &id, LateAnswer::Matched(&entry))
+        .await;
     assert!(matches!(delivered, Ok(HeldDeliveryOutcome::Delivered)));
     masked.completed().await;
     let seen = masked.hook().seen.lock().unwrap().clone();

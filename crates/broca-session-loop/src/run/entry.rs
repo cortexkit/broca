@@ -3,6 +3,22 @@
 use super::*;
 use crate::parts::NotingFailure;
 
+fn model_follow<W: Writer>(
+    writer: &W,
+    admission: &Admission,
+) -> Option<broca_session_store::record::ModelFollow> {
+    if admission
+        .send
+        .submission_id
+        .as_deref()
+        .is_some_and(|id| writer.operations().is_pending_selected_turn(id))
+    {
+        // The guard's tier checks the session choice, not a caller override of it.
+        return Some(broca_session_store::record::ModelFollow { tier: None });
+    }
+    writer.model_follow().cloned()
+}
+
 /// Writes the run's start, naming the setup parts [`store_setup`] stored. `refusal_schedule` is
 /// what [`refusal_schedule`] decided. `facts` includes the previous numbering checkpoint and
 /// any routing question abandoned in the opening batch. `enrolled` is the
@@ -128,7 +144,7 @@ pub(super) async fn admit<W: Writer>(
     records.push(Record::RunStart(Box::new(RunStart {
         imported_ids: None,
         render_identity,
-        model_follow: None,
+        model_follow: model_follow(writer, admission).map(Box::new),
         refuse_spend_limit: None,
         named_speaker: broca_session_store::record::marks_name_speaker(message_marks.as_ref()),
         kept_notice: broca_session_store::record::marks_kept_notice(message_marks.as_ref()),
@@ -152,7 +168,13 @@ pub(super) async fn admit<W: Writer>(
         auth_selection: admission
             .auth_selection
             .as_ref()
-            .map(serde_json::to_value)
+            .map(|selection| {
+                crate::spend_limit::FirstStepGrant::selection_value(
+                    selection,
+                    facts.spend_budget,
+                    &admission.render_config,
+                )
+            })
             .transpose()
             .map_err(|e| LoopError::Parts(e.to_string()))?,
         run_choices: Some(Value::Object(choices)),
@@ -268,6 +290,7 @@ pub(super) struct StartFacts<'a> {
     /// Highest part number the session has shown; the run's numbering continues after it.
     pub(super) checkpoint: u64,
     pub(super) abandoned_routing_admission: Option<&'a str>,
+    pub(super) spend_budget: Option<&'a crate::spend_limit::RunBudget>,
 }
 
 impl StartFacts<'_> {
@@ -404,6 +427,13 @@ where
         .map_err(LoopError::Refused)?;
     }
     admission.input = input;
+    if model_follow(writer, &admission).is_some()
+        && (admission.route_decision_id.is_some() || admission.account_route.is_some())
+    {
+        return Err(LoopError::Unsupported(
+            "a run with a caller route cannot follow the session's model",
+        ));
+    }
     // The run numbers its messages' parts by its own computed rules, after the highest number
     // the session has shown, as its start freezes them. On the compaction contract, requests
     // show the projection's numbers instead, but the run's numbering rules are still recorded.
@@ -477,6 +507,9 @@ where
         StartFacts {
             checkpoint,
             abandoned_routing_admission,
+            spend_budget: seams
+                .account_continue
+                .and_then(|accounts| accounts.spend_budget()),
         },
         enrolled,
         starting,

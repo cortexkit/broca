@@ -52,13 +52,14 @@ fn format_numbers_never_change() {
             "record-fields/v33",
             "record-fields/v34",
             "restore-sends/v1",
+            "record-fields/v39",
         ],
         "A name's place in FORMAT_FEATURES is its format number, and floors on people's \
          computers already hold these numbers. Never insert, move or remove a name. Add a new one \
          at the end of FORMAT_FEATURES and of this list, and raise `formats.sessions` in \
          release-manifest.json to the new length."
     );
-    assert_eq!(SESSIONS_FORMAT, 44);
+    assert_eq!(SESSIONS_FORMAT, 45);
 }
 
 #[test]
@@ -156,8 +157,12 @@ fn step_spend_question_is_readable_without_raising_the_write_floor() {
 
 #[test]
 fn replaced_history_is_readable_without_raising_the_default_floor() {
-    assert_eq!(SESSIONS_FORMAT, 44);
-    assert!(KNOWN_FEATURES.ends_with(&["record-fields/v33", "record-fields/v34"]));
+    assert_eq!(SESSIONS_FORMAT, 45);
+    assert!(KNOWN_FEATURES.ends_with(&[
+        "record-fields/v33",
+        "record-fields/v34",
+        "record-fields/v39"
+    ]));
     assert!(session_formats_read().contains(&"record-fields/v33"));
     assert!(session_formats_read().contains(&"record-fields/v34"));
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&REPLACED_HISTORY_FEATURE));

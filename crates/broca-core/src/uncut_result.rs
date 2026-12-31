@@ -110,7 +110,8 @@ impl Mapped {
     }
 
     /// Keeps only the media `captured` for this call; a notice takes the place of any other.
-    fn enforce_provenance(&mut self, captured: &[MediaRef]) {
+    fn enforce_provenance(&mut self, captured: &[MediaRef]) -> bool {
+        let before = self.notices.len();
         if let ToolOutput::Parts { parts } = &self.result.output {
             let strange = parts.iter().enumerate().filter(|(_, part)| {
                 matches!(part, ToolOutputPart::Media { media } if !captured.contains(media))
@@ -118,6 +119,7 @@ impl Mapped {
             self.notices.extend(strange.map(|(at, _)| at));
         }
         crate::tool_media::enforce_provenance(&mut self.result, captured);
+        self.notices.len() != before
     }
 }
 
@@ -334,22 +336,22 @@ impl UncutResult {
     }
 
     /// Keeps only the media `captured` for this call (`tool_media::enforce_provenance`).
-    pub fn enforce_provenance(&mut self, captured: &[MediaRef]) {
+    /// Returns whether a media part in the whole answer was replaced with a notice.
+    pub fn enforce_provenance(&mut self, captured: &[MediaRef]) -> bool {
         let holds_media = matches!(self.output(), ToolOutput::Parts { parts }
             if parts.iter().any(|part| matches!(part, ToolOutputPart::Media { .. })));
-        if holds_media {
-            self.change(|answer| answer.enforce_provenance(captured));
-        }
+        holds_media && self.change(|answer| answer.enforce_provenance(captured))
     }
 
-    fn change(&mut self, mut change: impl FnMut(&mut Mapped)) {
+    fn change<T>(&mut self, mut change: impl FnMut(&mut Mapped) -> T) -> T {
         let answer = Arc::make_mut(&mut self.0);
-        change(&mut answer.whole);
+        let whole = change(&mut answer.whole);
         if let Some(stored) = &mut answer.cut {
             let mut changed = Mapped::from(stored.clone());
             change(&mut changed);
             *stored = changed.result;
         }
+        whole
     }
 
     /// The result as the chat keeps it: through the `post_tool` hooks subscribed for its tool, then

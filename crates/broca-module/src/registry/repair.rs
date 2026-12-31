@@ -99,7 +99,9 @@ impl Repair {
         let ended = if startup_scope().is_some() {
             Ok(ended.await)
         } else {
-            tokio::time::timeout_at(self.until, ended).await
+            let until = super::linked_scope::recovery_deadline()
+                .map_or(self.until, |deadline| self.until.min(deadline));
+            tokio::time::timeout_at(until, ended).await
         };
         let ended = match ended {
             Ok(Ok(ended)) => ended.clone(),

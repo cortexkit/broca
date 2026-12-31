@@ -59,6 +59,10 @@ pub(super) struct Wire {
 
 impl Wire {
     pub async fn start(root: &Path, cipher: Cipher, script: &Arc<Script>) -> Self {
+        Self::start_with_key(root, key(cipher), script).await
+    }
+
+    pub async fn start_with_key(root: &Path, key: DeploymentKey, script: &Arc<Script>) -> Self {
         crate::serve::initialize_session_readers();
         let lock = acquire(root).unwrap();
         let outgoing = load_send_checkpoint(&lock).unwrap();
@@ -66,6 +70,7 @@ impl Wire {
         let executor = Arc::new(script::Executor(script.clone()));
         let setup = StoreRuntimeSetup {
             state_root: root.to_owned(),
+            run_index: None,
             outgoing_receipts: outgoing.map(Arc::new),
             executor: executor.clone(),
             idle_ttl: Duration::from_secs(60),
@@ -76,9 +81,9 @@ impl Wire {
             send_states: None,
             part_folders: Vec::new(),
         };
-        let runtime = match cipher {
-            Cipher::None => setup.open_without_key(None, cipher).await,
-            _ => setup.open(key(cipher)).await,
+        let runtime = match key.new_sessions() {
+            Cipher::None => setup.open_without_key(None, Cipher::None).await,
+            _ => setup.open(key).await,
         }
         .unwrap();
         let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
@@ -154,6 +159,10 @@ impl Wire {
         assert!(self.retention.clock.refresh().unwrap());
     }
 
+    pub async fn sweep(&self, now_ms: u64) {
+        self.registry.sweep_once(now_ms).await.unwrap();
+    }
+
     pub async fn close(self) {
         drop(self.reader);
         drop(self.writer);
@@ -171,6 +180,28 @@ impl Wire {
     }
 
     pub async fn bind_as(&mut self, chat: &str, sender: &str, owner: bool) -> u16 {
+        let (channel, reply) = self.bind_attempt(chat, sender, owner).await;
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "bind {chat}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        self.chats.insert(channel, chat.to_owned());
+        channel
+    }
+
+    pub async fn bind_refusal(&mut self, chat: &str) -> Value {
+        let (_, reply) = self.bind_attempt(chat, "prefrontal-core", true).await;
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Error,
+            "bind {chat} unexpectedly passed"
+        );
+        serde_json::from_slice(&reply.body).unwrap()
+    }
+
+    async fn bind_attempt(&mut self, chat: &str, sender: &str, owner: bool) -> (u16, Frame) {
         let channel = self.next_channel;
         self.next_channel += 1;
         let principal = |module_id: &str| Principal::Reserved {
@@ -221,15 +252,7 @@ impl Wire {
             role_versions: None,
             call_mode: None,
         };
-        let reply = self.exchange(0, &bind).await;
-        assert_eq!(
-            reply.header.ty,
-            FrameType::Response,
-            "bind {chat}: {}",
-            String::from_utf8_lossy(&reply.body)
-        );
-        self.chats.insert(channel, chat.to_owned());
-        channel
+        (channel, self.exchange(0, &bind).await)
     }
 
     pub async fn call(

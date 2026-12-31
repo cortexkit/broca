@@ -56,6 +56,7 @@ async fn marked_ending_boot_sweep_records_the_cold_prediction() {
                 &[Record::CancelRequest(CancelRequest {
                     run_id: RUN.into(),
                     at,
+                    reason: None,
                 })],
             )
             .await;

@@ -153,7 +153,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Err(LoopError::Session(terminal::refusal()));
         }
         self.terminal_spending.begin_dispatch();
-        let controller = self.executor.spending_cards();
+        let controller = self
+            .executor
+            .spending_cards()
+            .filter(|_| !self.budget_disputed(run_id));
         let decision = if controller.is_some() {
             self.terminal_spending.capture(&self.session, run_id).await
         } else {

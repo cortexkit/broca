@@ -5,12 +5,16 @@ them. Start with `CONTRIBUTING.md` and the public contracts under `docs/`.
 
 ## Build and test on the build servers
 
-- Run every build, test and lint on the Linux build server: `runon: "linux,4c,12gb"`, with
-  `CARGO_INCREMENTAL=0`. Never run cargo on this machine: one worker's local build takes about
-  30 GB of its disk. Format only the files you changed, with `rustfmt --edition 2021 <files>`.
-- Always state the memory; a job that names none gets 2 GiB per vCPU, which is too little here. 4
-  vCPUs are enough for filtered tests and start sooner than 8. Put the lint and the tests of one
-  crate into one job.
+- Run every build, test and lint on the Linux build server with `CARGO_INCREMENTAL=0`,
+  `CARGO_PROFILE_TEST_DEBUG=0` and `CARGO_PROFILE_DEV_DEBUG=0`. Never run cargo on this machine:
+  one worker's local build takes about 30 GB of its disk. Format only the files you changed, with
+  `rustfmt --edition 2021 <files>`.
+- Size by what is built, not by how few tests run. `broca-module` and `broca-module-serve` take
+  `runon: "linux,8c,16gb"` and up to two hours; on 4 vCPUs their test build alone reaches the hour.
+  With 12 GB, which also fits the overflow machines, set `CARGO_BUILD_JOBS=4`: more compilers at once
+  wait for memory most of the time. The other crates take
+  `"linux,4c,12gb"`. A size that your brief names counts over this. Always state the memory: a job
+  that names none gets 2 GiB per vCPU. Put the lint and the tests of one crate into one job.
 - `scripts/doctor-manifest.py` looks like a text check, but it builds the workspace with cargo, also
   with `--check`. Don't run it: the head makes that file anew once the work is joined.
 - Build time is scarce, and everybody shares it. Start with `cargo check --tests -p <crate>` in the

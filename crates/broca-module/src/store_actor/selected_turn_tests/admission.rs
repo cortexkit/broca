@@ -31,6 +31,8 @@ use crate::store_send_states::{SendStateChange, SendStateSink};
 pub(in crate::store_actor) mod backend;
 mod fresh;
 mod keyed;
+#[cfg(all(debug_assertions, feature = "test-clock"))]
+mod writer;
 
 use backend::{Disk, IoProbe};
 
@@ -84,6 +86,8 @@ struct Effects {
     sends: AtomicUsize,
     accounts: AtomicUsize,
     tools: Arc<Mutex<Vec<String>>>,
+    #[cfg(all(debug_assertions, feature = "test-clock"))]
+    held_budget: Option<Arc<writer::HeldBudget>>,
 }
 
 #[async_trait::async_trait]
@@ -95,6 +99,10 @@ impl RunExecutor for Effects {
 
     fn spend_budget(&self) -> Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>> {
         self.accounts.fetch_add(1, Relaxed);
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if let Some(budget) = &self.held_budget {
+            return Some(budget.clone());
+        }
         None
     }
 
@@ -109,6 +117,14 @@ impl RunExecutor for Effects {
         out: tokio::sync::mpsc::Sender<OutputEvent>,
     ) -> StoreRunEnd {
         self.sends.fetch_add(1, Relaxed);
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if let Some(budget) = &self.held_budget {
+            job.spend_budget
+                .as_ref()
+                .unwrap()
+                .learn_hold("selected-hold".into());
+            budget.reserved.notify_one();
+        }
         self.runner.execute_on_store(job, out).await
     }
 }
@@ -144,6 +160,10 @@ struct Work {
 
 impl Fixture {
     fn new(cipher: Cipher) -> Self {
+        Self::scripted(cipher, 1)
+    }
+
+    fn scripted(cipher: Cipher, replies: usize) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -155,7 +175,12 @@ impl Fixture {
             NEXT.fetch_add(1, Relaxed),
         ));
         let tools = Arc::new(Mutex::new(Vec::new()));
-        let mut runner = executor(vec![text_step("a1", "unused answer")], None);
+        let mut runner = executor(
+            (1..=replies)
+                .map(|i| text_step(&format!("a{i}"), "unused answer"))
+                .collect(),
+            None,
+        );
         runner.tool_dispatches = Some(tools.clone());
         Self {
             root,
@@ -167,6 +192,8 @@ impl Fixture {
                 sends: AtomicUsize::new(0),
                 accounts: AtomicUsize::new(0),
                 tools,
+                #[cfg(all(debug_assertions, feature = "test-clock"))]
+                held_budget: None,
             }),
         }
     }

@@ -58,6 +58,14 @@ pub enum RideReply {
     Unanswered,
 }
 
+/// Only a new Setup can invite a view for the request being prepared.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SetupStatus {
+    AlreadyReady,
+    AnsweredReady,
+    NotReady,
+}
+
 /// Transport identity is supplied by the session-bound adapter, never in bodies.
 #[async_trait]
 pub trait Plane: Send + Sync {
@@ -545,12 +553,14 @@ impl Runtime {
         self.lane.lock().await.media_limits_declared
     }
 
-    pub async fn ensure_setup(&self, plane: &dyn Plane, request: &SetupRequest) -> bool {
+    pub async fn ensure_setup(&self, plane: &dyn Plane, request: &SetupRequest) -> SetupStatus {
         let mut lane = self.lane.lock().await;
-        if !lane.ready && lane.setup_due {
-            self.setup_on(&mut lane, plane, request).await
+        if lane.ready {
+            SetupStatus::AlreadyReady
+        } else if lane.setup_due && self.setup_on(&mut lane, plane, request).await {
+            SetupStatus::AnsweredReady
         } else {
-            lane.ready
+            SetupStatus::NotReady
         }
     }
 

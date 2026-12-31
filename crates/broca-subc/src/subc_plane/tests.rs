@@ -24,6 +24,7 @@ mod release_tool_capture_tests;
 mod tool_capture_tests;
 mod tool_result_cut;
 mod tool_retry_tests;
+mod tool_stop_tests;
 
 #[derive(Clone)]
 struct RouteOpenGate {
@@ -3793,8 +3794,8 @@ impl ToolPlaneConnection for InProcessWireConnection {
         Ok(Vec::new())
     }
 
-    fn route_is_open(&self, _route: &RouteHandle) -> bool {
-        true
+    fn route_is_open(&self, route: &RouteHandle) -> bool {
+        self.conn.route_is_open(route)
     }
 
     async fn route_close(&self, route: &RouteHandle) -> Result<(), ConnError> {
@@ -5391,6 +5392,86 @@ mod renamed_scope_owner {
     fn reserved(module_id: &str) -> Principal {
         Principal::Reserved {
             module_id: module_id.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_old_name_cannot_settle_a_late_reply_before_the_new_owner_syncs() {
+        use crate::scope_follow_test_support::{live, scope};
+        let mut frozen = scope(1);
+        frozen.owner = broca_protocol::BindPrincipal::Reserved {
+            module_id: "prefrontal-core".into(),
+        };
+        let retired = answer(ScopeStatus::Ended, false);
+        let ended = answer(ScopeStatus::Ended, true);
+        let absent = answer(ScopeStatus::NotLive, true);
+        let mut waiting = answer(ScopeStatus::NotLive, true);
+        waiting.owner_synced = false;
+        let mut now = live(5, "none");
+        now.stamp.as_mut().unwrap().owner = reserved("prefrontal");
+        for (old, next, expected) in [
+            (retired.clone(), Some(waiting), None),
+            (retired.clone(), None, None),
+            (retired.clone(), Some(ended.clone()), None),
+            (ended.clone(), Some(now.clone()), None),
+            (ended, Some(absent.clone()), None),
+            (retired.clone(), Some(absent), Some(None)),
+            (
+                retired.clone(),
+                Some(answer(ScopeStatus::NotLive, false)),
+                Some(None),
+            ),
+            (retired, Some(now), Some(Some(5))),
+        ] {
+            let mut owners = HashMap::from([("prefrontal-core".into(), old)]);
+            if let Some(next) = next {
+                owners.insert("prefrontal".into(), next);
+            }
+            let describer = ByOwner(owners, Mutex::default());
+            let result = confirm_late_scope(&describer, &frozen, "reserved:prefrontal").await;
+            assert_eq!(
+                *describer.1.lock().unwrap(),
+                ["prefrontal-core", "prefrontal"]
+            );
+            assert_eq!(result.ok(), expected);
+            if expected == Some(Some(5)) {
+                assert_eq!(
+                    confirm_late_scope(&describer, &frozen, "reserved:prefrontal-core").await,
+                    Ok(None)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_live_stamp_for_the_frozen_identity_confirms_a_later_reply() {
+        use crate::scope_follow_test_support::{live, scope, OWNER};
+        let mut frozen = scope(1);
+        frozen.run_id = Some("run-1".into());
+        frozen.agent_id = Some("agent-a".into());
+        let matching = live(5, "run-1-agent-a");
+        let mut stale = matching.clone();
+        stale.owner_synced = false;
+        let mut missing = matching.clone();
+        missing.stamp = None;
+        let mut conflict = matching.clone();
+        conflict.scope_epoch = Some(7);
+        for (answer, expected) in [
+            (matching, Some(Some(5))),
+            (stale, None),
+            (missing, None),
+            (conflict, None),
+            (answer(ScopeStatus::Ended, true), None),
+            (answer(ScopeStatus::NotLive, true), Some(None)),
+            (live(5, "run-2-agent-a"), Some(None)),
+            (live(5, "run-1-agent-b"), Some(None)),
+            (live(5, "flow-2-agent-a"), Some(None)),
+            (live(1, "run-1-agent-a"), Some(None)),
+        ] {
+            let describer = ByOwner(HashMap::from([(OWNER.into(), answer)]), Mutex::default());
+            let read = confirm_late_scope(&describer, &frozen, "reserved:owner").await;
+            assert_eq!(read.ok(), expected);
+            assert_eq!(*describer.1.lock().unwrap(), [OWNER]);
         }
     }
 

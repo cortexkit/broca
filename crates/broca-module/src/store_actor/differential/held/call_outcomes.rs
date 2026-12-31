@@ -306,7 +306,7 @@ impl broca_core::HookPlane for Script {
         &self,
         provider: &str,
         _: &BindIdentity,
-        _: Option<&broca_protocol::SessionScope>,
+        scope: Option<&broca_protocol::SessionScope>,
         call: broca_core::hooks::HookCall,
     ) -> Result<broca_core::hooks::HookAnswer, broca_core::HookUnavailable> {
         use broca_core::hooks::{HookAnswer, Subject};
@@ -317,7 +317,7 @@ impl broca_core::HookPlane for Script {
             blocks, structured, ..
         } = call.subject
         {
-            return Ok(self.post_tool.answer(blocks, structured).await);
+            return Ok(self.post_tool.answer(blocks, structured, scope).await);
         }
         let Subject::PreTool { tool, .. } = &call.subject else {
             return Ok(HookAnswer::Pass);

@@ -3,15 +3,17 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use broca_session_store::backend::SessionAddr;
+use broca_session_store::backend::{LocalBackend, SessionAddr, RESTORE_KEY_ABSENT};
 use broca_session_store::durable::sync_dir;
 use broca_session_store::keys::DeploymentKey;
 use sha2::{Digest, Sha256};
 
+use super::super::evidence::digest_file;
 use super::super::paths::{metadata, real_dir, UNSAFE_PATH};
 use super::super::tree::{create_dir, open_regular};
 use super::{
-    digest_tree, referenced_setup, CheckResult, FileList, SetupError, TreeKind, BAD_INPUT, STOPPED,
+    address_in_path, digest_tree, referenced_setup, CheckResult, FileList, SetupError, TreeKind,
+    BAD_INPUT, STOPPED,
 };
 
 pub(super) struct Selection {
@@ -30,9 +32,9 @@ impl Selection {
     /// Hash the selected files before copying the existing durable data into the candidate.
     /// The check before exchange compares the candidate with this list, so a lost file cannot
     /// disappear from both.
-    pub(super) fn read(
+    pub(super) fn read<'a>(
         working: &Path,
-        addresses: &[SessionAddr],
+        addresses: impl IntoIterator<Item = &'a SessionAddr>,
         setup_paths: BTreeSet<String>,
         worked: &mut impl FnMut(u64) -> CheckResult<()>,
     ) -> CheckResult<Self> {
@@ -79,6 +81,67 @@ impl Selection {
         })
     }
 
+    pub(super) fn mark_opaque(
+        &mut self,
+        working: &Path,
+        marked: &BTreeSet<SessionAddr>,
+        initial: &FileList,
+        worked: &mut impl FnMut(u64) -> CheckResult<()>,
+    ) -> CheckResult<()> {
+        if marked.is_empty() {
+            return Ok(());
+        }
+        // Selection normally follows settlement, which can legitimately change files. For an
+        // opaque chat no settlement ran: compare every selected file to the verified copy.
+        let names: BTreeSet<_> = marked.iter().map(|addr| addr.0.as_str()).collect();
+        let mut selected = FileList::new();
+        for folder in self
+            .folders
+            .iter()
+            .filter(|folder| marked.contains(&folder.address))
+        {
+            for (relative, digest) in &folder.files {
+                selected.insert(
+                    format!("{}/{}/{relative}", folder.group, folder.address.0),
+                    digest.clone(),
+                );
+            }
+        }
+        for address in self.retained.iter().filter(|addr| marked.contains(*addr)) {
+            selected.insert(format!("retained/{}", address.0), sha256(b""));
+        }
+        let expected = initial.iter().filter(|(path, _)| {
+            address_in_path(path).is_some_and(|addr| names.contains(addr))
+                && !path.ends_with("/.DS_Store")
+                && !path.strip_prefix("heads/").is_some_and(|tail| {
+                    tail.split_once('/')
+                        .is_some_and(|(_, name)| name == "head.deleting")
+                })
+        });
+        if !selected.iter().eq(expected) {
+            return Err(STOPPED);
+        }
+
+        let backend = LocalBackend::new(working);
+        for folder in self
+            .folders
+            .iter_mut()
+            .filter(|folder| folder.group == "heads" && marked.contains(&folder.address))
+        {
+            #[cfg(test)]
+            super::super::transaction_tests::at("before absent key mark")?;
+            backend.mark_restore_key_absent(&folder.address)?;
+            let path = working
+                .join("heads")
+                .join(&folder.address.0)
+                .join(RESTORE_KEY_ABSENT);
+            folder
+                .files
+                .insert(RESTORE_KEY_ABSENT.into(), digest_file(&path, &mut *worked)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn transfer(
         self,
         working: &Path,
@@ -116,7 +179,7 @@ impl ChatFolder {
         }
         let target = ensure_dir(candidate, group)?.join(&address.0);
         if metadata(&target)?.is_some() {
-            // The address was free at the collision check. Do not merge a later arrival.
+            // A new or replaced address must have no local files in the candidate.
             return Err(STOPPED);
         }
         rename(&source, &target)?;

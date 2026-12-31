@@ -26,7 +26,7 @@ WORKFLOWS = ROOT / '.github/workflows'
 RELEASE_BUILD = './.github/workflows/release-build.yml'
 VERSION = '1.2.3'
 TAG = f'v{VERSION}'
-DOCS_URL = 'https://docs.cortexkit.io/broca/'
+DOCS_URL = 'https://docs.cortexkit.io/modules/broca/'
 # A published (non-draft, non-prerelease) release older than VERSION.
 EARLIER_RELEASE = {'tag_name': 'v1.2.2', 'draft': False, 'prerelease': False}
 TARGETS = {

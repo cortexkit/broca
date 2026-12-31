@@ -18,6 +18,8 @@ use super::{
     LiveLoopExecutor, RunError, VaultAuth, FALLBACK_METHOD,
 };
 
+mod model_costs;
+
 /// Google publishes separate models for the Gemini API and for Code Assist under
 /// one provider. A missing subscription must not turn a subscription selection
 /// into a paid API call. Only a direct Gemini route selects the API key.

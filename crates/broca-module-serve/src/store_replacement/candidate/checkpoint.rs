@@ -44,12 +44,24 @@ impl Checkpoint<'_> {
                 (&undo_evidence, SendCheckpointDirection::Undo)
             }
         };
-        let published: Vec<_> = self
+        let mut published: Vec<_> = self
             .outgoing
             .into_iter()
             .flat_map(|heads| &heads.published)
             .map(|chat| chat.addr.clone())
             .collect();
+        let mut marked: Vec<_> = self
+            .outgoing
+            .into_iter()
+            .flat_map(|heads| &heads.published)
+            .filter(|chat| chat.key_absent)
+            .map(|chat| chat.addr.clone())
+            .collect();
+        if let Some(outgoing) = self.outgoing {
+            published.extend_from_slice(&outgoing.marked_without_head);
+            published.sort_unstable();
+            marked.extend_from_slice(&outgoing.marked_without_head);
+        }
         let input = SendCheckpointExchange {
             binding: self.binding,
             direction,
@@ -60,6 +72,7 @@ impl Checkpoint<'_> {
         };
         let inventory = OutgoingSendInventory {
             published: &published,
+            marked: &marked,
             headless: self
                 .outgoing
                 .and_then(|heads| heads.headless.as_deref())

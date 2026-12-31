@@ -43,6 +43,7 @@ struct Warming {
     fail: bool,
     /// The check before the send holds every warm back.
     withheld: bool,
+    skip_spending_once: std::sync::atomic::AtomicBool,
     after_send_ms: Option<u64>,
     store: Option<crate::store_actor::tests::LoopExecutor>,
     /// When set, each warm signals the first notification as it starts, then waits for the
@@ -88,6 +89,14 @@ impl RunExecutor for Warming {
             release.notified().await;
         }
         self.warm_configs.lock().unwrap().push(job.config.clone());
+        if self
+            .skip_spending_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(WarmError::SpendingCheckSkipped(
+                "Tracker not available.".into(),
+            ));
+        }
         if self.fail {
             return Err(WarmError::Unavailable("test refusal".into()));
         }

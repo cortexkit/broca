@@ -5,7 +5,9 @@ use super::*;
 use broca_protocol::spend_budget::{
     CardPolicy, Period, Scope, SpendLimit, UnpricedVerdictRequest, Verdict, VerdictRequest,
 };
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+use broca_session_loop::spend_limit::{
+    BudgetOwner, BudgetReply, Question, RecheckGuard, SpendCheckOwner, SpendCheckReply,
+};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -14,6 +16,7 @@ struct Tracker {
     allow: bool,
     offline: bool,
     removed: bool,
+    wait: bool,
     asks: Mutex<Vec<serde_json::Value>>,
     released: Mutex<Vec<(String, String)>>,
     release_seen: tokio::sync::Notify,
@@ -46,6 +49,38 @@ impl Tracker {
 
 #[async_trait::async_trait]
 impl BudgetOwner for Tracker {
+    fn writes_spend_checks(&self) -> bool {
+        self.wait
+    }
+    fn must_wait_for_verdict(&self) -> bool {
+        self.wait
+    }
+
+    async fn spend_check_owner(&self) -> Option<SpendCheckOwner> {
+        Some(SpendCheckOwner {
+            issuer: "tracker".into(),
+            instance: None,
+            running: true,
+            accepts_unpriced: true,
+            extends_unpriced: false,
+            reports_limits: true,
+            approves_runs: false,
+            approves_at_placement: false,
+        })
+    }
+
+    async fn exact_step_verdict(
+        &self,
+        _: &SpendCheckOwner,
+        request: serde_json::Value,
+        _: RecheckGuard<'_>,
+        _: tokio::time::Instant,
+        _payer: Option<broca_session_loop::spend_limit::ExactPayer<'_>>,
+    ) -> SpendCheckReply {
+        self.asks.lock().unwrap().push(request);
+        SpendCheckReply::Unanswered
+    }
+
     fn needs_check(&self, _: &broca_core::AuthSelection) -> bool {
         !self.covered
     }
@@ -99,6 +134,7 @@ async fn paid_refresh_checks_the_limit_even_if_the_parent_was_admitted() {
         "covered",
         "unpriced",
         "unavailable",
+        "skip-outage",
         "removed",
         "legacy",
     ] {
@@ -107,6 +143,7 @@ async fn paid_refresh_checks_the_limit_even_if_the_parent_was_admitted() {
             allow: mode == "allowed",
             offline: mode == "unavailable",
             removed: mode == "removed",
+            wait: mode == "skip-outage",
             ..Default::default()
         });
         let router = fork_routing(fork_chosen("head-account", "apikey:anthropic", None));
@@ -183,6 +220,12 @@ async fn paid_refresh_checks_the_limit_even_if_the_parent_was_admitted() {
             );
         } else {
             assert!(result.is_err());
+            if mode == "skip-outage" {
+                assert!(matches!(
+                    result,
+                    Err(broca_module::WarmError::SpendingCheckSkipped(_))
+                ));
+            }
             assert!(tracker.released.lock().unwrap().is_empty());
         }
     }

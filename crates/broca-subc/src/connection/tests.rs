@@ -1371,7 +1371,7 @@ fn test_connection(
             reconnect_attempts: AtomicU64::new(0),
             probe_windows_started: AtomicU64::new(0),
         }),
-        module_gates: ModuleGates::default(),
+        module_gates: Arc::default(),
         #[cfg(feature = "test-clock")]
         route_open_attempts: None,
     }
@@ -3585,6 +3585,237 @@ async fn a_tool_call_past_its_deadline_sends_one_cancel_for_its_corr() {
         unmatched_after > unmatched_before,
         "a Response that crossed the Cancel is dropped and counted as an unmatched terminal"
     );
+}
+
+#[tokio::test]
+async fn person_stop_withdraws_before_cut_and_only_retries_the_reason_refusal() {
+    use broca_core::tool_plane::{DispatchSignals, SteerYields, ToolOpenGuard};
+    use cortexkit_role_tool_provider::{errors, withdraw::withdraw_reasons::PERSON_STOPPED};
+
+    for (reason, refusal, slots) in [
+        (None, None, 16),
+        (Some(PERSON_STOPPED), None, 1),
+        (Some(PERSON_STOPPED), Some("arguments.reason"), 16),
+        (Some(PERSON_STOPPED), Some("arguments.call_key"), 16),
+    ] {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let routes: RouteEpochs = Arc::new(Mutex::new(HashMap::from([(9, 1)])));
+        let (write_tx, mut written) = mpsc::channel(slots);
+        let conn = test_connection(
+            write_tx.clone(),
+            Arc::clone(&pending),
+            Arc::clone(&routes),
+            ConnToken(1),
+            1,
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        let reader = tokio::spawn(reader_task(
+            server,
+            Arc::clone(&pending),
+            routes,
+            write_tx,
+            None,
+        ));
+        let (control, watch) = tokio::sync::watch::channel(Default::default());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let signals: DispatchSignals = ToolOpenGuard::new(Some(&cancel), None)
+            .with_steer_yields(Some(SteerYields(watch)))
+            .signals();
+        let call = tokio::spawn(async move {
+            conn.tool_call_raw_yieldable_guarded(
+                &RouteHandle::new(9, 1, ConnToken(1)),
+                "grep",
+                "{}",
+                None,
+                Duration::from_secs(60),
+                true,
+                None,
+                Some("key"),
+                None,
+                &signals,
+                None,
+                None,
+            )
+            .await
+        });
+        let request = next_written(&mut written, "the original tool call").await;
+        control.send_modify(|signal| signal.note_cancel_reason(reason.map(str::to_owned)));
+        cancel.cancel();
+        // Do not drain even the first withdrawal until the original request has been cut.
+        // With one writer slot, the CANCEL must survive the full queue and still follow it.
+        assert!(tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        let withdrawal = if reason.is_some() {
+            let frame = next_written(&mut written, "withdrawal before cutting the tool call").await;
+            assert_eq!(frame.header.ty, FrameType::Request);
+            let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(body["name"], "tool.withdraw");
+            assert_eq!(
+                body["arguments"],
+                serde_json::json!({"call_key":"key", "reason":PERSON_STOPPED})
+            );
+            Some(frame.header.corr)
+        } else {
+            None
+        };
+        let cut = next_written(
+            &mut written,
+            "the cut without waiting for a provider answer",
+        )
+        .await;
+        assert_cancel_for(&cut, 9, 1, request.header.corr);
+        if let Some((corr, field)) = withdrawal.zip(refusal) {
+            let body = serde_json::to_vec(&errors::invalid_request(field, "refused")).unwrap();
+            write_frame(
+                &mut client,
+                &Frame::build(FrameType::Error, data_flags(), 9, 1, corr, body).unwrap(),
+            )
+            .await
+            .unwrap();
+            if field == "arguments.reason" {
+                let retry = next_written(&mut written, "one withdrawal without reason").await;
+                let body: serde_json::Value = serde_json::from_slice(&retry.body).unwrap();
+                assert_eq!(body["arguments"], serde_json::json!({"call_key":"key"}));
+                write_frame(
+                    &mut client,
+                    &Frame::build(
+                        FrameType::Response,
+                        data_flags(),
+                        9,
+                        1,
+                        retry.header.corr,
+                        br#"{"answer":"withdrawn"}"#.to_vec(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            broca_test_support::wait_until("withdrawal waiter resolved", || async {
+                if pending.lock().unwrap().is_empty() {
+                    Ok(())
+                } else {
+                    Err("waiting for the withdrawal answer".into())
+                }
+            })
+            .await;
+            assert!(written.try_recv().is_err(), "no additional withdrawal");
+        }
+        drop(client);
+        reader.await.unwrap();
+    }
+}
+
+/// A tool call under way on one open route, and what a person's Stop of its run needs.
+struct StoppableCall {
+    pending: PendingMap,
+    written: mpsc::Receiver<Frame>,
+    signals: tokio::sync::watch::Sender<broca_core::tool_plane::SteerYieldState>,
+    cancel: CancellationToken,
+    call: tokio::task::JoinHandle<Result<serde_json::Value, ApprovedCallError>>,
+}
+
+impl StoppableCall {
+    fn start(writer_slots: usize) -> Self {
+        use broca_core::tool_plane::{SteerYields, ToolOpenGuard};
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let routes: RouteEpochs = Arc::new(Mutex::new(HashMap::from([(9, 1)])));
+        let (write_tx, written) = mpsc::channel(writer_slots);
+        let conn = test_connection(write_tx, Arc::clone(&pending), routes, ConnToken(1), 1);
+        let (signals, watch) = tokio::sync::watch::channel(Default::default());
+        let cancel = CancellationToken::new();
+        let dispatch = ToolOpenGuard::new(Some(&cancel), None)
+            .with_steer_yields(Some(SteerYields(watch)))
+            .signals();
+        let call = tokio::spawn(async move {
+            conn.tool_call_raw_yieldable_guarded(
+                &RouteHandle::new(9, 1, ConnToken(1)),
+                "grep",
+                "{}",
+                None,
+                Duration::from_secs(60),
+                true,
+                None,
+                Some("key"),
+                None,
+                &dispatch,
+                None,
+                None,
+            )
+            .await
+        });
+        Self {
+            pending,
+            written,
+            signals,
+            cancel,
+            call,
+        }
+    }
+
+    fn person_stops(&self) {
+        use cortexkit_role_tool_provider::withdraw::withdraw_reasons::PERSON_STOPPED;
+        self.signals
+            .send_modify(|signal| signal.note_cancel_reason(Some(PERSON_STOPPED.to_owned())));
+        self.cancel.cancel();
+    }
+}
+
+/// The answer reaches the call and a person stops the turn before the call's task runs again. The
+/// command is over, so its answer counts and nothing is withdrawn or cut.
+#[tokio::test]
+async fn an_answer_that_is_already_there_wins_over_a_persons_stop() {
+    let mut stopped = StoppableCall::start(16);
+    let request = next_written(&mut stopped.written, "the tool call").await;
+    let answer = Frame::build(
+        FrameType::Response,
+        data_flags(),
+        9,
+        1,
+        request.header.corr,
+        br#"{"content":[]}"#.to_vec(),
+    )
+    .unwrap();
+    for entry in stopped.pending.lock().unwrap().values() {
+        let PendingEntry::Live { sender, .. } = entry else {
+            panic!("the call no longer waits for its answer");
+        };
+        sender.send(answer.clone()).unwrap();
+    }
+    stopped.person_stops();
+    let answered = tokio::time::timeout(Duration::from_secs(1), stopped.call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answered.unwrap(), serde_json::json!({"content": []}));
+    // The connection went with the call, so the channel ends unless something is still written.
+    assert!(stopped.written.recv().await.is_none());
+}
+
+/// A connection that takes no more frames can't hold up a person's Stop: the call ends without its
+/// withdrawal, which the stored close-out sends later, and is still cut once there is room.
+#[tokio::test]
+async fn a_blocked_connection_does_not_hold_up_a_persons_stop() {
+    let mut stopped = StoppableCall::start(1);
+    broca_test_support::wait_until("the tool call fills the writer", || async {
+        match stopped.written.len() {
+            1 => Ok(()),
+            queued => Err(format!("{queued} frames are queued")),
+        }
+    })
+    .await;
+    stopped.person_stops();
+    tokio::time::timeout(Duration::from_secs(2), &mut stopped.call)
+        .await
+        .expect("the Stop waited for room in the connection")
+        .unwrap()
+        .unwrap_err();
+    let request = next_written(&mut stopped.written, "the tool call").await;
+    let cut = next_written(&mut stopped.written, "the cut").await;
+    assert_cancel_for(&cut, 9, 1, request.header.corr);
 }
 
 /// Dropping a sent call (its run task aborted, its caller cancelled) also tells the

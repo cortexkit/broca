@@ -82,6 +82,13 @@ pub(crate) async fn describe(
             .capabilities
             .push(cortexkit_role_llm_runner::capabilities::CARD_WITHDRAWAL.into());
     }
+    crate::billing_owner::describe(&mut describe);
+    if broca_module::model_change::changes_model_in_a_run() {
+        describe
+            .role
+            .capabilities
+            .push(cortexkit_role_llm_runner::capabilities::MID_RUN_MODEL.into());
+    }
     describe.session_class.backup_classes = handler.backup_classes();
     if let Some(source) = source {
         describe.role.serves = Some(source.snapshot().await);

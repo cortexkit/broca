@@ -4,10 +4,23 @@ pub mod delivery;
 pub mod evidence;
 pub(crate) mod terminal;
 
-// The restart mark raises the session format to record-fields/v37. A public release
-// that can read that format must be available before a shipping build writes it.
-pub const CLOSES_ENDED_CARDS: bool = false;
-pub const WAITS_FOR_SPENDING_CHECKS: bool = false;
+// Both write formats that 0.4.304 is the first public version to read: record-fields/v37 (the mark of a
+// run that goes on after a restart) and record-fields/v36 (a saved spending question).
+pub const CLOSES_ENDED_CARDS: bool = true;
+pub const WAITS_FOR_SPENDING_CHECKS: bool = true;
+
+pub fn waits_for_spending_checks() -> bool {
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    if std::env::var_os("BROCA_TEST_HOOKS_SPEND_WAIT_V1").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        return true;
+    }
+    WAITS_FOR_SPENDING_CHECKS
+}
+
+#[cfg(test)]
+mod spend_wait_switch_tests;
 
 pub fn closes_ended_cards() -> bool {
     #[cfg(feature = "test-hooks")]
@@ -122,4 +135,17 @@ pub(crate) fn withdraw(executor: &Arc<dyn RunExecutor>, (_, pause): Abandoned) {
         )
         .await;
     });
+}
+
+/// Crash trial only: marks that the process reached `place` when the trial wants its cut there.
+#[cfg(all(debug_assertions, feature = "test-clock"))]
+pub fn cut_here(place: &str) -> bool {
+    let Some(marker) = std::env::var_os("BROCA_TEST_WITHDRAWAL_CUT") else {
+        return false;
+    };
+    let here = std::env::var("BROCA_TEST_WITHDRAWAL_CUT_AT").as_deref() == Ok(place);
+    if here {
+        std::fs::File::create(marker).expect("mark the cut");
+    }
+    here
 }

@@ -278,6 +278,15 @@ pub trait Writer {
         false
     }
 
+    /// Origin captured by the sender before the session's defaults were resolved.
+    fn model_follow(&self) -> Option<&broca_session_store::record::ModelFollow> {
+        None
+    }
+
+    fn records_model_request_facts(&self) -> bool {
+        false
+    }
+
     /// Whether the session's owner started this run while the session wasn't frozen for a move
     /// to another harness. Such a run is a running turn: a freeze that lands before its first
     /// record does lets it finish, saved late results included. A writer whose owner decided
@@ -863,6 +872,12 @@ impl<B: SessionBackend> Writer for Session<B> {
     ) -> Result<broca_core::provider::AcceptedSendEvidence, SessionError> {
         use broca_core::provider::AcceptedSendEvidence;
         use broca_records::account_identity::is_unnamed_credential;
+        if self
+            .head()
+            .names(broca_records::floor::MODEL_CHANGE_FEATURE)
+        {
+            return accepted_send_with_model_changes(self, account, since_ms).await;
+        }
         let mut evidence = AcceptedSendEvidence::None;
         // An attempt on an API key names no account, and only a run's start and its later
         // selections say which key it was. Reading backwards, that is known at once for the
@@ -1227,6 +1242,78 @@ impl<B: SessionBackend> Writer for Session<B> {
                 _ => None,
             }))
     }
+}
+
+/// A recent unnamed request may have used a different key from the latest
+/// settings of its run. Follow the saved order to attribute it, even after a seal.
+async fn accepted_send_with_model_changes<B: SessionBackend>(
+    session: &Session<B>,
+    account: &str,
+    since_ms: u64,
+) -> Result<broca_core::provider::AcceptedSendEvidence, SessionError> {
+    use broca_core::provider::AcceptedSendEvidence;
+    use broca_records::account_identity::{is_unnamed_credential, same_account};
+    use broca_session_store::fold::operations::RecordedSettings;
+    let older = |record: &Record| matches!(record, Record::Attempt(attempt) if attempt.sent_at_ms.unwrap_or(attempt.ts_ms) < since_ms);
+    let tail = session.ledger_tail_until(older).await?;
+    let Some((first, record)) = tail.last() else {
+        return Ok(AcceptedSendEvidence::None);
+    };
+    let before_window = older(record);
+    let last = tail.first().expect("nonempty tail").0;
+    let history = session.from_log_holding(*first, last).await?;
+    let through = history.checkpoint.covers_through;
+    let mut settings = history
+        .checkpoint
+        .operational
+        .run
+        .as_ref()
+        .and_then(|run| RecordedSettings::from_run(through, run));
+    let mut accepted = if before_window {
+        AcceptedSendEvidence::NoneWithinWindow
+    } else {
+        AcceptedSendEvidence::None
+    };
+    for (seq, record) in history.records.iter().filter(|(seq, _)| *seq > through) {
+        if let Record::RunStart(start) = record {
+            settings = Some(RecordedSettings::new(*seq, start));
+        } else if let Some(settings) = &mut settings {
+            settings.observe(*seq, record);
+        }
+        let Record::Attempt(attempt) = record else {
+            continue;
+        };
+        let Some(sent) = attempt
+            .sent_at_ms
+            .filter(|at| *at >= since_ms && *seq >= *first)
+        else {
+            continue;
+        };
+        if !attempt
+            .http_status
+            .is_some_and(|status| (200..300).contains(&status))
+        {
+            continue;
+        }
+        let owned = match attempt.served_account_ref.as_deref() {
+            Some(served) => same_account(served, account),
+            None => settings
+                .as_ref()
+                .and_then(|settings| settings.at(*seq))
+                .filter(|entry| entry.start.run_id == attempt.run_id)
+                .and_then(|entry| {
+                    entry
+                        .refrozen_auth
+                        .as_ref()
+                        .or(entry.start.auth_selection.as_ref())
+                })
+                .is_some_and(|selected| is_unnamed_credential(selected, account)),
+        };
+        if owned {
+            accepted = AcceptedSendEvidence::At(sent);
+        }
+    }
+    Ok(accepted)
 }
 
 /// A copy of `writer`'s conversation with every window message held whole: each one whose

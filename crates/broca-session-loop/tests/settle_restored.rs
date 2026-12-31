@@ -547,6 +547,7 @@ fn saved_answer<B: SessionBackend>(session: &Session<B>) -> HarnessHeldResult {
             refused: false,
         },
         hooked: None,
+        media: Vec::new(),
     }
 }
 

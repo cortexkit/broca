@@ -55,7 +55,16 @@ fn assert_refresh(answer: &QueuedExchangeResult, expected: RefreshFailure) {
 
 #[tokio::test]
 async fn removal_or_replacement_while_routing_is_held_discards_the_reply() {
-    for (actor_replaces, reply) in [(false, AskReply::Grant), (true, AskReply::SpendingRefused)] {
+    // After a changed placement an earlier approval may still pay for something, so the question's
+    // admission isn't given back.
+    let changed = json!({
+        "code": "account_unservable", "detail": {"reason": "spending_placement_changed"}
+    });
+    for (actor_replaces, reply, gives_back) in [
+        (false, AskReply::Grant, true),
+        (true, AskReply::SpendingRefused, true),
+        (false, AskReply::Refusal(changed), false),
+    ] {
         let h = Harness::new(Cipher::None, None).await;
         let mut session = h.store.create().await;
         tokio::time::pause();
@@ -109,8 +118,13 @@ async fn removal_or_replacement_while_routing_is_held_discards_the_reply() {
         assert_eq!(h.client.counters().get("refused"), 0);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         assert_eq!(h.router.ask_bodies().len(), 1);
-        h.router.wait_for_releases(1).await;
-        assert_eq!(h.router.released_ids(), [RUN]);
+        if gives_back {
+            h.router.wait_for_releases(1).await;
+            assert_eq!(h.router.released_ids(), [RUN]);
+        } else {
+            tokio::time::sleep(ADMISSION_BUDGET * 2).await;
+            assert!(h.router.released_ids().is_empty());
+        }
         let current = session
             .operations
             .queue

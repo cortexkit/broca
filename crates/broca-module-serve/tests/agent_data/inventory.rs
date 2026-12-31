@@ -417,11 +417,18 @@ async fn import_registers_the_ref_before_acknowledgment() {
 /// A session a move brings and installs while the session-ref index can't take its row is unknown,
 /// never absent, until boot repairs the index; then it is found like any other.
 #[tokio::test]
-async fn locked_store_admission_is_unknown_until_boot_repairs_gap() {
+async fn an_arrival_whose_index_row_is_refused_is_unknown_until_boot_repairs_the_gap() {
     let (rig, params, _) = incoming_rig("store-outage").await;
     let mut wire = Wire::new(&rig, entorhinal(), true).await;
-    let blocker = rusqlite::Connection::open(rig.root.join("run-index.db")).unwrap();
-    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // Only the row is refused. An index that can't be written at all refuses the activation itself,
+    // because it couldn't withdraw what it knows about the folder of an earlier chat either.
+    let index = rusqlite::Connection::open(rig.root.join("run-index.db")).unwrap();
+    index
+        .execute_batch(
+            "CREATE TRIGGER refuse_row BEFORE INSERT ON agent_data_session_ref
+             BEGIN SELECT RAISE(ABORT, 'synthetic refused row'); END;",
+        )
+        .unwrap();
     wire.call("import", params.clone()).await.unwrap();
     wire.call("activate", params.clone()).await.unwrap();
     assert!(rig
@@ -439,7 +446,7 @@ async fn locked_store_admission_is_unknown_until_boot_repairs_gap() {
         wire.call("diverged", unrecorded).await.unwrap()["refs"][0]["state"],
         "unknown"
     );
-    blocker.execute_batch("ROLLBACK").unwrap();
+    index.execute_batch("DROP TRIGGER refuse_row").unwrap();
     rig.service.reconcile_boot().await.unwrap();
     broca_test_support::wait_until(
         "boot census to remove the projection gap marker",

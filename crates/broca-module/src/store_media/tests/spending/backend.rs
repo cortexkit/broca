@@ -333,6 +333,7 @@ async fn spending_terminal_transport_cannot_start_while_the_log_append_is_blocke
     let cancel = Record::CancelRequest(broca_session_store::record::CancelRequest {
         run_id: RUN.into(),
         at: broca_session_store::record::CancelPoint::StepBoundary,
+        reason: None,
     });
     writer.session.append(&[cancel], true).await.unwrap();
     let first = writer.session.next_seq();

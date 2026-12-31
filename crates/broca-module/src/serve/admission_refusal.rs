@@ -154,6 +154,9 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
         // The cause clears by itself (a catalog or credential listing not loaded yet, a
         // dependency that did not answer), so the same send may be admitted on retry.
         ServeError::Transient(_) => ("transient", Some(json!({"class": "transient"}))),
+        ServeError::BillingOwner(refusal) => {
+            (refusal.code(), Some(json!({"class": refusal.class()})))
+        }
         // The code alone says that the caller may retry, and `detail` holds nothing but the cause.
         ServeError::CatalogWithdrawn(refusal) => {
             let mut detail = errors::CatalogWithdrawnDetail::new();
@@ -213,6 +216,10 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
                 "class": "permanent", "provider": refusal.provider, "model": refusal.model,
             })),
         ),
+        ServeError::DeliveryRefused {
+            code: errors::SELECTION_CHANGED,
+            ..
+        } => (errors::SELECTION_CHANGED, None),
         ServeError::DeliveryRefused { code, .. } => (*code, Some(json!({"field": "delivery"}))),
         ServeError::MoveModelMismatch(detail) => ("move_model_mismatch", Some(detail.clone())),
         ServeError::NotServedOnNewStorage { feature } => (
@@ -264,6 +271,7 @@ pub fn send_field_of(differing: &str) -> Option<&'static str> {
         "input" => "prompt",
         "policy_allowed" | "tools" => "tools",
         "delivery" => "delivery",
+        "replaces" => "replaces",
         "conversation_key" => "conversation_key",
         "model" => "model",
         "plan.model" => "plan.model",
@@ -337,6 +345,7 @@ pub(crate) fn queued_outcome_error(outcome: crate::actor::SendOutcome) -> Provid
     };
     let class = match &served {
         ServeError::Open(_, Some(class)) => *class,
+        ServeError::BillingOwner(refusal) => refusal.class(),
         ServeError::AccountSelectionRefused(refusal) => refusal.class,
         ServeError::PlanRefused(refusal) if refusal.retryable() => ErrorClass::Transient,
         ServeError::Transient(_)
@@ -370,8 +379,14 @@ pub(crate) fn queued_outcome_error(outcome: crate::actor::SendOutcome) -> Provid
 
 /// Preserve the direct refusal's error and routing detail for the queued send's terminal JSON.
 pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<Value>) {
-    let class = error.admission_error_class();
+    let class = match &error {
+        RunError::AccountSelectionRefused(refusal) if refusal.spending_placement_changed() => {
+            ErrorClass::Permanent
+        }
+        _ => error.admission_error_class(),
+    };
     let served = match error {
+        RunError::BillingOwner(refusal) => return (refusal.provider_error(), None),
         RunError::Upload(error) => ServeError::Upload(error),
         RunError::MediaTooLarge(detail) => ServeError::MediaTooLarge(detail),
         RunError::MediaUnsupported(message) => ServeError::DeliveryRefused {
@@ -423,8 +438,9 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
         }
         _ => None,
     };
-    let cause = match &served {
-        ServeError::CatalogWithdrawn(refusal) => refusal.cause.clone(),
+    let cause = match (&served, &refusal) {
+        (ServeError::CatalogWithdrawn(refusal), _) => refusal.cause.clone(),
+        (_, AdmissionRefusal::AccountSelection(body)) => body.detail.cause.clone(),
         _ => None,
     };
     let (code, message, retry_after_secs, resets_at_ms, detail) = match refusal {
@@ -435,9 +451,13 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
                 body.message,
                 detail.retry_after_secs,
                 detail.resets_at_ms,
-                detail
-                    .routing_detail
-                    .map(|detail| json!({"routing_detail": detail})),
+                detail.routing_detail.map(|routing_detail| {
+                    let mut wire = json!({"routing_detail": routing_detail});
+                    if let Some(cause) = detail.cause {
+                        wire["cause"] = cause.into();
+                    }
+                    wire
+                }),
             )
         }
         AdmissionRefusal::RoutingUnavailable(body) => (body.code, body.message, None, None, None),

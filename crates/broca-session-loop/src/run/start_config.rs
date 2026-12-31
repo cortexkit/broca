@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use broca_protocol::request::Tool;
-use broca_session_store::record::{PartKind, RunStart};
+use broca_session_store::record::{PartKind, Record, RunStart};
 
 use super::{decode, LoopError};
 use crate::parts::Parts;
@@ -153,19 +153,147 @@ pub fn run_config_of_run(
         "a run whose start isn't in the fold",
     ))?;
     let mut config = run_config_of_start(start, parts)?;
-    if let Some(refrozen) = &run.refrozen_render {
+    overlay_refreezes(
+        &mut config,
+        run.refrozen_render.as_ref(),
+        run.refrozen_auth.as_ref(),
+    )?;
+    set_model_placement(
+        &mut config.auth_selection,
+        run.model_placement()
+            .map(|placement| placement.admission_id()),
+    );
+    Ok(config)
+}
+
+/// A run's frozen config at an earlier record, including the refreezes that belonged to it.
+pub fn run_config_at(
+    settings: &broca_session_store::fold::operations::SettingsAt,
+    parts: &dyn Parts,
+) -> Result<broca_records::record::RunConfig, LoopError> {
+    let mut config = run_config_of_start(&settings.start, parts)?;
+    overlay_refreezes(
+        &mut config,
+        settings.refrozen_render.as_ref(),
+        settings.refrozen_auth.as_ref(),
+    )?;
+    set_model_placement(
+        &mut config.auth_selection,
+        settings
+            .model_placement
+            .as_ref()
+            .map(|placement| placement.admission_id()),
+    );
+    Ok(config)
+}
+
+/// A selection describes an account. A model change separately records which
+/// admission owns the spending hold, or that there is no such admission.
+pub(super) fn set_model_placement(
+    selection: &mut Option<broca_records::record::AuthSelection>,
+    placement: Option<Option<&str>>,
+) {
+    if let (Some(decision), Some(admission)) = (
+        selection
+            .as_mut()
+            .and_then(|auth| auth.account_decision.as_mut()),
+        placement,
+    ) {
+        decision.admission_id = admission.map(str::to_owned);
+    }
+}
+
+/// Frozen config at the accepted send, rather than at the head's latest run.
+/// A seal may have moved that send into an older ledger.
+pub async fn accepted_run<W: crate::writer::Writer>(
+    writer: &W,
+    run_id: &str,
+) -> Result<broca_session_store::fold::operations::Run, LoopError> {
+    let seq = match writer.operations().last_send_settings_seq {
+        Some(seq) => seq,
+        None => cache_reached_position(writer, run_id).await?,
+    };
+    run_at_position(writer, run_id, seq).await
+}
+
+pub(super) async fn run_at_position<W: crate::writer::Writer>(
+    writer: &W,
+    run_id: &str,
+    seq: u64,
+) -> Result<broca_session_store::fold::operations::Run, LoopError> {
+    let history = writer.log_before(seq.saturating_add(1)).await?;
+    let through = history.checkpoint.covers_through;
+    let mut operations = history.checkpoint.operational;
+    for (position, record) in history.records {
+        if position > through && position <= seq {
+            if record.stream() == broca_session_store::record::Stream::Ledger {
+                operations
+                    .apply_at(Some(position), &record)
+                    .map_err(|error| {
+                        LoopError::Parts(format!("the accepted request's settings: {error:?}"))
+                    })?;
+            } else {
+                operations.observe_model_answer(&record);
+            }
+        }
+    }
+    operations
+        .run
+        .filter(|run| run.run_id == run_id)
+        .ok_or(LoopError::Unsupported(
+            "the accepted request has no recorded run",
+        ))
+}
+
+/// A pre-change request was not yet tracking positions. Walk older sealed logs
+/// only until the request that reached the cache, never an intervening refusal.
+async fn cache_reached_position<W: crate::writer::Writer>(
+    writer: &W,
+    run_id: &str,
+) -> Result<u64, LoopError> {
+    let mut before = writer.next_seq();
+    while before > 1 {
+        let history = writer.log_before(before).await?;
+        for (seq, record) in history.records.iter().rev() {
+            match record {
+                Record::Attempt(attempt)
+                    if attempt.run_id == run_id && attempt.reached_cache == Some(true) =>
+                {
+                    return Ok(*seq)
+                }
+                Record::RunStart(start) if start.run_id == run_id => {
+                    return Err(LoopError::Unsupported(
+                        "the run has no request that reached the cache",
+                    ))
+                }
+                _ => {}
+            }
+        }
+        before = history.checkpoint.covers_through.min(before - 1);
+    }
+    Err(LoopError::Unsupported(
+        "the accepted request has no ledger boundary",
+    ))
+}
+
+fn overlay_refreezes(
+    config: &mut broca_records::record::RunConfig,
+    render: Option<&Value>,
+    auth: Option<&Value>,
+) -> Result<(), LoopError> {
+    if let Some(refrozen) = render {
         config.frozen_render_config = refrozen["render_config"].clone();
         if let Some(version) = decode::<u32>(Some(refrozen["renderer_version"].clone()))? {
             config.renderer_version = version;
         }
+        if let Some(window) = refrozen.get("context_limit").and_then(Value::as_u64) {
+            config.context_limit = Some(window);
+        }
     }
-    if let Some(window) = run.refrozen_context_limit() {
-        config.context_limit = Some(window);
-    }
-    if let Some(selection) = &run.refrozen_auth {
+    if let Some(selection) = auth {
         config.auth_selection = decode(Some(selection.clone()))?;
     }
-    Ok(config)
+    Ok(())
 }
 
 /// The facts of a run's frozen config that its reads and status walk use: how it numbers and

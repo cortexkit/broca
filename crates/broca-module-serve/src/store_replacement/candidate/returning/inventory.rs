@@ -11,7 +11,7 @@ pub(super) struct Inventories {
 impl Inventories {
     pub(super) fn read(staged: &StagedReturn<'_>) -> CheckResult<(Self, KeyRequirements)> {
         let mut keys = KeyRequirements::default();
-        let outgoing = outgoing::inventory(staged.live().0, &mut keys)?;
+        let outgoing = outgoing::undo_inventory(staged.live().0, &mut keys)?;
         let original = staged
             .original()
             .map(|(path, _)| outgoing::inventory(path, &mut keys))
@@ -22,6 +22,10 @@ impl Inventories {
                     .published
                     .binary_search_by(|other| other.addr.cmp(&chat.addr))
                     .is_err()
+                    && outgoing
+                        .marked_without_head
+                        .binary_search(&chat.addr)
+                        .is_err()
             })
         }) {
             // Returning an original chat without its outgoing head could revive a chat whose

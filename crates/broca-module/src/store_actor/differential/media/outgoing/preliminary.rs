@@ -504,7 +504,11 @@ async fn displaced_preliminary_preserves_reservation_and_scope_refusals_with_att
         "{error:?}"
     );
     assert_eq!(STAGING_ATTEMPTS.get(), before);
-    assert_eq!(rig.runtime.outgoing_receipt_counts(), (4, 4));
+    assert_eq!(
+        rig.runtime.outgoing_receipt_counts(),
+        (1, 1),
+        "another owner is refused before the replaced chats are read"
+    );
 
     let inventory = Inventory::open(&rig.dir, &rig.dir);
     rig.registry
@@ -529,7 +533,7 @@ async fn displaced_preliminary_preserves_reservation_and_scope_refusals_with_att
     assert_eq!(STAGING_ATTEMPTS.get(), before);
     assert_eq!(
         rig.runtime.outgoing_receipt_counts(),
-        (4, 4),
+        (1, 1),
         "reservation is checked first"
     );
     rig.assert_absent(key);

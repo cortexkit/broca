@@ -421,6 +421,13 @@ impl DisplaySender {
         self.ring.send(event)
     }
 
+    /// A model choice changes the session summary without ending or restarting the live step.
+    /// Keep the words a plain subscriber would replay if it attaches during that step.
+    pub(crate) fn send_model_wait_hint(&self, event: Arc<DisplayEvent>) {
+        debug_assert!(matches!(*event, DisplayEvent::RunStatus { .. }));
+        let _ = self.ring.send(event);
+    }
+
     /// Register under the same lock as publication: the snapshot ends exactly where this
     /// receiver starts, even when provider output arrives during a slow durable replay.
     pub(crate) fn subscribe_snapshot(
@@ -568,6 +575,26 @@ mod tests {
             .1
             .iter()
             .all(|event| !matches!(event, DisplayEvent::RunStatus { .. })));
+    }
+
+    #[test]
+    fn model_wait_hint_keeps_plain_replay_words() {
+        let display = DisplaySender::new(8);
+        let (mut live, _) = display.subscribe_snapshot();
+        let words = text(0, "first words");
+        display.send(words.clone()).unwrap();
+        let hint = Arc::new(DisplayEvent::RunStatus {
+            run_id: broca_protocol::RunId("r1".into()),
+            state: "active".into(),
+            reason: None,
+            deadline_ms: None,
+            awaits: None,
+        });
+        display.send_model_wait_hint(hint.clone());
+        assert_eq!(live.try_recv().unwrap(), words);
+        assert_eq!(live.try_recv().unwrap(), hint);
+        let (_, replay) = display.subscribe_snapshot();
+        assert_eq!(replay, [DisplayEvent::DisplayReset, (*words).clone()]);
     }
 
     #[test]

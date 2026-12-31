@@ -160,11 +160,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             writer_gone: false,
             cancel: Default::default(),
             admitting: None,
+            deferred_spending: None,
             list_wait: None,
             started: true,
             history_reconcile: None,
             submission: None,
             start_by: None,
+            selected_start: None,
             done,
             step: Default::default(),
             tool_media: Default::default(),
@@ -237,6 +239,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         run: &RunId,
         at: RunCancelAt,
+        reason: Option<&str>,
     ) -> Option<CancelOutcome> {
         let pending = self.pending_terminal(&run.0);
         let retained = self.run.is_none()
@@ -246,10 +249,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if !pending && !retained {
             return None;
         }
-        if self
-            .unfinished_run()
-            .is_some_and(|current| current.cancel.is_none())
-        {
+        if self.unfinished_run().is_some_and(|current| {
+            current.cancel.is_none() || (current.cancel_reason.is_none() && reason.is_some())
+        }) {
             let at = match at {
                 RunCancelAt::Now => CancelPoint::Now,
                 RunCancelAt::StepBoundary => CancelPoint::StepBoundary,
@@ -258,6 +260,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .append_own(Record::CancelRequest(CancelRequest {
                     run_id: run.0.clone(),
                     at,
+                    reason: reason.map(str::to_owned),
                 }))
                 .await
                 .is_err()

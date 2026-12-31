@@ -159,6 +159,7 @@ impl Rig {
             setup: StoreRuntimeSetup {
                 outgoing_receipts: None,
                 state_root: self.root.clone(),
+                run_index: None,
                 executor: self.executor.clone(),
                 idle_ttl: Duration::from_secs(600),
                 import_roots: None,
@@ -267,6 +268,7 @@ impl Rig {
                         broca_session_store::record::CancelRequest {
                             run_id,
                             at: broca_session_store::record::CancelPoint::Now,
+                            reason: None,
                         },
                     )],
                     true,

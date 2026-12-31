@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::rig::{plan, plan_digest, storage, Forward, Original, Rig, OLD, RUN, STOPPED};
 use super::*;
-use crate::store_replacement::command::{from_service, receive, stage_undo_from_service};
+use crate::store_replacement::command::receive;
 use crate::store_replacement::evidence::return_record::{
     RETURN_NAME, RETURN_PREVIOUS, RETURN_TEMP,
 };
@@ -22,6 +22,7 @@ use crate::store_replacement::transaction_tests::{
     observe, Boundary, ScopedObserver, CONFIRM_RESTORE_STEP, PROBE_RETURN_NAME,
     RESOLVE_SERVICE_FOLDER,
 };
+use crate::store_replacement::transaction_tests::{receive_reply, receive_undo};
 
 const OTHER_RUN: &str = "fixture_next_restore";
 
@@ -42,8 +43,7 @@ async fn stage(rig: &Rig, cut: Option<Boundary>) {
             Ok(())
         }
     });
-    let result =
-        stage_undo_from_service(&rig.call(), &mut |_| Ok(()), async || Ok(rig.answer())).await;
+    let result = receive_undo(&rig.call(), &mut |_| Ok(()), async || Ok(rig.answer())).await;
     assert_eq!(
         result,
         cut.map_or(Ok(UndoOutcome::Staged), |_| Err(STOPPED))
@@ -149,7 +149,7 @@ async fn refuses_without_work(call: &Call, reply: RestoreRunReply, resolutions: 
     });
     let reply = Cell::new(Some(reply));
     assert_eq!(
-        from_service(
+        receive_reply(
             call,
             0,
             &mut |_| panic!("a guarded command cannot make progress"),
@@ -215,7 +215,6 @@ async fn pending_return_excludes_ordinary_commands() {
 async fn assert_commands_guarded(rig: &Rig, other: &Path) {
     let before = rig.snapshot();
     guarded_start(rig).await;
-    refuses_without_work(&rig.call(), rig.answer(), 3).await;
     assert_eq!(rig.snapshot(), before);
 
     let lock = acquire_transaction_lock(&rig.state).unwrap();
@@ -382,12 +381,7 @@ async fn pending_return_scratch_and_invalid_entries_cover_the_refusal_rows() {
             assert_eq!(rig.snapshot(), before);
             if empty || name != RETURN_TEMP || bytes.is_none() {
                 assert_eq!(
-                    stage_undo_from_service(
-                        &rig.call(),
-                        &mut |_| Ok(()),
-                        async || Ok(rig.answer())
-                    )
-                    .await,
+                    receive_undo(&rig.call(), &mut |_| Ok(()), async || Ok(rig.answer())).await,
                     Err(DAMAGED),
                     "{name} with empty service receipt: {empty}"
                 );
@@ -420,7 +414,7 @@ async fn pending_return_scan_tolerates_disappearing_evidence() {
         });
         let (call, reply) = command(&rig, RUN, Phase::Here, None);
         let reply = Cell::new(Some(reply));
-        let answer = from_service(&call, 0, &mut |_| panic!(), || {
+        let answer = receive_reply(&call, 0, &mut |_| panic!(), || {
             std::future::ready(Ok(reply.take().unwrap()))
         })
         .await
@@ -436,7 +430,7 @@ async fn pending_return_exclusion_preserves_ordinary_command_results() {
     unsolicited_here(&rig.state, false);
     let (here, reply) = command(&rig, RUN, Phase::Here, None);
     let reply = Cell::new(Some(reply));
-    let answer = from_service(&here, 0, &mut |_| panic!(), || {
+    let answer = receive_reply(&here, 0, &mut |_| panic!(), || {
         std::future::ready(Ok(reply.take().unwrap()))
     })
     .await
@@ -446,7 +440,7 @@ async fn pending_return_exclusion_preserves_ordinary_command_results() {
 
     let folder = handoff(&rig, RUN);
     let (check, _) = command(&rig, RUN, Phase::Check, Some(&folder));
-    let checked = from_service(&check, 0, &mut |_| panic!(), || {
+    let checked = receive_reply(&check, 0, &mut |_| panic!(), || {
         std::future::ready(Ok(command(&rig, RUN, Phase::Check, Some(&folder)).1))
     })
     .await
@@ -460,7 +454,7 @@ async fn pending_return_exclusion_preserves_ordinary_command_results() {
     assert!(!rig.state.exists());
     let mut first = None;
     for _ in 0..2 {
-        let answer = from_service(&place, 0, &mut |_| Ok(()), || {
+        let answer = receive_reply(&place, 0, &mut |_| Ok(()), || {
             std::future::ready(Ok(command(&rig, RUN, Phase::Place, Some(&folder)).1))
         })
         .await
@@ -542,7 +536,7 @@ async fn pending_return_place_rechecks_unreadable_names_under_lock() {
     let (place, _) = command(&rig, RUN, Phase::Place, Some(&folder));
     let answer = || std::future::ready(Ok(command(&rig, RUN, Phase::Place, Some(&folder)).1));
     assert!(!rig.private().exists());
-    let placed = from_service(&place, 0, &mut |_| Ok(()), answer)
+    let placed = receive_reply(&place, 0, &mut |_| Ok(()), answer)
         .await
         .unwrap();
     assert_eq!(placed.result, AnswerResult::Placed);
@@ -555,7 +549,7 @@ async fn pending_return_place_rechecks_unreadable_names_under_lock() {
         {
             let _fault = fail_return_probe_once(&rig, pass, counts.clone());
             assert_eq!(
-                from_service(&place, 0, &mut |_| panic!(), answer).await,
+                receive_reply(&place, 0, &mut |_| panic!(), answer).await,
                 Err(error)
             );
         }
@@ -571,7 +565,7 @@ async fn pending_return_place_rechecks_unreadable_names_under_lock() {
     }
 
     assert_eq!(
-        from_service(&place, 0, &mut |_| Ok(()), answer).await,
+        receive_reply(&place, 0, &mut |_| Ok(()), answer).await,
         Ok(placed)
     );
 }

@@ -402,6 +402,7 @@ impl AwaitingKey {
         let setup = broca_module::store_open::StoreRuntimeSetup {
             outgoing_receipts: None,
             state_root: root.to_path_buf(),
+            run_index: None,
             executor: executor.clone(),
             idle_ttl: Duration::from_secs(600),
             import_roots: None,

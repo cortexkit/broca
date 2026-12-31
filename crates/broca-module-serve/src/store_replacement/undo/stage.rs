@@ -82,7 +82,7 @@ impl<'a, 'lock> Stage<'a, 'lock> {
             self.evidence,
             &self.endpoints.live,
             (original == Original::Service).then_some(self.endpoints.previous.as_path()),
-            &forward.send_checkpoint,
+            forward,
             room,
         )?;
         self.evidence.ensure_private_dir()?;
@@ -159,7 +159,10 @@ impl<'a, 'lock> Stage<'a, 'lock> {
             self.check_record(record, service, original)?;
             let destination = self.evidence.return_previous();
             #[cfg(test)]
-            super::super::transaction_tests::at("before original handoff")?;
+            super::super::transaction_tests::return_sync(
+                "before original handoff",
+                &self.endpoints.previous,
+            )?;
             // The rename helper can replace an existing destination.
             if paths::metadata(&destination)?.is_some() {
                 return Err(DAMAGED);
@@ -239,7 +242,7 @@ impl<'a, 'lock> Stage<'a, 'lock> {
         if root_id.0 != undo_id.0 {
             return Err(paths::UNSAFE_PATH);
         }
-        if root_id == undo_id || paths::metadata(&self.endpoints.taken_back)?.is_some() {
+        if root_id == undo_id {
             return Err(DAMAGED);
         }
         let mut seen = vec![root_id, undo_id];

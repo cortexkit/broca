@@ -9,6 +9,8 @@ use broca_protocol::{AttemptAccountLimit, AttemptAccountObservation, AttemptOutc
 use broca_subc::vault::ScopedCredential;
 use std::sync::atomic::AtomicUsize;
 
+#[path = "account_routing_open_inventory_tests.rs"]
+mod open_inventory;
 #[path = "account_routing_transport_tests.rs"]
 mod transport_tests;
 

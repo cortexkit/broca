@@ -44,15 +44,11 @@ impl<'a> Frozen<'a> {
 fn model_ref(config: &Frozen<'_>) -> ModelRef {
     let mut model = ModelRef::new(&config.model.provider_module_id, &config.model.model_id);
     model.variant = config.variant.map(str::to_owned);
-    model.service_tier = Some(
-        config
-            .service_tier
-            .map_or_else(
-                || broca_protocol::frozen_service_tier(config.frozen_render_config),
-                |tier| tier.as_str(),
-            )
-            .to_owned(),
+    let tier = config.service_tier.map_or_else(
+        || broca_protocol::frozen_service_tier(config.frozen_render_config),
+        |tier| tier.as_str(),
     );
+    model.service_tier = conditions::non_default_tier(Some(tier)).map(str::to_owned);
     model
 }
 

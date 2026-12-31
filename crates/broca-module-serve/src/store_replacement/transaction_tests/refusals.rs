@@ -9,8 +9,9 @@ use serde_json::{json, Value};
 
 use super::super::exchange::ProjectionDirection;
 use super::chats::{deployment, Chat};
-use super::rig::{decode, snapshot, Attempt, Rig};
+use super::rig::{decode, snapshot, Attempt, Rig, AT};
 use super::CheckError;
+use crate::store_replacement::command::UndoOutcome;
 
 #[tokio::test]
 async fn place_refusal_codes_preserve_input_and_never_publish_the_marker() {
@@ -121,7 +122,14 @@ async fn malformed_incoming_retention_data_never_acknowledges_after_real_prepara
             &[],
         )
         .await;
-        let local = rig.live().join("retained").join(&chat.addr.0);
+        let unrelated = Chat::create(
+            &rig.live(),
+            "retained-local",
+            &deployment(Cipher::None),
+            &[],
+        )
+        .await;
+        let local = rig.live().join("retained").join(&unrelated.addr.0);
         fs::create_dir(local.parent().unwrap()).unwrap();
         fs::write(&local, b"").unwrap();
         let malformed = rig.entry().join("retained").join(&chat.addr.0);
@@ -153,7 +161,7 @@ async fn malformed_incoming_retention_data_never_acknowledges_after_real_prepara
 async fn undo_after_acknowledgement_preserves_edits_and_new_chats_without_the_backup() {
     let rig = Rig::new(true);
     let key = deployment(Cipher::None);
-    Chat::create(&rig.live(), "local", &key, &[]).await;
+    let local = Chat::create(&rig.live(), "local", &key, &[]).await;
     let old = snapshot(&rig.live());
     Chat::create(&rig.entry(), "incoming", &key, &[]).await;
     rig.seal();
@@ -168,19 +176,25 @@ async fn undo_after_acknowledgement_preserves_edits_and_new_chats_without_the_ba
     let run = Attempt {
         project: Some(&|direction| {
             assert_eq!(direction, ProjectionDirection::Reverted);
-            assert_eq!(snapshot(&rig.live()), old);
-            assert_eq!(snapshot(&rig.taken_back()), edited);
+            assert_ne!(snapshot(&rig.live()), edited);
             assert!(!rig.previous().exists());
             Ok(())
         }),
         ..Attempt::default()
     };
-    rig.undo(&run).await.unwrap();
-    assert_eq!(run.counts(), (1, 0, 1));
-    assert_eq!(snapshot(&rig.live()), old);
-    assert_eq!(snapshot(&rig.taken_back()), edited);
-    later.view(&rig.taken_back(), &key).await;
+    assert_eq!(rig.undo(&Attempt::default()).await, Ok(UndoOutcome::Staged));
+    assert_eq!(snapshot(&rig.live()), edited);
+    rig.start_return(&run, AT + 1).await.unwrap();
+    assert_eq!(run.counts(), (0, 1, 1));
+    let kept = rig.kept();
+    assert_eq!(snapshot(&kept.join("original")), old);
+    assert_eq!(snapshot(&kept.join("displaced")), edited);
+    local.view(&rig.live(), &key).await;
+    later.view(&kept.join("displaced"), &key).await;
     rig.acknowledged();
-    rig.undo(&run).await.unwrap();
-    assert_eq!(run.counts(), (2, 0, 1));
+    assert_eq!(
+        rig.undo(&Attempt::default()).await,
+        Ok(UndoOutcome::Completed)
+    );
+    assert_eq!(run.counts(), (0, 1, 1));
 }

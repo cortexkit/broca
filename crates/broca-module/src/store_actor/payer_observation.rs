@@ -93,18 +93,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             media: None,
         };
         let active = &mut self.run;
-        decide_accepted_observation(
+        let fence = self.payer_fence.as_ref();
+        let decided = decide_accepted_observation(
             &mut writer,
             &request.presented,
             request.observation,
             |seq, records| {
+                if let Some(fence) = fence {
+                    if records.iter().any(|record| matches!(record, broca_session_store::record::Record::BillingBinding(binding) if binding.changed())) {
+                        fence.publish();
+                    }
+                }
                 if let Some(active) = active {
                     active.link.note_own(seq, records);
                 }
             },
         )
-        .await
-        .into()
+        .await;
+        self.settle_billing_lock().await;
+        decided.into()
     }
 
     pub(super) async fn drain_owner_observations(

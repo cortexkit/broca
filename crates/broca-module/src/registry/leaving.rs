@@ -321,6 +321,7 @@ impl LineageRegistry {
         self.end_parked_subscribers(key);
         self.handle().drop_packages(key);
         self.handle().stop_idle_warm(key, "left");
+        self.handle().cancel_linked_releases(key);
         self.inner.opener.retire_session_transport(key);
         tracing::info!(target: "lifecycle", session = %addr.0, own_part,
             "the session was left: its chat goes on in another session");

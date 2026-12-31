@@ -677,6 +677,14 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.admit_mid_run_apply()
     }
 
+    fn model_follow(&self) -> Option<&broca_session_store::record::ModelFollow> {
+        self.inner.model_follow()
+    }
+
+    fn records_model_request_facts(&self) -> bool {
+        self.inner.records_model_request_facts()
+    }
+
     fn started_unfrozen(&self) -> bool {
         self.inner.started_unfrozen()
     }

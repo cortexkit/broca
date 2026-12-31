@@ -15,6 +15,7 @@ async fn both_runtime_start_paths_receive_the_verified_send_snapshot() {
     let chat = triple(&key(&root, "replaced"));
     let snapshot = Snapshot::new([verified_batch(&chat, &[("displaced", "sender")]).await]);
     let setup = crate::store_open::StoreRuntimeSetup {
+        run_index: None,
         state_root: root.clone(),
         outgoing_receipts: Some(Arc::new(snapshot)),
         executor: Arc::new(NoRuns),

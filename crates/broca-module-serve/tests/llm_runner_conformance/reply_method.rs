@@ -1,7 +1,9 @@
 use super::*;
 
+/// A head of the cases about how a reply is given, or about the word stored with it. Both change
+/// the plan of the first send, so it has to carry one.
 pub(super) fn session(session: &str) -> bool {
-    session.starts_with("cf-reply-method-")
+    session.starts_with("cf-reply-method-") || session.starts_with("cf-turn-end-stamp-")
 }
 
 pub(super) fn check_cases(

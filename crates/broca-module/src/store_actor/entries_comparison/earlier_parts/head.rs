@@ -268,7 +268,10 @@ fn an_adoption_that_opens_the_session_answers_with_the_chats_newest_message() {
                     Some(owner),
                     scope,
                     adoption.clone(),
-                    Some(opening),
+                    Some(crate::adopt::Opening {
+                        value: opening,
+                        import_generation: None,
+                    }),
                     true,
                 )
                 .await;

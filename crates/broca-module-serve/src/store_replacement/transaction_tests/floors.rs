@@ -11,8 +11,9 @@ use broca_session_store::keys::Cipher;
 use serde_json::{json, Value};
 
 use super::chats::{deployment, Chat};
-use super::rig::{silent, Attempt, Rig};
+use super::rig::{silent, Attempt, Rig, AT};
 use super::{cut_at, CheckError, STOP};
+use crate::store_replacement::command::UndoOutcome;
 
 const DAMAGED: CheckError = CheckError::Refused("here_unreadable");
 const CHILD_ROOT: &str = "BROCA_TRANSACTION_TEST_CHILD_ROOT";
@@ -160,7 +161,20 @@ async fn floor_damage_blocks_movement_callback_and_ack_until_a_fresh_process_rep
                 rig.acknowledged();
             }
             let before_undo = floor_bytes(&rig);
-            rig.undo(&Attempt::default()).await.unwrap();
+            let outcome = rig.undo(&Attempt::default()).await;
+            if expected == DAMAGED && boundary.is_some() {
+                assert_eq!(outcome, Err(DAMAGED));
+                assert!(rig.sentinel().is_file());
+            } else {
+                assert_eq!(
+                    outcome,
+                    Ok(if expected == DAMAGED {
+                        UndoOutcome::Completed
+                    } else {
+                        UndoOutcome::Staged
+                    })
+                );
+            }
             assert_eq!(floor_bytes(&rig), before_undo);
         }
     }
@@ -208,8 +222,12 @@ async fn recorded_local_names_and_higher_numbers_survive_intent_and_reset_cuts()
                 rig.acknowledged();
             }
             let before_undo = floor_bytes(&rig);
-            rig.undo(&Attempt::default()).await.unwrap();
+            let outcome = rig.undo(&Attempt::default()).await.unwrap();
             assert_eq!(floor_bytes(&rig), before_undo);
+            if outcome == UndoOutcome::Staged {
+                rig.start_return(&Attempt::default(), AT + 1).await.unwrap();
+                verify_files(&rig, true);
+            }
             rig.assert_original(true);
             rig.acknowledged();
         }

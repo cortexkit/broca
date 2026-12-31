@@ -8,6 +8,8 @@ use broca_session_store::record::{AccountWaitParty, AccountWaitReason, Record, S
 use cortexkit_role_llm_runner::awaits::{AwaitAction, AwaitParty, AwaitPerson, RunAwaits};
 use cortexkit_role_llm_runner::run::RunReason;
 
+pub(crate) const SPEND_CHECK_WAIT_MS: u64 = 60_000;
+
 #[cfg(test)]
 mod tests;
 
@@ -138,7 +140,7 @@ impl ActiveWait<'_> {
             Self::Spending(since) => {
                 let mut wait = RunAwaits::new(AwaitParty::Runner, since);
                 wait.reason = Some("spend_check".to_owned().into());
-                wait.deadline_ms = Some(since.saturating_add(60_000));
+                wait.deadline_ms = Some(since.saturating_add(SPEND_CHECK_WAIT_MS));
                 return wait;
             }
             Self::Restart(awaits) => return awaits.clone(),

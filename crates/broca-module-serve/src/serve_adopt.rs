@@ -139,13 +139,13 @@ pub(super) async fn serve_adopt<H: ServeHandler + 'static>(
             session,
             &params,
             &plan,
-            Some(scope),
+            Some(&scope.value),
             model.as_ref(),
             |_, _| Ok(()),
         )
         .await
         {
-            Ok(plan) => plan.manifest,
+            Ok(plan) => plan.manifest.map(|manifest| scope.with(manifest)),
             Err(refusal) => {
                 return send_error_body(writer, ver, channel, epoch, corr, refusal.wire_body())
                     .await

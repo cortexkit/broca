@@ -757,6 +757,7 @@ mod obsolete_credential_config_tests {
         std::fs::write(&methods, b"not-json-and-not-readable-as-methods").unwrap();
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let log = Log(bytes.clone());
+        broca_test_support::keep_log_interest();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)

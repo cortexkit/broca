@@ -127,14 +127,14 @@ pub(crate) fn displaced_first_send(
     // Local release and forgetting do not erase evidence that this exact send could have run
     // in the displaced store. That evidence expires with the exchange's own checkpoint.
     key.send_id().is_some()
-        && store.outgoing_receipts().is_some_and(|snapshot| {
+        && (store.outgoing_receipts().is_some_and(|snapshot| {
             // Before the first run, only the fetched plan can declare which sender this
             // caller succeeds and whose receipt could answer the retry.
             snapshot
                 .select_names(&triple(session), None, opening_agent_id)
                 .matches_send(key, principal, SenderList::FirstSend(plan))
                 .unwrap_or(true)
-        })
+        }) || store.unknown_outgoing_address(session))
 }
 
 /// Refuse only the originating request. If a chat appeared during authorization, let its actor

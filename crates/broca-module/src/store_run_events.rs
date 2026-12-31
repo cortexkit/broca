@@ -100,11 +100,18 @@ pub fn observe<B: SessionBackend>(
         .as_ref()
         .filter(|run| run.finished.is_none())
     {
-        projector.admission = run
-            .pending_prepaid_admission_id()
-            .map(str::to_owned)
-            .or_else(|| routed_admission(run.start.as_ref()?.auth_selection.as_ref()))
-            .map(|admission| (run.run_id.clone(), admission));
+        projector.settings = broca_session_store::fold::operations::RecordedSettings::from_run(
+            session.next_seq().saturating_sub(1),
+            run,
+        );
+        let admission = match run.model_placement() {
+            Some(placement) => placement.admission_id().map(str::to_owned),
+            None => run
+                .pending_prepaid_admission_id()
+                .map(str::to_owned)
+                .or_else(|| routed_admission(run.start.as_ref()?.auth_selection.as_ref())),
+        };
+        projector.admission = admission.map(|admission| (run.run_id.clone(), admission));
         projector.steers = PendingSteers::of(&run.pending_steers);
     }
     session.add_append_observer(Box::new(move |appended| projector.appended(appended)));
@@ -133,14 +140,30 @@ pub(crate) async fn tell_repaired<B: SessionBackend>(
         };
         let named = session.find_id(IdKind::RunId, &end.run_id).await?;
         // A run whose start is lost has its end told all the same.
-        let start = named.iter().find_map(|(_, record)| match record {
-            Record::RunStart(start) => Some(start),
+        let start = named.iter().find_map(|(seq, record)| match record {
+            Record::RunStart(start) => Some((*seq, start)),
             _ => None,
         });
-        if let Some(start) = start {
+        if let Some((first, start)) = start {
             projector.run = Some((end.run_id.clone(), start.seeded == Some(true)));
             projector.admission = routed_admission(start.auth_selection.as_ref())
                 .map(|admission| (end.run_id.clone(), admission));
+            if session
+                .head()
+                .names(broca_records::floor::MODEL_CHANGE_FEATURE)
+            {
+                let mut settings =
+                    broca_session_store::fold::operations::RecordedSettings::new(first, start);
+                for (pos, record) in session
+                    .records_between(first, seq.saturating_sub(1))
+                    .await?
+                {
+                    settings.observe(pos, &record);
+                }
+                if let Some(entry) = settings.at(*seq) {
+                    projector.set_placement(entry);
+                }
+            }
         }
         projector.project(*seq, record, &[]);
         projector.last = *seq;
@@ -230,6 +253,7 @@ struct Projector {
     account_history: String,
     /// The open run and the admission routing granted it, when routing chose its account.
     admission: Option<(String, String)>,
+    settings: Option<broca_session_store::fold::operations::RecordedSettings>,
     /// Ends of routed runs appended without a barrier, released with the events.
     unsynced_ends: Vec<RoutedRunEnd>,
 }
@@ -255,6 +279,7 @@ impl Projector {
             structured: None,
             account_history: String::new(),
             admission: None,
+            settings: None,
             unsynced_ends: Vec::new(),
         }
     }
@@ -289,6 +314,7 @@ impl Projector {
                 self.unsynced.clear();
                 self.unsynced_ends.clear();
                 self.admission = None;
+                self.settings = None;
                 self.run = None;
                 self.steers = PendingSteers::default();
                 self.structured = None;
@@ -313,8 +339,14 @@ impl Projector {
     }
 
     fn project(&mut self, seq: u64, record: &Record, following: &[Record]) {
+        let changed = self
+            .settings
+            .as_mut()
+            .is_some_and(|settings| settings.observe(seq, record));
         let detail = match record {
             Record::RunStart(start) => {
+                self.settings =
+                    Some(broca_session_store::fold::operations::RecordedSettings::new(seq, start));
                 let seeded = start.seeded == Some(true);
                 self.run = Some((start.run_id.clone(), seeded));
                 self.admission = routed_admission(start.auth_selection.as_ref())
@@ -331,6 +363,17 @@ impl Projector {
                         system_mid,
                     },
                 ))
+            }
+            Record::ModelChange(_) if changed => {
+                if let Some(entry) = self
+                    .settings
+                    .as_ref()
+                    .and_then(|settings| settings.at(seq))
+                    .cloned()
+                {
+                    self.set_placement(&entry);
+                }
+                None
             }
             Record::Steer(steer) => {
                 let send_id = steer.receipt.as_ref().and_then(|receipt| {
@@ -443,6 +486,14 @@ impl Projector {
         if !seeded {
             self.unsynced.push(event);
         }
+    }
+
+    fn set_placement(&mut self, entry: &broca_session_store::fold::operations::SettingsAt) {
+        let admission = match &entry.model_placement {
+            Some(placement) => placement.admission_id().map(str::to_owned),
+            None => routed_admission(entry.start.auth_selection.as_ref()),
+        };
+        self.admission = admission.map(|admission| (entry.start.run_id.clone(), admission));
     }
 }
 

@@ -49,6 +49,7 @@ async fn missing_key_at(during_collection: bool) {
                 ready(Ok(PreparationKeys {
                     deployment: Arc::clone(&deployment),
                     status,
+                    absent: Default::default(),
                 }))
             },
             |_| Ok(()),
@@ -77,6 +78,7 @@ async fn missing_key_at(during_collection: bool) {
             ready(Ok(PreparationKeys {
                 deployment,
                 status: KeyStatus::Settled,
+                absent: Default::default(),
             }))
         },
         |_| Ok(()),

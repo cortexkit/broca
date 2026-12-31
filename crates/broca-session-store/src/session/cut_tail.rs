@@ -73,6 +73,7 @@ pub fn is_cut_boundary(record: &Record) -> bool {
         record,
         Record::RunStart(_)
             | Record::ConfigRefrozen(_)
+            | Record::ModelChange(_)
             | Record::RefreshApplied(_)
             | Record::TranscriptReverted(_)
     )

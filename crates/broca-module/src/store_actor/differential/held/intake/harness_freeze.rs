@@ -10,6 +10,8 @@ mod cancellation;
 mod interleavings;
 #[path = "harness_freeze/recovery.rs"]
 mod recovery;
+#[path = "harness_freeze/sleeping.rs"]
+mod sleeping;
 
 async fn parked() -> Side {
     let side = Side::for_person(vec![crate::store_actor::tests::read_step("m1")]).await;
@@ -343,7 +345,7 @@ async fn terminal_only_replays_are_noops_with_an_open_sibling() {
 }
 
 #[tokio::test]
-async fn unverified_entries_are_noops_or_blocked_during_rebuild() {
+async fn nonterminal_and_unaddressed_entries_are_noops_or_blocked_during_rebuild() {
     let original = parked().await;
     let frozen = frozen_from(&original).await;
     let key = frozen.status().await["held_calls"][0]["call_key"]
@@ -372,6 +374,7 @@ async fn unverified_entries_are_noops_or_blocked_during_rebuild() {
             let mut entries = rig.feed.entries.lock().unwrap();
             let mut unregistered = entries[0].clone();
             unregistered.call_key = "unregistered:1".into();
+            entries[0].kind = "held".into();
             entries[1].custodian = "reserved:another-custodian".into();
             entries.push(unregistered);
         }
@@ -400,6 +403,69 @@ async fn unverified_entries_are_noops_or_blocked_during_rebuild() {
         }
         assert!(side.registry.stop_and_seal().await);
     }
+    assert!(original.registry.stop_and_seal().await);
+}
+
+#[tokio::test]
+async fn a_mismatched_terminal_saves_only_the_warning_while_frozen() {
+    let original = parked().await;
+    let frozen = frozen_from(&original).await;
+    let key = frozen.status().await["held_calls"][0]["call_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let store = Arc::new(LateResultsStore::open(&frozen.dir.join("intake-scope.db")).unwrap());
+    store
+        .register_calls(&[LateResultRegistration {
+            lineage: key.rsplit_once(':').unwrap().0.to_owned(),
+            call_key: key.clone(),
+            module: "tools".into(),
+            bind: frozen.key.clone(),
+            scope: Some(
+                serde_json::from_value(json!({
+                    "owner": { "kind": "reserved", "module_id": "broca" },
+                    "ref": "registered-scope", "scope_epoch": 1,
+                }))
+                .unwrap(),
+            ),
+            routed: false,
+        }])
+        .unwrap();
+    let rig = Intake::with_store(&frozen, key, store);
+    rig.feed.refuse_ack.store(true, Ordering::SeqCst);
+    assert!(rig.intake.tick_for_test("tools").await.is_err());
+    assert_replay_receipts(
+        &rig,
+        &[Some(Disposition::Delivered), Some(Disposition::NoOp)],
+    );
+    rig.feed.refuse_ack.store(false, Ordering::SeqCst);
+    rig.tick().await;
+    assert_eq!(rig.feed.acks.lock().unwrap()[0].seq, 1);
+    assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 1);
+    assert!(frozen.registry.stop_and_seal().await);
+    let reopened = frozen.restarted().await;
+    let records = ledger(&reopened).await;
+    let saved: Vec<_> = records
+        .iter()
+        .filter_map(|(_, r)| match r {
+            Record::HarnessHeldResult(saved) => Some(saved),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].event_id, "event-1");
+    assert_eq!(
+        saved[0].result,
+        broca_core::tool_results::live_outcome_unknown_result(
+            &saved[0].tool_call_id,
+            "the late reply did not match this chat"
+        )
+    );
+    assert!(records
+        .iter()
+        .all(|(_, r)| !matches!(r, Record::ToolOutcome(_))));
+    assert!(reopened.executor.provider.inner.calls().is_empty());
+    assert!(reopened.registry.stop_and_seal().await);
     assert!(original.registry.stop_and_seal().await);
 }
 

@@ -114,13 +114,47 @@ async fn checked_place_refuses_unaccounted_outgoing_logs_before_requesting_keys(
 }
 
 #[tokio::test]
-async fn checked_place_refuses_outgoing_chats_that_do_not_serve_views() {
-    for residence in UNSUPPORTED_RESIDENCES {
+async fn checked_place_reads_closed_outgoing_ledgers_but_refuses_unfinished_or_damaged_ones() {
+    for (index, residence) in UNSUPPORTED_RESIDENCES.into_iter().enumerate() {
         let rig = placed_with_distinct_keys().await;
         let chat = outgoing_chat(&rig);
         edit_head(&rig.live(), &chat.addr, &outgoing_key(), |head, _| {
             head.residence = residence(head);
         });
+        if index >= 2 {
+            assert_preparation_refusal(&rig, Some(both_keys()), DAMAGED).await;
+            continue;
+        }
+        // A terminal head is not readable by a client, but copying this unrelated chat
+        // through a restore still requires reading its outgoing send evidence.
+        let before = snapshot(&rig.live());
+        {
+            let lock = acquire(&rig.state).unwrap();
+            let evidence = Evidence::new(&lock, RUN).unwrap();
+            let journal = evidence.read_journal().unwrap().unwrap();
+            let prepared = prepare_checked_place(
+                &lock,
+                &evidence,
+                &journal,
+                AT,
+                |_| ready(Ok(both_keys())),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert!(prepared.outgoing_batches().contains_key(&chat.addr));
+            let candidate = snapshot(prepared.candidate().path());
+            for (path, bytes) in &before {
+                assert_eq!(&candidate[path], bytes);
+            }
+        }
+        let open = chat.head(&rig.live(), &outgoing_key()).open_log.unwrap();
+        let path = rig
+            .live()
+            .join("logs")
+            .join(&chat.addr.0)
+            .join(broca_session_store::codec::hex(&open.change.0));
+        fs::write(path, b"damaged terminal ledger").unwrap();
         assert_preparation_refusal(&rig, Some(both_keys()), DAMAGED).await;
     }
 }

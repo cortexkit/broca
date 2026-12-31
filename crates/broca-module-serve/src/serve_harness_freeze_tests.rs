@@ -62,6 +62,7 @@ async fn closed_chat_refuses_a_send() {
     slot.open_without_key(&StoreRuntimeSetup {
         outgoing_receipts: None,
         state_root: root.clone(),
+        run_index: None,
         executor: executor.clone(),
         idle_ttl: Duration::from_secs(600),
         import_roots: None,

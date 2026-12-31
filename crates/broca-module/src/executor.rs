@@ -85,6 +85,13 @@ pub trait SendListCheck: Send + Sync {
 /// fake.
 #[async_trait]
 pub trait RunExecutor: Send + Sync + 'static {
+    fn model_cost_target(
+        &self,
+        _model: &mut PlanModel,
+        _tier_override: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
+    ) -> crate::model_change::ModelCostTarget {
+        crate::model_change::ModelCostTarget::default()
+    }
     /// Whether this executor can safely admit a queued send that opted in to wait for an account.
     fn admits_replay_aware_sends(&self) -> bool {
         false
@@ -390,6 +397,12 @@ pub trait RunExecutor: Send + Sync + 'static {
     /// next time it opens the fork.
     async fn fork_release(&self, _job: ForkReleaseJob) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Give back an unstarted model admission. `false` leaves the saved question
+    /// available for the next open to retry; an unsupported operation is final.
+    async fn release_model_admission(&self, _admission_id: &str) -> bool {
+        true
     }
 
     /// Whether the routing admission of the fork attempt `admission_id`, whose
@@ -735,6 +748,8 @@ pub enum WarmError {
     Provider(Box<broca_protocol::error::ProviderError>),
     /// The check before the send held the warm back, because its model list may not be used now.
     Withheld(Box<broca_protocol::error::ProviderError>),
+    /// Nothing was sent, and the next automatic refresh should still be attempted.
+    SpendingCheckSkipped(String),
     /// A dependency, such as the credential source, failed before anything was sent.
     Unavailable(String),
 }

@@ -175,6 +175,7 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         | Record::ConfigRefrozen(_)
         | Record::AuthRefrozen(_)
         | Record::StepSpendQuestion(_)
+        | Record::ModelChange(_)
         | Record::StepRefused(_) => {}
         // Whether a run is billed is read from the operational fold's owed set, never looked up.
         Record::Billed(_) => {}

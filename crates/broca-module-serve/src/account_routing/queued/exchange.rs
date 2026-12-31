@@ -119,6 +119,7 @@ pub async fn exchange_queued_account<W: Writer + ?Sized>(
                 }
             }
         };
+    let disputed = matches!(&checked.0, AccountForOutcome::Refused(error) if error.spending_placement_changed());
     let pending = PendingAnswer::evaluate(&prepared, checked, listing, catalog_serves, budget_ms);
     let answer = pending.finish(
         refresh(writer).await,
@@ -129,7 +130,9 @@ pub async fn exchange_queued_account<W: Writer + ?Sized>(
     );
     let outcome = match answer.outcome {
         Outcome::Refresh(failure) => {
-            release_if_gone(client, &saved.params.admission_id, &failure);
+            if !disputed {
+                release_if_gone(client, &saved.params.admission_id, &failure);
+            }
             Outcome::Refresh(failure)
         }
         // `finish` returns a routing refusal only if the final refresh confirmed the question.

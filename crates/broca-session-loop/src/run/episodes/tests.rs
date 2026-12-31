@@ -9,6 +9,8 @@ use broca_session_store::synthetic::{Runs, Shape};
 use super::*;
 use crate::parts::{decodes_on_this_thread, DecodedParts, MemoryParts, PartReadError};
 
+mod model_change;
+
 /// Setup parts that share decoded values, as a deployment's do, and note each read that asks the
 /// store itself.
 #[derive(Default)]

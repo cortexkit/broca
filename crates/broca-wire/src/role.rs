@@ -182,6 +182,8 @@ pub struct HeadResponse {
     pub input: Option<cortexkit_role_llm_runner::read::HeadInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<cortexkit_role_llm_runner::read::HeadModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_change: Option<crate::WaitingModelChange>,
     /// The refusal round routing the next reply, if it is still in force when read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<cortexkit_role_llm_runner::read::HeadFallback>,
@@ -235,6 +237,7 @@ impl Default for HeadResponse {
             title: None,
             input: None,
             model: None,
+            model_change: None,
             fallback: None,
             service_tier: None,
             usage: None,
@@ -667,6 +670,7 @@ pub fn broca_role_describe_with_writers(
     capabilities.extend([
         cortexkit_role_llm_runner::capabilities::ADOPT.into(),
         cortexkit_role_llm_runner::capabilities::ADOPT_OPEN.into(),
+        cortexkit_role_llm_runner::capabilities::ADOPT_IMPORT.into(),
         // A run whose session's scope has ended waits a minute for a later epoch, and then
         // ends with the error `scope_ended`.
         cortexkit_role_llm_runner::capabilities::SCOPE_END_WAIT.into(),
@@ -860,6 +864,30 @@ pub fn ordered_send_ended_reply(
     match submission_id.strip_prefix("sub-") {
         Some(run_id) => reply.with_run_id(run_id),
         None => reply,
+    }
+}
+
+/// A pre-start spending refusal can name a cause without changing the state or receipt.
+pub fn ordered_send_ended_reply_with_cause(
+    submission_id: &str,
+    outcome: &str,
+    reason: Option<&str>,
+    cause: Option<&'static str>,
+) -> impl Serialize {
+    #[derive(Serialize)]
+    struct Detail {
+        cause: &'static str,
+    }
+    #[derive(Serialize)]
+    struct Reply {
+        #[serde(flatten)]
+        send: cortexkit_role_llm_runner::send::SendReply,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<Detail>,
+    }
+    Reply {
+        send: ordered_send_ended_reply(submission_id, outcome, reason),
+        detail: cause.map(|cause| Detail { cause }),
     }
 }
 
@@ -1087,6 +1115,7 @@ mod pinned_reply_bytes {
                 plan_reply: None,
                 last_run_spend_limit: None,
                 model: None,
+                model_change: None,
                 fallback: None,
                 usage: None,
                 sender: None,
@@ -1133,6 +1162,7 @@ mod pinned_reply_bytes {
                 plan_reply: None,
                 last_run_spend_limit: None,
                 model: None,
+                model_change: None,
                 fallback: None,
                 usage: None,
                 sender: None,
@@ -1216,6 +1246,7 @@ mod pinned_reply_bytes {
             plan_reply: None,
             last_run_spend_limit: None,
             model: None,
+            model_change: None,
             fallback: None,
             usage: None,
             sender: None,
@@ -1909,7 +1940,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "86449bca84ca260ad394f0e08eef58b2ef909d7a505278f542458f983c1f00d0",
+            "3a7303afa245d3dd4b145822c81bc3c37787943786aec85a156e316a2b336fc0",
         );
     }
 
@@ -2052,6 +2083,7 @@ mod pinned_reply_bytes {
                 plan_reply: None,
                 last_run_spend_limit: None,
                 model: None,
+                model_change: None,
                 fallback: None,
                 usage: None,
                 sender: None,
@@ -2123,7 +2155,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "e7fc6850838dcd9d5a730361b5cdc4a2b282444fceebfed3590fbcc87f5d9d53";
+        "415bbd19fa1c1993964a43e3fac08b1f33100f9b86310802607bdd356f0bba36";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

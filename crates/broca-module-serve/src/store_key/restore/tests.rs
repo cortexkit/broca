@@ -2,7 +2,9 @@ use super::*;
 use crate::store_key::credential_id;
 use broca_subc::{vault::ScopedList, VaultError, VaultGet, VaultToken};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 #[derive(Default)]
 struct Vault {
@@ -10,10 +12,25 @@ struct Vault {
     locked: bool,
     unavailable: Option<u16>,
     reads: Mutex<Vec<String>>,
+    announced: bool,
+    states: BTreeMap<u16, Result<OwnRecordState, VaultError>>,
+    probes: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
 impl DeploymentKeySource for Vault {
+    async fn supports_own_record_state(&self) -> bool {
+        self.announced
+    }
+
+    async fn own_record_state(&self, id: &str) -> Result<OwnRecordState, VaultError> {
+        self.probes.lock().unwrap().push(id.into());
+        self.states
+            .iter()
+            .find_map(|(&num, answer)| (id == credential_id(num)).then(|| answer.clone()))
+            .unwrap_or(Err(VaultError::NotFound))
+    }
+
     async fn list(&self) -> Result<ScopedList, VaultError> {
         if self.locked {
             return Err(VaultError::VaultLocked);
@@ -46,6 +63,10 @@ impl DeploymentKeySource for Vault {
     }
 }
 
+async fn snapshot(source: &Vault, needs: &KeyRequirements) -> Result<PreparationKeys, AccessError> {
+    super::snapshot(source, needs, Instant::now() + Duration::from_secs(5)).await
+}
+
 #[tokio::test]
 async fn empty_and_short_listings_do_not_authorize_an_encrypted_backup() {
     let needs = KeyRequirements::from([vec![9], vec![12]]);
@@ -59,6 +80,7 @@ async fn empty_and_short_listings_do_not_authorize_an_encrypted_backup() {
             Some(AccessError::Coverage { numbers })
         );
         assert!(vault.reads.lock().unwrap().is_empty());
+        assert!(vault.probes.lock().unwrap().is_empty());
     }
 }
 
@@ -106,4 +128,120 @@ async fn one_key_per_head_is_enough_but_other_setup_grants_are_loaded_too() {
         .await
         .unwrap();
     assert!(keys.status == KeyStatus::NotSettled && keys.deployment.has_pending_keys());
+}
+
+#[tokio::test]
+async fn only_proven_absence_excuses_a_head_without_any_granted_key() {
+    for (visible, needs) in [
+        (vec![12], KeyRequirements::from([vec![12], vec![30, 31]])),
+        (vec![], KeyRequirements::from([vec![30, 31]])),
+    ] {
+        let vault = Vault {
+            visible: visible.clone(),
+            announced: true,
+            states: [
+                (30, Ok(OwnRecordState::Absent)),
+                (31, Ok(OwnRecordState::Absent)),
+            ]
+            .into(),
+            ..Vault::default()
+        };
+        let keys = snapshot(&vault, &needs).await.unwrap();
+        assert_eq!(keys.deployment.has_key(12), !visible.is_empty());
+        assert!(!keys.deployment.has_key(30) && !keys.deployment.has_key(31));
+        assert!(keys.absent.covers(&[30, 31]));
+        let probes: BTreeSet<_> = vault.probes.lock().unwrap().iter().cloned().collect();
+        assert_eq!(probes, [credential_id(30), credential_id(31)].into());
+        assert_eq!(
+            *vault.reads.lock().unwrap(),
+            visible.into_iter().map(credential_id).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn absence_proof_cannot_excuse_an_unknown_alternate_or_a_listed_record() {
+    let vault = Vault {
+        announced: true,
+        states: [
+            (9, Ok(OwnRecordState::Absent)),
+            (30, Ok(OwnRecordState::Absent)),
+        ]
+        .into(),
+        ..Vault::default()
+    };
+    for needs in [
+        KeyRequirements::from([vec![30, 31]]),
+        KeyRequirements::from([vec![9]]),
+    ] {
+        assert_eq!(
+            snapshot(&vault, &needs).await.err(),
+            Some(AccessError::Coverage { numbers: 1 })
+        );
+    }
+    assert!(vault.reads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_absent_vault_state_can_excuse_a_missing_key() {
+    for (state, expected) in [
+        (
+            Ok(OwnRecordState::Available),
+            AccessError::Coverage { numbers: 1 },
+        ),
+        (
+            Ok(OwnRecordState::NoPermission),
+            AccessError::Coverage { numbers: 1 },
+        ),
+        (
+            Ok(OwnRecordState::Retired),
+            AccessError::Coverage { numbers: 1 },
+        ),
+        (
+            Ok(OwnRecordState::Unreadable),
+            AccessError::Coverage { numbers: 1 },
+        ),
+        (
+            Err(VaultError::NotFound),
+            AccessError::Coverage { numbers: 1 },
+        ),
+        (Err(VaultError::VaultLocked), AccessError::Locked),
+        (
+            Err(VaultError::Transport("offline".into())),
+            AccessError::Listing,
+        ),
+    ] {
+        let vault = Vault {
+            announced: true,
+            states: [(30, state)].into(),
+            ..Vault::default()
+        };
+        let needs = KeyRequirements::from([vec![30]]);
+        assert_eq!(snapshot(&vault, &needs).await.err(), Some(expected));
+        assert_eq!(*vault.probes.lock().unwrap(), [credential_id(30)]);
+        assert!(vault.reads.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn locked_vault_proves_nothing_until_it_opens() {
+    let mut vault = Vault {
+        locked: true,
+        visible: vec![12],
+        announced: true,
+        states: [(30, Ok(OwnRecordState::Absent))].into(),
+        ..Vault::default()
+    };
+    let needs = KeyRequirements::from([vec![12], vec![30]]);
+    assert_eq!(
+        snapshot(&vault, &needs).await.err(),
+        Some(AccessError::Locked)
+    );
+    assert!(vault.probes.lock().unwrap().is_empty());
+    assert!(vault.reads.lock().unwrap().is_empty());
+
+    vault.locked = false;
+    let keys = snapshot(&vault, &needs).await.unwrap();
+    assert!(keys.absent.covers(&[30]));
+    assert!(keys.deployment.has_key(12));
 }

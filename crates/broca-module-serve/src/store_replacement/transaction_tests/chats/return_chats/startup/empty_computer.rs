@@ -26,6 +26,7 @@ async fn start_ordinarily(rig: &Rig, cipher: Cipher, key: &DeploymentKey) {
     let _lock = acquire(&rig.state).unwrap();
     let executor = Arc::new(NoRuns);
     let setup = StoreRuntimeSetup {
+        run_index: None,
         state_root: rig.state.clone(),
         outgoing_receipts: None,
         executor: executor.clone(),

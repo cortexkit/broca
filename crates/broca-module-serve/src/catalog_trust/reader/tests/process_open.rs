@@ -278,9 +278,15 @@ async fn a_crash_blocks_legacy_use_over_clean_restarts_until_a_verified_list_is_
 async fn a_remembered_withdrawal_and_the_requirement_end_separately() {
     let disk_root = root("trust-requirement-and-withdrawal");
     let r = fixed(&disk_root, &Clock::new(), TrustObservation::NoAnswer);
+    assert!(!r.list_withdrawn());
     r.note_withdrawal();
+    assert!(r.list_withdrawn());
     saved(&r).await;
     drop(r);
+    // The health answer reads this before anything was asked after the restart.
+    let restarted = fixed(&disk_root, &Clock::new(), TrustObservation::NoAnswer);
+    assert!(restarted.list_withdrawn());
+    drop(restarted);
     assert_eq!(
         boot(&disk_root, TrustObservation::Legacy, Some(None)).await,
         TrustDecision::Withdrawn

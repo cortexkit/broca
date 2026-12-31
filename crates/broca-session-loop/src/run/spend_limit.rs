@@ -10,8 +10,13 @@ use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
 
 const HOUR_MS: u64 = 3_600_000;
 
+pub(in crate::run) mod linked;
 mod optional;
+#[cfg(test)]
+pub(super) use optional::tests::Rig as ApprovalTestRig;
+mod routed_first_step;
 pub(super) use optional::check_optional;
+pub(super) use routed_first_step::{record_selection, refreeze_selection};
 
 pub(super) fn recorded_provider(member: Option<Value>) -> Result<Option<String>, LoopError> {
     let provider = decode::<String>(member.filter(|value| !value.is_null()))?;
@@ -214,7 +219,7 @@ fn step_usage<P: Provider>(
         return Ok(usage);
     }
     Ok(Usage {
-        input_tokens: Some((provider.try_render_request(opts)?.len() as u64) / 4),
+        input_tokens: Some(provider.spend_input_tokens(opts)?),
         output_tokens: Some(output_estimate(provider, opts)),
         ..Usage::default()
     })
@@ -474,16 +479,20 @@ pub(super) fn usable_placement<W: Writer>(writer: &W, budget: Option<&RunBudget>
 pub(super) enum CheckError {
     Read(LoopError),
     Request(Box<ProviderError>),
+    ExactEnded(Box<ProviderError>, Option<Value>),
+    PayerWaitInterrupted,
 }
 
 pub(super) async fn check<W: Writer, P: Provider, T>(
-    writer: &W,
+    writer: &mut W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
     step: u64,
     route: &crate::refusal::Route,
     opts: &CallOptions,
 ) -> Result<Option<Box<Pause>>, CheckError> {
+    use super::spend_check::{self, Gate};
+    let linked = linked::linked_scope(writer, seams).map_err(CheckError::Request)?;
     let budget = seams
         .account_continue
         .and_then(|accounts| accounts.spend_budget());
@@ -495,9 +504,37 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         );
     }
     let (Some(budget), Some(selection)) = (budget, run_selection(seams, admission)) else {
-        return Ok(None);
+        return if linked.is_some() {
+            Err(CheckError::Request(linked::unconfirmed()))
+        } else {
+            Ok(None)
+        };
     };
+    let credential = selection
+        .resolved_credential_id
+        .as_deref()
+        .unwrap_or(&selection.credential_id);
+    budget.forget_check_on_changed_target(step, credential);
+    let gate = || linked.as_ref().map(|scope| Gate::new(scope, seams, budget));
+    if let Some(question) = spend_check::saved(writer, seams, admission) {
+        if !budget.is_checked(step) {
+            let result = spend_check::repeat(
+                writer,
+                budget,
+                question,
+                &seams.cancel,
+                seams.now_ms,
+                gate(),
+            )
+            .await
+            .map_err(CheckError::Read)?;
+            return exact_check_result(seams, admission, result);
+        }
+    }
     if !budget.needs_check(selection) {
+        if let Some(scope) = &linked {
+            linked::wait_for_step(writer, seams, scope, budget).await?;
+        }
         return Ok(None);
     }
     let routed = route.fallback_target();
@@ -514,10 +551,27 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         }
         return Ok(None);
     }
+    let granted =
+        if step == 1 && linked.is_none() && routed.is_none() && budget.writes_spend_checks() {
+            routed_first_step::price(writer, seams, admission, budget, selection, opts).await?
+        } else {
+            routed_first_step::Price::Full
+        };
+    if matches!(granted, routed_first_step::Price::Covered) {
+        return exact_check_result(seams, admission, super::spend_check::ResultOfCheck::Ready);
+    }
     // Keep the original counts for a wake: the two possible models do not
     // necessarily treat a cached prompt alike.
-    let usage = step_usage(seams.provider, run_state(writer).last_step_usage, opts)
-        .map_err(CheckError::Request)?;
+    let usage = if let routed_first_step::Price::Extend { input_tokens, .. } = granted {
+        Usage {
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_estimate(seams.provider, opts)),
+            ..Usage::default()
+        }
+    } else {
+        step_usage(seams.provider, run_state(writer).last_step_usage, opts)
+            .map_err(CheckError::Request)?
+    };
     let unseen = priced.is_fallback
         && matches!(
             round_fallback(writer).map_err(CheckError::Read)?,
@@ -527,7 +581,7 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     // A restart can cover an earlier spending pause even after approval, but
     // before dispatch. It is still a repeat, not a fresh step. Restore the
     // original pause if we cannot price or confirm that question now.
-    if budget.needs_pause_read(step) {
+    if linked.is_none() && budget.needs_pause_read(step) {
         if let Some(SavedQuestion {
             pause: saved,
             step_id,
@@ -581,9 +635,55 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
             Err(CheckError::Request(priced.unavailable()))
         };
     };
-    let nanos = cost.nanos;
+    let nanos = match granted {
+        routed_first_step::Price::Extend { covered_nanos, .. } if cost.complete => {
+            let remaining = cost.nanos.saturating_sub(covered_nanos);
+            if remaining == 0 {
+                return exact_check_result(
+                    seams,
+                    admission,
+                    super::spend_check::ResultOfCheck::Ready,
+                );
+            }
+            remaining
+        }
+        _ => cost.nanos,
+    };
     let unpriced = nanos == 0 && !cost.complete;
     let asked_at = (seams.now_ms)();
+    if budget.writes_spend_checks() && !run_state(writer).seeded {
+        // A running fallback can end before this step is dispatched. Reserve enough for either
+        // frozen target now; the wake repeats this amount rather than pricing the route again.
+        let estimate = if priced.is_fallback {
+            Priced::own(admission)
+                .quote(budget, usage, false)
+                .filter(|own| cost.complete && own.complete)
+                .map(|own| own.nanos.max(nanos))
+        } else {
+            cost.complete.then_some(nanos)
+        };
+        let result = spend_check::first(
+            writer,
+            budget,
+            spend_check::NewQuestion {
+                run_id: &admission.run_id,
+                step,
+                credential,
+                estimate,
+                ordinary_model: routed.is_none(),
+                started: asked_at,
+                scope: admission.send.scope.as_ref(),
+                cancel: &seams.cancel,
+            },
+            gate(),
+        )
+        .await
+        .map_err(CheckError::Read)?;
+        return exact_check_result(seams, admission, result);
+    }
+    if linked.is_some() {
+        return Err(CheckError::Request(linked::unconfirmed()));
+    }
     match budget
         .check(
             admission.send.scope.as_ref(),
@@ -597,6 +697,34 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     {
         Ok(answer) => Ok(answer.map(|limit| Box::new(spend_pause(seams, admission, limit, None)))),
         Err(error) => dispatch_blocked(error, &admission.run_id, asked_at),
+    }
+}
+
+fn exact_check_result<P, T>(
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    result: super::spend_check::ResultOfCheck,
+) -> Result<Option<Box<Pause>>, CheckError> {
+    use super::spend_check::ResultOfCheck;
+    match result {
+        ResultOfCheck::Ready if seams.stop.is_cancelled() || seams.is_accepting_drain() => {
+            let Record::Pause(pause) = super::restart_pause(&admission.run_id, (seams.now_ms)())
+            else {
+                unreachable!("restart writes a pause");
+            };
+            Ok(Some(Box::new(pause)))
+        }
+        ResultOfCheck::Ready => Ok(None),
+        ResultOfCheck::Waiting(since) => {
+            dispatch_blocked(DispatchBlocked::AwaitingVerdict, &admission.run_id, since)
+        }
+        ResultOfCheck::Limit(limit, _) => {
+            learn_latest(seams, &limit);
+            Ok(Some(Box::new(spend_pause(seams, admission, limit, None))))
+        }
+        ResultOfCheck::Ended(error, causes) => Err(CheckError::ExactEnded(error, causes)),
+        ResultOfCheck::PayerRefused(error) => Err(CheckError::Request(error)),
+        ResultOfCheck::PayerWaitInterrupted => Err(CheckError::PayerWaitInterrupted),
     }
 }
 
@@ -670,11 +798,13 @@ async fn recorded_question<W: Writer>(
 
 pub(super) enum Wake<P> {
     Waiting,
+    PayerWaitInterrupted,
     Replaced(Box<Pause>),
     Ready(Option<Box<Move<P>>>),
     RoutingAdmitted,
     /// The run ends with this error instead of waiting on.
     Ended(Box<ProviderError>),
+    ExactEnded(Box<ProviderError>, Option<Value>),
 }
 
 /// The fallback the running refusal round goes to, if there is one, and whether the round has
@@ -700,11 +830,21 @@ pub(super) fn continuation_wall<P, T>(
 }
 
 pub(super) async fn wake<W: Writer, P: Provider, T>(
-    writer: &W,
+    writer: &mut W,
     parts: &dyn Parts,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
 ) -> Result<Wake<P>, LoopError> {
+    let linked = match linked::linked_scope(writer, seams) {
+        Ok(linked) => linked,
+        Err(error) => return Ok(Wake::Ended(error)),
+    };
+    if let Some(wake) = wake_exact(writer, seams, admission, linked.as_ref()).await? {
+        return Ok(wake);
+    }
+    if linked.is_some() {
+        return Ok(Wake::Ended(linked::unconfirmed()));
+    }
     let Some(accounts) = seams
         .account_continue
         .filter(|accounts| accounts.recheck_spend_limit())
@@ -1014,4 +1154,133 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
         }
     };
     Ok(result)
+}
+
+async fn wake_exact<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    linked: Option<&broca_protocol::SessionScope>,
+) -> Result<Option<Wake<P>>, LoopError> {
+    use super::spend_check::{self, ResultOfCheck};
+    let Some(budget) = spend_check::budget(seams) else {
+        return Ok(None);
+    };
+    let gate = || linked.map(|scope| spend_check::Gate::new(scope, seams, budget));
+    let run = run_state(writer);
+    if let Some(start) = run.start.as_ref() {
+        budget.started_with(start);
+    }
+    let paused = run.paused;
+    let saved = spend_check::saved(writer, seams, admission);
+    if paused == Some(PauseReason::SpendLimit) {
+        let is_saved = saved.is_some();
+        let Some(question) = saved.or_else(|| budget.exact_limit_question()) else {
+            return Ok(None);
+        };
+        let Some((_, pause)) = writer.newest_pause(&admission.run_id).await? else {
+            return Ok(Some(Wake::Waiting));
+        };
+        let Some(limit) = pause.spend_limit.as_deref().filter(|limit| {
+            limit.question == SpendLimitQuestion::BudgetOwner
+                && (limit.request_id == question.wire_request_id()
+                    || (linked.is_some() && limit.request_id == question.placement_id()))
+        }) else {
+            return Ok(None);
+        };
+        if seams.pause_for_auth_at_start.is_some()
+            || seams.is_accepting_drain()
+            || seams.stop.is_cancelled()
+        {
+            return Ok(Some(Wake::Waiting));
+        }
+        let result = spend_check::repeat_limit(
+            writer,
+            budget,
+            question,
+            is_saved,
+            limit,
+            &seams.cancel,
+            gate(),
+        )
+        .await?;
+        return Ok(Some(match result {
+            ResultOfCheck::Ready => Wake::Ready(None),
+            ResultOfCheck::Ended(error, causes) => Wake::ExactEnded(error, causes),
+            ResultOfCheck::PayerRefused(error) => Wake::Ended(error),
+            ResultOfCheck::PayerWaitInterrupted => Wake::PayerWaitInterrupted,
+            ResultOfCheck::Limit(next, _)
+                if next.request_id != limit.request_id
+                    || (next.detail.card_id.is_some()
+                        && next.detail.card_id != limit.detail.card_id) =>
+            {
+                learn_latest(seams, &next);
+                Wake::Replaced(replacement(seams, admission, next, pause.ts_ms))
+            }
+            ResultOfCheck::Limit(next, _) => {
+                learn_latest(seams, &next);
+                Wake::Waiting
+            }
+            ResultOfCheck::Waiting(_) => Wake::Waiting,
+        }));
+    }
+    let Some(question) = saved else {
+        if paused == Some(PauseReason::SpendCheck) {
+            let refrozen = run
+                .step_spend_question()
+                .zip(run.refrozen_auth.as_ref())
+                .and_then(|(old, auth)| {
+                    serde_json::from_value::<broca_records::record::AuthSelection>(auth.clone())
+                        .ok()
+                        .map(|auth| (old, auth))
+                })
+                .is_some_and(|(old, auth)| {
+                    old.credential_id()
+                        != auth
+                            .resolved_credential_id
+                            .as_deref()
+                            .unwrap_or(&auth.credential_id)
+                });
+            // A changed credential in the refrozen authorization starts a new question.
+            return Ok(Some(if refrozen {
+                Wake::Ready(None)
+            } else if linked.is_some() {
+                Wake::Ended(linked::unconfirmed())
+            } else {
+                Wake::Waiting
+            }));
+        }
+        return Ok(None);
+    };
+    let was_paused = paused == Some(PauseReason::SpendCheck);
+    let result = if seams.pause_for_auth_at_start.is_some()
+        || seams.is_accepting_drain()
+        || seams.stop.is_cancelled()
+    {
+        ResultOfCheck::Waiting(question.started_at_ms())
+    } else {
+        spend_check::repeat(
+            writer,
+            budget,
+            question,
+            &seams.cancel,
+            seams.now_ms,
+            gate(),
+        )
+        .await?
+    };
+    Ok(Some(match result {
+        ResultOfCheck::Ready => Wake::Ready(None),
+        ResultOfCheck::Waiting(_) if was_paused => Wake::Waiting,
+        ResultOfCheck::Waiting(since) => {
+            Wake::Replaced(spend_check::pause(&admission.run_id, since))
+        }
+        ResultOfCheck::Limit(limit, since) => {
+            learn_latest(seams, &limit);
+            Wake::Replaced(replacement(seams, admission, limit, Some(since)))
+        }
+        ResultOfCheck::Ended(error, causes) => Wake::ExactEnded(error, causes),
+        ResultOfCheck::PayerRefused(error) => Wake::Ended(error),
+        ResultOfCheck::PayerWaitInterrupted => Wake::PayerWaitInterrupted,
+    }))
 }

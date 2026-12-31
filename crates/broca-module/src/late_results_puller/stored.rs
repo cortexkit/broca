@@ -142,6 +142,12 @@ async fn rebuild_chat(
     chat: &StoredChat,
 ) -> Result<Option<Vec<LateResultRegistration>>, String> {
     let backend = LocalBackend::for_state_root(chat.class.store_root(state_root), state_root);
+    if backend
+        .restore_key_absent(&chat.address)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(Some(Vec::new()));
+    }
     let Some((head, _)) = backend
         .read_stored_head(&chat.address)
         .map_err(|error| format!("{error:?}"))?
@@ -438,6 +444,7 @@ struct Call<'a> {
     /// after a failed write. The session's writer then has to confirm it.
     unconfirmed_close: bool,
     terminal: bool,
+    terminal_unknown: bool,
     batch_committed: bool,
     run_ended: bool,
     closing: bool,
@@ -503,6 +510,9 @@ impl LatestRun {
 /// the run that made the oldest of the calls on (see [`records_of_calls`]).
 pub struct HeldCallRecords {
     records: Vec<(u64, Record)>,
+    /// The scope that each run of the calls started under. A run's start holds the whole request
+    /// setup, so nothing else of it is kept.
+    run_scopes: Vec<(String, broca_protocol::SessionScope)>,
     run: Option<LatestRun>,
     /// The keys that belong to an earlier session at this triple (see [`held_call_records`]): that
     /// session was deleted, so nothing of theirs can be delivered any more.
@@ -510,6 +520,11 @@ pub struct HeldCallRecords {
     confirmed_through: u64,
     /// Whether the session is frozen for a move to another harness.
     frozen: bool,
+    session_hold_on: bool,
+    replaced_namespace: Option<(
+        broca_session_store::codec::Id128,
+        broca_session_store::codec::Id128,
+    )>,
 }
 
 impl std::fmt::Debug for HeldCallRecords {
@@ -529,10 +544,13 @@ impl HeldCallRecords {
     fn of_calls(records: Vec<(u64, Record)>, foreign: Vec<String>) -> Self {
         Self {
             records,
+            run_scopes: Vec::new(),
             run: None,
             foreign,
             confirmed_through: u64::MAX,
             frozen: false,
+            session_hold_on: false,
+            replaced_namespace: None,
         }
     }
 
@@ -551,6 +569,13 @@ impl HeldCallRecords {
                 .records
                 .iter()
                 .map(|(_, record)| record.heap_bytes())
+                .sum::<usize>()
+            + self.run_scopes.capacity()
+                * std::mem::size_of::<(String, broca_protocol::SessionScope)>()
+            + self
+                .run_scopes
+                .iter()
+                .map(|(run, scope)| run.capacity() + scope.scope_ref.capacity())
                 .sum::<usize>()
             + self.run.as_ref().map_or(0, |run| run.run_id.capacity())
             + self.foreign.heap_bytes()
@@ -593,12 +618,19 @@ pub async fn held_call_records<B: SessionBackend>(
     records.reverse();
     let frozen = session.operations.harness_freeze.is_some();
     let run = session.operations.run.as_ref();
+    let run_scopes = run_scopes(&records, call_keys);
     Ok(HeldCallRecords {
         records: records_of_calls(records, call_keys),
+        run_scopes,
         run: run.map(|run| LatestRun::of(run, frozen)),
         foreign,
         confirmed_through: u64::MAX,
         frozen,
+        session_hold_on: session
+            .operations
+            .session_hold()
+            .is_some_and(|hold| hold.on),
+        replaced_namespace: session.head().replaced_call_namespace(),
     })
 }
 
@@ -622,20 +654,57 @@ pub(crate) async fn held_call_records_replayed<B: SessionBackend>(
         }
     }
     let confirmed_through = ledger.confirmed_through();
+    let replaced_namespace = ledger.replaced_call_namespace();
     let frozen = ledger.harness_frozen();
+    let session_hold_on = ledger.session_hold_on();
     let run = ledger.take_run();
     let mut records = match held_call_stop(call_keys, &foreign) {
         Some(stop) => ledger.ledger_tail_until(stop).await?,
         None => Vec::new(),
     };
     records.reverse();
+    let run_scopes = run_scopes(&records, call_keys);
     Ok(HeldCallRecords {
         records: records_of_calls(records, call_keys),
+        run_scopes,
         run: run.map(|run| LatestRun::of(&run, frozen)),
         foreign,
         confirmed_through,
         frozen,
+        session_hold_on,
+        replaced_namespace,
     })
+}
+
+/// The scopes that the runs of the calls `call_keys` started under, by run id.
+fn run_scopes(
+    records: &[(u64, Record)],
+    call_keys: &[String],
+) -> Vec<(String, broca_protocol::SessionScope)> {
+    let runs: HashSet<&str> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::ToolIntent(intent)
+                if intent
+                    .call_key
+                    .as_ref()
+                    .is_some_and(|key| call_keys.contains(key)) =>
+            {
+                Some(intent.run_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunStart(start) if runs.contains(start.run_id.as_str()) => {
+                let scope = serde_json::from_value(start.scope.clone()?).ok()?;
+                Some((start.run_id.clone(), scope))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Of `records`, those that say what became of the calls `call_keys`, without what they carry for
@@ -729,10 +798,11 @@ fn held_call_stop<'a>(
     })
 }
 
-/// A saved result without its output, which nothing that decides about its call reads.
+/// A saved result without output or media pointers, which intake and withdrawal decisions don't read.
 pub(crate) fn without_output(saved: Arc<HarnessHeldResult>) -> Record {
     let mut saved = Arc::unwrap_or_clone(saved);
     saved.result.output = ToolOutput::Text { text: "".into() };
+    saved.media.clear();
     Record::HarnessHeldResult(Arc::new(saved))
 }
 
@@ -756,6 +826,7 @@ pub(crate) fn withdrawal_record(mut record: Record) -> Option<Record> {
             queued.receipt = None;
         }
         Record::ToolHeld(_) | Record::BatchEnd(_) | Record::RunStart(_) | Record::RunEnd(_) => {}
+        Record::CancelRequest(_) => {}
         _ => return None,
     }
     Some(record)
@@ -879,6 +950,7 @@ impl StoredLineage {
             saved_event: None,
             unconfirmed_close: false,
             terminal: false,
+            terminal_unknown: false,
             batch_committed: false,
             run_ended: false,
             closing: false,
@@ -910,6 +982,7 @@ impl StoredLineage {
                         && outcome.tool_call_id == intent.tool_call_id
                     {
                         call.terminal = true;
+                        call.terminal_unknown = outcome.outcome == CallOutcome::Unknown;
                         call.unconfirmed_close |= held.is_some() && seq > confirmed_through;
                         call.yielded_by = outcome.yielded_by.as_deref();
                         call.finished_at_ms = outcome.finished_at_ms;
@@ -951,6 +1024,20 @@ impl StoredLineage {
         Some(call)
     }
 
+    /// Before registrations distinguished dispatch from recovery, only a registration
+    /// identical to its own run's frozen scope could be missing the dispatch epoch.
+    /// A later epoch than the run's already proves the call followed a newer route.
+    pub(super) fn has_run_scope(&self, key: &str, scope: &broca_protocol::SessionScope) -> bool {
+        let Self::Readable(held) = self else {
+            return false;
+        };
+        self.call(key).is_some_and(|call| {
+            held.run_scopes
+                .iter()
+                .any(|(run, frozen)| *run == call.intent.run_id && frozen == scope)
+        })
+    }
+
     pub(super) fn held_call_id(&self, key: &str) -> Option<ToolCallId> {
         self.call(key)?.held.map(|held| held.tool_call_id.clone())
     }
@@ -976,9 +1063,14 @@ impl StoredLineage {
         })
     }
 
-    /// Whether the session is frozen and its run stays where it is until the freeze is lifted.
-    pub(super) fn kept_by_freeze(&self) -> bool {
-        matches!(self, Self::Readable(held) if held.run.as_ref().is_some_and(|run| run.kept))
+    /// Sleep lets a frozen run save files. An answer already present in the log must go through
+    /// confirmation even if the freeze is now the only gate and the save still needs a sync.
+    pub(super) fn still_defers_files(&self, key: &str) -> bool {
+        matches!(self, Self::Readable(held)
+            if !held.session_hold_on && held.run.as_ref().is_some_and(|run| run.kept))
+            && self
+                .call(key)
+                .is_some_and(|call| call.saved_event.is_none())
     }
 
     pub(super) fn needs_intake(&self, key: &str) -> bool {
@@ -1000,17 +1092,14 @@ impl StoredLineage {
             .is_some_and(|call| call.terminal && call.held.is_none() && call.yielded_by.is_none())
     }
 
-    /// Whether no withdrawal can ever be owed for the call: its provider answered it, or no
-    /// provider ever held it. A held call the run closed itself (a cancel or stop wrote its
-    /// terminal), or one left unfinished when its run ended, may be owed one, since a closed
-    /// hold is withdrawn, so its watch stays for withdrawal to settle. A hold closed because the
-    /// run's scope ended needs no watch: by then its outbox row says that it is owed one. A
-    /// deleted session's call was withdrawn, if it was owed, before the session went.
+    /// Keep a watch for a closed hold or a call without a known final result. A person's Stop
+    /// can owe a withdrawal even when the runner wrote a synthetic unknown outcome instead of
+    /// recording a provider hold. The withdrawal sweep checks the cancel before retiring these.
     pub(super) fn withdrawal_never_owed(&self, key: &str) -> bool {
         self.foreign(key)
             || self
                 .call(key)
-                .is_some_and(|call| call.held.is_none() || (call.terminal && !call.held_closed))
+                .is_some_and(|call| call.terminal && !call.terminal_unknown && !call.held_closed)
     }
 
     pub(super) fn retirement_reason(&self, key: &str) -> Option<&'static str> {
@@ -1050,6 +1139,12 @@ impl StoredLineage {
             return settled_without_delivery(module, entry, "session_deleted");
         }
         let Some(call) = self.call(&entry.call_key) else {
+            if held
+                .replaced_namespace
+                .is_some_and(|namespace| displaced_key(&entry.call_key, namespace))
+            {
+                return settled_without_delivery(module, entry, "history_replaced");
+            }
             return Classified::Blocked("intent_missing".into());
         };
         if call.saved_event.is_some()
@@ -1100,7 +1195,7 @@ impl StoredLineage {
             return settled_without_delivery(module, entry, "dispatched_elsewhere");
         }
         let Some(held) = call.held else {
-            return if row.state == RegistrationState::Registered {
+            return if row.state != RegistrationState::Settled {
                 Classified::Pending
             } else {
                 settled_without_delivery(module, entry, "not_held")
@@ -1148,6 +1243,33 @@ impl StoredLineage {
             Some(_) => Classified::Delivered,
             None => Classified::Blocked("episode_unsettled".into()),
         }
+    }
+}
+
+fn displaced_key(
+    key: &str,
+    (session, version): (
+        broca_session_store::codec::Id128,
+        broca_session_store::codec::Id128,
+    ),
+) -> bool {
+    use broca_session_store::codec::hex;
+    let Some(tail) = key
+        .strip_prefix(&hex(&session.0))
+        .and_then(|key| key.strip_prefix(':'))
+    else {
+        return false;
+    };
+    // Recorded keys (including those of earlier writers) were looked up first. Only recognize an
+    // absent key as displaced if this writer could not have minted it; foreign keys are opaque.
+    match tail.split_once('.') {
+        None => tail.parse::<u64>().is_ok(),
+        Some((prefix, seq)) => prefix.strip_prefix('g').is_some_and(|generation| {
+            generation.len() == 16
+                && generation.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && generation != &hex(&version.0)[..16]
+                && seq.parse::<u64>().is_ok()
+        }),
     }
 }
 

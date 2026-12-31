@@ -1,7 +1,7 @@
 use super::*;
 use crate::adopt::{self, AdoptError};
 use crate::serve::ServeError;
-use broca_records::{record::PlanManifest, session_storage::StorageClass};
+use broca_records::session_storage::StorageClass;
 use cortexkit_role_llm_runner::adopt::{AdoptReply, AdoptRequest};
 
 impl LineageRegistry {
@@ -10,7 +10,7 @@ impl LineageRegistry {
         key: &LineageKey,
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
-    ) -> Result<Option<broca_protocol::SessionScope>, AdoptError> {
+    ) -> Result<Option<adopt::Opening<broca_protocol::SessionScope>>, AdoptError> {
         self.check_move(key, true).map_err(ServeError::from)?;
         let checks = self
             .durable_ownership_checks(key)
@@ -24,7 +24,13 @@ impl LineageRegistry {
                 .await
                 .map_err(ServeError::Transient)?;
         }
-        adopt::scope_for_open(&ownership, principal, scope, recorded)
+        adopt::scope_for_open(
+            &ownership,
+            principal,
+            scope,
+            recorded,
+            checks.pending_import,
+        )
     }
 
     pub(crate) async fn route_adopt(
@@ -33,7 +39,7 @@ impl LineageRegistry {
         principal: Option<broca_protocol::BindPrincipal>,
         scope: broca_protocol::SendScope,
         request: AdoptRequest,
-        opening: Option<Arc<PlanManifest>>,
+        opening: Option<adopt::OpeningPlan>,
         output_refs: bool,
     ) -> Result<AdoptReply, AdoptError> {
         use crate::actor::LineageCmd;
@@ -41,14 +47,17 @@ impl LineageRegistry {
         self.check_expired(key, None)
             .await
             .map_err(ServeError::from)?;
-        let creation = opening.is_some().then(|| {
-            StoreCreation::Placed(
-                request
-                    .retention_policy
-                    .as_ref()
-                    .map_or(StorageClass::Ordinary, crate::retention::policy::class_for),
-            )
-        });
+        let creation = opening
+            .as_ref()
+            .is_some_and(|p| p.import_generation.is_none())
+            .then(|| {
+                StoreCreation::Placed(
+                    request
+                        .retention_policy
+                        .as_ref()
+                        .map_or(StorageClass::Ordinary, crate::retention::policy::class_for),
+                )
+            });
         loop {
             if creation.is_none() && self.store_holding(key).map_err(ServeError::from)?.is_none() {
                 return Err(

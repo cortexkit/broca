@@ -176,7 +176,11 @@ pub enum AccountWaitRefusal {
 
 impl From<BackendError> for SessionError {
     fn from(error: BackendError) -> Self {
-        Self::Backend(error)
+        if error.restore_key_absent() {
+            Self::Head(HeadError::NoKey)
+        } else {
+            Self::Backend(error)
+        }
     }
 }
 
@@ -255,7 +259,12 @@ impl Folds {
         // Interned before the fold and the kept records share it.
         self.interner.record(&mut record);
         self.window.note(seq, &record);
-        self.reply_fallbacks.note(seq, &record);
+        if seq > self.covers_through {
+            self.reply_fallbacks
+                .note_in_fold(seq, &record, &self.operations);
+        } else {
+            self.reply_fallbacks.note(seq, &record);
+        }
         // The media fold reads each record against the folds as they stand before it.
         self.media
             .note(seq, &record, &self.conversation, &self.operations);
@@ -413,6 +422,7 @@ impl<'a> LogReplay<'a> {
                 self.per_run,
             ),
         };
+        folds.conversation.replay_model_boundaries(u64::MAX);
         drop_finished_repetition(&mut folds.conversation, &folds.operations);
         if let Some(len) =
             crate::log::first_frame_len(self.bytes).and_then(std::num::NonZeroU32::new)
@@ -470,6 +480,7 @@ fn apply_checked(
             conversation
                 .apply_at(Some(seq), record)
                 .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
+            operations.observe_model_answer(record);
             crate::placement::raise_tag_high(conversation, operations, record);
             Ok(())
         }
@@ -477,6 +488,7 @@ fn apply_checked(
             operations
                 .apply_at(Some(seq), record)
                 .map_err(operations_fold_error)?;
+            conversation.apply_model_boundary_at(seq, record);
             conversation.enrolled(operations.enrolled_through());
             if matches!(record, Record::RunEnd(_)) {
                 drop_finished_repetition(conversation, operations);
@@ -1183,6 +1195,37 @@ impl<B: SessionBackend> Session<B> {
         Self::loaded_view(Self::read(backend, addr, triple, deployment, None, false).await?)
     }
 
+    /// Read the private outgoing send evidence of a finished move or archive during restore.
+    /// This does not open the chat for serving and cannot append or repair a record.
+    pub async fn view_closed_for_restore(
+        backend: B,
+        addr: SessionAddr,
+        triple: &SessionTriple,
+        deployment: &DeploymentKey,
+    ) -> Result<SessionView<B>, SessionError> {
+        let (stored, version) = backend
+            .read_head(&addr)
+            .await?
+            .ok_or(SessionError::Missing)?;
+        let (head, key) = head::open(&stored, deployment).map_err(SessionError::Head)?;
+        if &head.triple != triple {
+            return Err(SessionError::TripleMismatch);
+        }
+        if !matches!(head.residence, Residence::Moved(_) | Residence::Archived(_)) {
+            return Err(SessionError::Moved);
+        }
+        Self::loaded_view(
+            Box::pin(Self::read_under(
+                backend,
+                addr,
+                (head, key, version),
+                None,
+                false,
+            ))
+            .await?,
+        )
+    }
+
     /// Where the session at `addr` stands now (see [`Position`]), read from its head and its open
     /// log's length, without reading the log: what [`Session::view_at`] would load. `None` for a
     /// session that has no head or whose creation never committed.
@@ -1542,6 +1585,11 @@ impl<B: SessionBackend> Session<B> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
+        let model_change = self
+            .operations
+            .check_model_changes(records)
+            .map_err(|why| SessionError::Fold(why.to_owned()))?;
+        let barrier = barrier || model_change;
         let step_spend = self.check_step_spend_append(source, records, barrier)?;
         let answer_check = self
             .preflight_answer_check(records)
@@ -1632,11 +1680,13 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::CATALOG_TRUST_FEATURE)
                 .await?;
         }
-        // A build that can't read the freeze would run what the freeze holds back.
-        if records
-            .iter()
-            .any(|record| matches!(record, Record::HarnessFrozen(_)))
-        {
+        // The freeze and the saved answer both need a reader that understands held results.
+        if records.iter().any(|record| {
+            matches!(
+                record,
+                Record::HarnessFrozen(_) | Record::HarnessHeldResult(_)
+            )
+        }) {
             self.require_record_feature(broca_records::floor::HARNESS_FREEZE_FEATURE)
                 .await?;
         }
@@ -1678,7 +1728,11 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::REPLY_CLEANING_FEATURE)
                 .await?;
         }
-        self.fence_session_hold_records(holds).await?;
+        self.fence_session_hold_records(holds, records).await?;
+        if model_change {
+            self.require_record_feature(broca_records::floor::MODEL_CHANGE_FEATURE)
+                .await?;
+        }
         self.fence_account_wait_records(account_waits).await?;
         self.fence_queue_records(queue_features).await?;
         self.fence_billing_binding(billing_binding).await?;
@@ -1712,7 +1766,8 @@ impl<B: SessionBackend> Session<B> {
         for (position, record) in records_held().enumerate() {
             check_announced_mid(&self.conversation, &self.operations, record)
                 .map_err(SessionError::Fold)?;
-            self.reply_fallbacks.note(first + position as u64, record);
+            self.reply_fallbacks
+                .note_in_fold(first + position as u64, record, &self.operations);
             self.media.fold.apply(
                 first + position as u64,
                 record,
@@ -2200,8 +2255,8 @@ pub use stored::{replay_start, LogFrom, StoredRecords};
 pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger, WholeLedger};
 mod part;
 pub use part::{
-    readable_features, CallLookup, NoPartRef, NumberLookup, NumberedBlock, PageDirection,
-    PartError, PartMedia, PartRef, PartSession, PartThrough, SealedPart,
+    format_number, readable_features, CallLookup, NoPartRef, NumberLookup, NumberedBlock,
+    PageDirection, PartError, PartMedia, PartRef, PartSession, PartThrough, SealedPart,
 };
 mod cold;
 pub use cold::Cold;

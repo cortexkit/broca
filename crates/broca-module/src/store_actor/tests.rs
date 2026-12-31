@@ -131,6 +131,8 @@ type DraftShape = Arc<
 /// What a gated provider keeps of the call waiting at its gate (see [`Gated::hold`]).
 #[derive(Default)]
 pub(super) struct Hold {
+    /// Marks the gated call as started at the transport, not waiting before dispatch.
+    pub(super) begin_attempt: bool,
     /// Notified when a call reaches the gate, holding its request's bytes.
     pub(super) reached: Notify,
     /// The bytes of the request waiting, while it waits.
@@ -355,6 +357,10 @@ impl broca_core::provider::Provider for Gated {
         deadline: Option<tokio::time::Instant>,
         seal: broca_core::ShutdownSeal,
     ) -> mpsc::Receiver<NormalizedEvent> {
+        let started = self.hold.as_ref().is_some_and(|hold| hold.begin_attempt);
+        if started {
+            assert!(seal.begin_attempt(), "the transport can start its attempt");
+        }
         if self.notes_sends {
             let body = broca_core::provider::Provider::render_request(self, &opts);
             seal.note_sent(
@@ -369,10 +375,14 @@ impl broca_core::provider::Provider for Gated {
                 None,
             );
         }
-        broca_core::provider::Provider::step_with_shared_cancel(
+        let events = broca_core::provider::Provider::step_with_shared_cancel(
             self, step_id, opts, cancel, deadline,
         )
-        .await
+        .await;
+        if started {
+            seal.end_attempt();
+        }
+        events
     }
 }
 

@@ -1307,6 +1307,7 @@ async fn a_message_that_waited_in_a_damaged_chat_is_of_unknown_delivery() {
                 submission_id,
                 outcome,
                 reason,
+                ..
             } = error
             else {
                 unreachable!("only an ended send is of unknown delivery");

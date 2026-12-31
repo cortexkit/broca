@@ -14,6 +14,7 @@ use crate::state_root_lock::{self, StateRootLock, StateRootLockError};
 
 pub mod candidate;
 mod checks;
+mod closed;
 pub mod command;
 mod diagnosis;
 pub mod evidence;
@@ -32,9 +33,10 @@ mod undo;
 #[cfg(test)]
 mod transaction_tests;
 
-pub use checks::{
-    check_locked_typed, inspect_chat_matches, ChatMatch, ChatMatchInspection, IndexScope,
-};
+pub(crate) use checks::here_since;
+pub use checks::{check_locked_typed, IndexScope};
+#[cfg(test)]
+use checks::{inspect_chat_matches, ChatMatch, ChatMatchInspection};
 #[doc(hidden)]
 pub use diagnosis::{doctor_kept_returns, doctor_marker, doctor_restore, DoctorMarker};
 pub use keeping::sweep_exchanges;
@@ -47,6 +49,9 @@ pub enum CheckError {
 }
 
 pub type CheckResult<T> = Result<T, CheckError>;
+
+// Advertise the query only in a release whose release-manifest.json also declares restore.
+pub(crate) const RESTORE_DECLARED: bool = false;
 
 const ADDRESS_IN_USE: &str = "chat_address_in_use";
 const CHAT_MOVED_SINCE: &str = "chat_moved_since";
@@ -105,12 +110,18 @@ impl From<CheckError> for Refusal {
 pub struct Checked {
     _lock: StateRootLock,
     pub addresses: Vec<SessionAddr>,
+    kept: Vec<SessionAddr>,
+    replaced: Vec<SessionAddr>,
+    reserved: Vec<SessionAddr>,
 }
 
 /// Addresses verified at first start. The set does not hold or reserve the state-root lock.
 #[derive(Debug)]
 pub struct CheckedSet {
     addresses: Vec<SessionAddr>,
+    kept: Vec<SessionAddr>,
+    replaced: Vec<SessionAddr>,
+    reserved: Vec<SessionAddr>,
     keys: KeyRequirements,
 }
 
@@ -120,6 +131,31 @@ pub type KeyRequirements = std::collections::BTreeSet<Vec<u16>>;
 impl CheckedSet {
     pub fn addresses(&self) -> &[SessionAddr] {
         &self.addresses
+    }
+
+    fn installed(&self) -> impl Iterator<Item = &SessionAddr> {
+        self.addresses
+            .iter()
+            .filter(|addr| self.kept.binary_search(addr).is_err())
+    }
+
+    fn matches(&self, binding: &evidence::TransactionBinding) -> bool {
+        self.addresses == binding.addresses
+            && self.kept == binding.kept
+            && self.replaced == binding.replaced
+            && self.reserved == binding.reserved
+    }
+}
+
+impl Checked {
+    fn new(lock: StateRootLock, set: CheckedSet) -> Self {
+        Self {
+            _lock: lock,
+            addresses: set.addresses,
+            kept: set.kept,
+            replaced: set.replaced,
+            reserved: set.reserved,
+        }
     }
 }
 
@@ -139,15 +175,21 @@ pub fn check(state: &Path, entry: &Path, format: Option<u64>) -> Result<Checked,
 /// Check a verified entry against an unmarked state root without opening a store writer.
 /// Acquiring the lock may create its file and the state root.
 pub fn check_typed(state: &Path, entry: &Path, format: Option<u64>) -> CheckResult<Checked> {
+    check_entry_typed(state, entry, format, None)
+}
+
+fn check_entry_typed(
+    state: &Path,
+    entry: &Path,
+    format: Option<u64>,
+    this_computer: Option<bool>,
+) -> CheckResult<Checked> {
     check_format(format).map_err(|error| CheckError::Refused(error.code()))?;
     checks::check_lock_path(state)?;
     let lock = acquire_transaction_lock(state)?;
     checks::check_lock_path(state)?;
-    let addresses = check_locked_typed(&lock, entry, format, IndexScope::Preview)?;
-    Ok(Checked {
-        _lock: lock,
-        addresses,
-    })
+    let set = checks::checked_set(&lock, entry, format, IndexScope::Preview, this_computer)?;
+    Ok(Checked::new(lock, set))
 }
 
 fn acquire_transaction_lock(state: &Path) -> CheckResult<StateRootLock> {
@@ -191,9 +233,27 @@ pub fn recheck_for_first_start_typed(
     scope: IndexScope<'_>,
 ) -> Result<CheckedSet, TypedRecheckError> {
     let checked =
-        checks::checked_set(lock, entry, format, scope).map_err(TypedRecheckError::Check)?;
+        checks::checked_set(lock, entry, format, scope, None).map_err(TypedRecheckError::Check)?;
     if checked.addresses() != expected {
         return Err(TypedRecheckError::AddressSetChanged);
+    }
+    Ok(checked)
+}
+
+fn recheck_placement(
+    lock: &StateRootLock,
+    staged: &place::Staged,
+    binding: &evidence::TransactionBinding,
+) -> CheckResult<CheckedSet> {
+    let checked = checks::checked_set(
+        lock,
+        &staged.entry,
+        staged.format,
+        IndexScope::MatchedRun(&binding.run),
+        Some(staged.handoff.this_computer),
+    )?;
+    if !checked.matches(binding) {
+        return Err(CheckError::Refused(codes::HERE_UNREADABLE));
     }
     Ok(checked)
 }
@@ -208,14 +268,8 @@ pub async fn prepare<E>(
     at_ms: u64,
     progress: impl FnMut(Progress) -> Result<(), E>,
 ) -> Result<Prepared, PrepareError> {
-    replacement::prepare(
-        working_root,
-        checked.addresses(),
-        deployment,
-        at_ms,
-        progress,
-    )
-    .await
+    let installed: Vec<_> = checked.installed().cloned().collect();
+    replacement::prepare(working_root, &installed, deployment, at_ms, progress).await
 }
 
 fn check_format(format: Option<u64>) -> Result<(), Refusal> {

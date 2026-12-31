@@ -43,10 +43,13 @@ impl SendStateNotice {
         Ok(format!("{event}.{sender}"))
     }
 
-    /// The bus message id: unique per change across every session, so the stream's duplicate
-    /// window drops only a true resend. A caller's send ids are unique only within a session.
-    pub fn message_id(&self) -> String {
-        format!("{}:{}:{}", self.session_ref, self.send_id, self.seq)
+    /// Two senders may choose the same key and join the same turn. Its end gives both
+    /// notices the same log position, so the sender must also be part of the bus id.
+    pub fn message_id(&self, sender: &str) -> String {
+        format!(
+            "{sender}:{}:{}:{}",
+            self.session_ref, self.send_id, self.seq
+        )
     }
 
     /// The notice's canonical bytes (RFC 8785 JSON canonicalization, as run events use),
@@ -93,7 +96,8 @@ mod tests {
             String::from_utf8(notice().to_bytes().unwrap()).unwrap(),
             r#"{"send_id":"send-1","seq":7,"session_ref":"ses_ref","state":"pending","v":1}"#
         );
-        assert_eq!(notice().message_id(), "ses_ref:send-1:7");
+        assert_eq!(notice().message_id("aft"), "aft:ses_ref:send-1:7");
+        assert_eq!(notice().message_id("sender-b"), "sender-b:ses_ref:send-1:7");
         let long = SendStateNotice {
             send_id: "x".repeat(600),
             ..notice()

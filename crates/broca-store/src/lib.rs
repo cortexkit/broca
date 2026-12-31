@@ -40,6 +40,7 @@ pub(crate) use export_index::ExportStore;
 pub(crate) use keeper_connection::KeeperOpenError;
 pub mod grants;
 pub mod session_address;
+pub mod session_folder;
 pub mod session_inventory;
 mod state_marker;
 pub use session_inventory::SessionInventory;
@@ -393,20 +394,20 @@ impl SqliteStore {
     /// An older copy lacks the chats made since it was copied and still says that it lists every
     /// chat, so it is told that it doesn't: the next census lists them. It also lacks the usage
     /// facts written since, which readers have read past already. A new fact with one of their
-    /// numbers would never be read, so the numbers go on behind them.
-    pub fn check_copy(&self, path: &Path) -> Result<bool, String> {
+    /// numbers would never be read, so the numbers go on behind them. Remembered folders may
+    /// belong to chats that have since departed, so discard that evidence before renewing.
+    pub fn check_copy(&self, path: &Path) -> Result<bool, older_copy::CopyCheckError> {
         let number = older_copy::CopyNumber::of(path);
-        let conn = lock_connection(&self.conn).map_err(|error| error.to_string())?;
-        let older = number
-            .is_older_copy(&conn)
-            .map_err(|error| error.to_string())?;
+        let mut conn = lock_connection(&self.conn)
+            .map_err(|error| older_copy::CopyCheckError::ordinary(error.to_string()))?;
+        let older = number.is_older_copy(&conn)?;
         if older {
-            session_refs::begin_again(&conn).map_err(|error| error.to_string())?;
+            session_refs::begin_again(&conn)?;
             let now_ms = broca_core::clock::epoch_millis().unwrap_or_default();
-            export_index::skip_lost_facts(&conn, now_ms.try_into().unwrap_or(i64::MAX))
-                .map_err(|error| error.to_string())?;
+            export_index::skip_lost_facts(&conn, now_ms.try_into().unwrap_or(i64::MAX))?;
+            session_folder::clear_locked(&mut conn)?;
         }
-        number.renew(&conn)?;
+        number.renew_checked(&conn)?;
         Ok(older)
     }
 

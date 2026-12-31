@@ -201,6 +201,7 @@ async fn run_with_pending_preview(
             manifest: Box::new(pending),
             refetch: Vec::new(),
             system_note: Some(NOTE.into()),
+            model_change: Default::default(),
             reply,
         })
         .is_ok());

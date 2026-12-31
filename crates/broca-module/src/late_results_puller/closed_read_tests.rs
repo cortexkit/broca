@@ -5,6 +5,71 @@ use broca_session_store::codec::hex;
 use broca_session_store::record::Moved;
 
 #[tokio::test]
+async fn displaced_held_result_is_acknowledged_without_filling_a_reused_call_number() {
+    use broca_core::tool_plane::LateResultsIntake as _;
+    use broca_session_store::codec::Id128;
+
+    let bind = session("restored-held-call");
+    let rig = Rig::new("restored-held-call", None, vec![]).await;
+    let addr = SessionAddr(broca_core::session_addr(&bind));
+    let mut writer = Session::create_after_replacement(
+        rig.runtime.class_backend(StorageClass::Ordinary),
+        addr,
+        crate::store_open::triple(&bind),
+        rig.runtime.deployment(),
+        0,
+        Id128([73; 16]),
+    )
+    .await
+    .unwrap();
+    let lineage = hex(&writer.head().session_id.0);
+    let displaced = format!("{lineage}:4");
+    let fresh = format!("{lineage}:{}.4", writer.message_id_prefix());
+    writer
+        .append(&held_records(&fresh, "tools"), true)
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+    let before = rig.records(&bind).await;
+    rig.store
+        .register_group(&[
+            registration(&displaced, "tools", &bind),
+            registration(&fresh, "tools", &bind),
+        ])
+        .await
+        .unwrap();
+
+    let _puller = rig.puller("tools");
+    rig.feed.replies(vec![reply(
+        vec![entry(kinds::RESULT, &displaced, "old-answer")],
+        1,
+        false,
+    )]);
+    rig.intake.tick("tools").await.unwrap();
+    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+    assert_eq!(
+        rig.feed
+            .acks()
+            .iter()
+            .map(|cursor| cursor.seq)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(rig.records(&bind).await, before);
+
+    rig.feed.replies(vec![reply(
+        vec![entry(kinds::RESULT, &fresh, "new-answer")],
+        2,
+        false,
+    )]);
+    rig.intake.tick("tools").await.unwrap();
+    assert_eq!(
+        *rig.delivery.delivered.lock().unwrap(),
+        [(fresh, "new-answer".to_owned())]
+    );
+}
+
+#[tokio::test]
 async fn the_pinned_held_call_read_classifies_like_a_session_view() {
     let rig = Rig::new("held-intake-pinned-equality", None, vec![]).await;
     let class = StorageClass::Ordinary;

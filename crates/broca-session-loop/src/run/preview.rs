@@ -112,6 +112,8 @@ pub struct HistoryRequestConfig<'a> {
     pub run_id: &'a str,
     pub step_id: u64,
     pub render_config: &'a Value,
+    /// The attempt's ledger position when the run's model settings can have changed.
+    pub settings_seq: Option<u64>,
 }
 
 impl<'a> From<&'a broca_core::RecordedRequest> for HistoryRequestConfig<'a> {
@@ -120,6 +122,7 @@ impl<'a> From<&'a broca_core::RecordedRequest> for HistoryRequestConfig<'a> {
             run_id: &request.run_id.0,
             step_id: request.step_id.0,
             render_config: &request.config.frozen_render_config,
+            settings_seq: None,
         }
     }
 }
@@ -286,19 +289,24 @@ async fn base_request<W: Writer>(
     let mut admission = if let RoutePreview::History(previous) = route {
         let run_id = previous.run_id;
         let step = previous.step_id;
-        let start = writer
-            .run_start(run_id)
-            .await?
-            .ok_or(LoopError::Unsupported(
-                "the previously sent run has no start",
-            ))?;
-        let mut admission = admission_of_start(&start, parts)?;
+        let mut admission = if let Some(seq) = previous.settings_seq {
+            let run = start_config::run_at_position(writer, run_id, seq).await?;
+            frozen_admission(&run, parts)?
+        } else {
+            let start = writer
+                .run_start(run_id)
+                .await?
+                .ok_or(LoopError::Unsupported(
+                    "the previously sent run has no start",
+                ))?;
+            admission_of_start(&start, parts)?
+        };
         mid_run::read_for_contract(
             writer,
             parts,
             run_id,
             step,
-            start.compaction_plan_version.is_some(),
+            admission.compaction_plan_version.is_some(),
         )
         .await?
         .overlay(&mut admission, step);

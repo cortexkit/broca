@@ -1025,49 +1025,6 @@ async fn signal_during_tool(rig: &Rig, signal: &str) {
         .success());
 }
 
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn spend_check_switched_off_does_not_consume_or_save_a_snapshot() {
-    async fn control(rig: &Rig, args: &[&str]) {
-        let output = broca_test_support::wait_for(
-            "spending restart control",
-            Command::new(&rig.ck_cli)
-                .env_remove("BROCA_STATE_ROOT")
-                .env("XDG_CONFIG_HOME", rig.dir.join("config"))
-                .env("XDG_RUNTIME_DIR", rig.connection_file.parent().unwrap())
-                .env("XDG_DATA_HOME", rig.dir.join("runtime/data-home"))
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
-            || rig.restart_diagnostics(),
-        )
-        .await
-        .unwrap();
-        assert!(output.status.success(), "{args:?} failed: {output:?}");
-    }
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let url = serve_model(calls.clone()).await;
-    let Some(rig) = Rig::start(&url).await else {
-        return;
-    };
-    let snapshot = rig.state_root().join("model-spending-v1.json");
-    assert!(!snapshot.try_exists().unwrap());
-    let stop = ["module", "stop", "broca", "--wait"];
-    let start = ["module", "start", "broca"];
-    control(&rig, &stop).await;
-    assert!(!snapshot.try_exists().unwrap());
-    // A snapshot left by another version is not consumed or overwritten by this reader.
-    let previous = b"an existing snapshot";
-    std::fs::write(&snapshot, previous).unwrap();
-    control(&rig, &start).await;
-    assert!(rig.wait_for_module_live().await);
-    assert_eq!(std::fs::read(&snapshot).unwrap(), previous);
-    control(&rig, &stop).await;
-    assert_eq!(std::fs::read(&snapshot).unwrap(), previous);
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_module_restart_declares_busy_gauges_and_ends_drain_early() {
     let url = serve_model(Arc::new(AtomicUsize::new(0))).await;

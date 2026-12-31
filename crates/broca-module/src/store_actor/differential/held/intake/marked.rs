@@ -82,6 +82,7 @@ async fn seed_marked(side: &Side, saved: bool) -> LateResultRegistration {
                     event_id: "event-1".into(),
                     result: result(),
                     hooked: None,
+                    media: Vec::new(),
                 }))],
                 true,
             )

@@ -29,6 +29,8 @@ use crate::session::{NewInputMedia, Session, SessionError, StoredLedger};
 use crate::setup::{LookupError, SetupError, SetupStore};
 use broca_records::floor::BILLING_BINDING_FEATURE;
 
+mod saved_media;
+
 cipher_tests!(
     a_walk_that_passed_a_seal_rolls_back_to_the_version_before_it,
     a_version_inside_the_grace_keeps_its_files_and_restore_picks_it,
@@ -1180,7 +1182,7 @@ fn replacement_keeps_healthy_history_above_newer_versions(cipher: Cipher) {
     assert!(matches!(
         block_on(restore_for_replacement(&store, &addr(), &key, 42)),
         Err(RestoreError::Backend(BackendError::Corrupt(
-            "the saved spending request format marker was not installed"
+            "the restored chat's format protection was not installed"
         )))
     ));
 }

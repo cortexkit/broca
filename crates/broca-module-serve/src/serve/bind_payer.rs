@@ -47,6 +47,23 @@ pub(super) struct Registration {
 }
 
 impl Registration {
+    pub(super) fn for_process() -> Self {
+        let enabled = broca_module::billing_owner::bills_linked_chats();
+        Self {
+            declarations: Declarations {
+                billed_to_parent: enabled,
+                on_behalf_of: enabled,
+                workdir: true,
+            },
+            #[cfg(test)]
+            timing: TestTiming::default(),
+        }
+    }
+
+    pub(super) fn declares_billing(&self) -> bool {
+        self.declarations.complete()
+    }
+
     pub(super) fn candidate(
         &self,
         target: &RouteTarget,

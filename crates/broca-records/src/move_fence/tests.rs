@@ -43,6 +43,64 @@ fn owner(cut: &str) -> Freeze {
 }
 
 #[test]
+fn terminal_fences_are_exact_to_a_history_and_undo_carries_only_that_mark() {
+    let root = root("scoped-tombstones");
+    let addr = "0123456789abcdef";
+    let incarnation = "11".repeat(16);
+    let first = "22".repeat(16);
+    let second = "33".repeat(16);
+    let returned = "44".repeat(16);
+    let scope = |identity| {
+        Some(MovedHistory {
+            incarnation: &incarnation,
+            identity,
+        })
+    };
+    let path = moving_path(&root, addr);
+    freeze_history(&root, &path, &owner("move"), scope(&first))
+        .unwrap()
+        .unwrap();
+    release_history(&root, &path, "move", "peer", scope(&first))
+        .unwrap()
+        .unwrap();
+    freeze_history(&root, &path, &owner("archive"), scope(&second))
+        .unwrap()
+        .unwrap();
+    release_history_to_archive(&root, &path, "archive", "folder", scope(&second))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        moved_names(&root).unwrap(),
+        [
+            (addr.into(), Some(first.clone())),
+            (addr.into(), Some(second.clone()))
+        ]
+    );
+    assert!(has_moved(&root, addr).unwrap());
+    assert!(matching_moved(&root, addr, &"55".repeat(16), Some(&first))
+        .unwrap()
+        .is_none());
+    assert!(read_moved(&root, addr, None).unwrap().is_none());
+    assert!(matches!(
+        read_moved(&root, addr, Some(&first)).unwrap(),
+        Some(Tombstone::Moved(_))
+    ));
+    assert!(matches!(
+        read_moved(&root, addr, Some(&second)).unwrap(),
+        Some(Tombstone::Archived(_))
+    ));
+    carry_moved(&root, addr, &incarnation, Some(&first), &returned).unwrap();
+    assert!(matches!(
+        matching_moved(&root, addr, &incarnation, Some(&returned)).unwrap(),
+        Some(Tombstone::Moved(_))
+    ));
+    remove_moved(&root, addr, Some(&first)).unwrap();
+    assert!(read_moved(&root, addr, Some(&first)).unwrap().is_none());
+    assert!(read_moved(&root, addr, Some(&second)).unwrap().is_some());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[cfg(any(unix, windows))]
 fn existing_directory_retry_pays_every_parent_barrier_within_state_root() {
     use super::io_trace::{self, Event};

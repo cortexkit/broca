@@ -373,6 +373,10 @@ async fn modules_are_asked_once_the_turns_end_is_stored() {
         .await;
     let reply = chat.stop(json!({"request_id": "stop"})).await;
     assert_eq!(chat.run_state(&run_id).await, "cancelled");
+    assert!(chat.rig.records().await.iter().any(|record| {
+        matches!(record, Record::CancelRequest(cancel)
+            if cancel.reason.as_deref() == Some("person_stopped"))
+    }));
     assert_eq!(
         reply,
         json!({"providers": [

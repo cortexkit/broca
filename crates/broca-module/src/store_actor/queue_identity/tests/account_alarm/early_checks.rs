@@ -57,6 +57,7 @@ fn refresh(
             manifest: Box::new(manifest),
             refetch: Vec::new(),
             system_note: None,
+            model_change: Default::default(),
             reply,
         })
         .unwrap();

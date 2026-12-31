@@ -24,6 +24,7 @@
 //!   existing grace, and never longer.
 
 mod budget;
+pub(crate) use budget::with_spending_causes;
 mod clairic;
 mod classify;
 mod extract;
@@ -734,6 +735,14 @@ impl SystemOne {
         self.store.is_none()
     }
 
+    /// Whether the model list was withdrawn. The same reader judges the chats' requests, so this
+    /// says whether they are refused as well.
+    pub(crate) fn list_withdrawn(&self) -> bool {
+        self.catalog_trust
+            .as_ref()
+            .is_some_and(|reader| reader.list_withdrawn())
+    }
+
     /// Keep discovery available when startup recovery found damage after opening the store.
     pub fn without_damaged_store(mut self) -> Self {
         self.store = None;
@@ -1311,11 +1320,12 @@ impl SystemOne {
         gauge.fetch_add(1, Ordering::Relaxed);
         let lowered = GaugeGuard(gauge);
         let service = Arc::clone(&self);
-        let task = tokio::spawn(async move {
+        let spending = broca_session_loop::spend_limit::CallSpendContext::current();
+        let task = tokio::spawn(spending.scope(async move {
             let _lowered = lowered;
             let _slot = Arc::clone(&service.call_slots).acquire_owned().await;
-            run(service).await
-        });
+            with_spending_causes(run(service)).await
+        }));
         let result = match task.await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(refusal)) => Err(refusal),
@@ -1407,6 +1417,13 @@ pub(crate) fn store_damaged_body() -> Vec<u8> {
 }
 
 pub(crate) fn refusal_body(refusal: &Refusal) -> Vec<u8> {
+    if refusal.code == broca_session_loop::spend_limit::SpendUnavailable::CODE {
+        if let Some(causes) = budget::spending_causes() {
+            let mut body = serde_json::to_value(refusal).expect("refusal encodes");
+            body["detail"]["causes"] = causes;
+            return serde_json::to_vec(&body).expect("refusal encodes");
+        }
+    }
     serde_json::to_vec(refusal).unwrap_or_else(|_| error_body(INTERNAL_ERROR, &refusal.message))
 }
 

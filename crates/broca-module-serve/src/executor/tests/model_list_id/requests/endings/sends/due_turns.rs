@@ -36,8 +36,14 @@ pub(super) async fn send_status(broca: &Broca, id: &str) -> Value {
             submission_id,
             outcome,
             reason,
+            cause,
         }) => {
-            let reply = broca_wire::ordered_send_ended_reply(&submission_id, outcome, reason);
+            let reply = broca_wire::ordered_send_ended_reply_with_cause(
+                &submission_id,
+                outcome,
+                reason,
+                cause,
+            );
             serde_json::to_value(reply).unwrap()
         }
         Err(ServeError::SendRetracted { submission_id }) => {
@@ -534,17 +540,19 @@ async fn an_idle_start_whose_list_changes_answers_pending_and_is_rechecked_at_on
 
         let (at_the_vault, release) = computer.vault.hold_next_scoped_read();
         let sender = broca.clone();
-        let send = tokio::spawn(async move { ask(&sender, "due", "next", IDLE_START).await });
+        let mut send = tokio::spawn(async move { ask(&sender, "due", "next", IDLE_START).await });
         broca_test_support::wait_for("the due admission to reach the vault", at_the_vault, || {
             "no scoped read was held".into()
         })
         .await
         .unwrap();
         router.assert_only_admitted("due", "apikey:key-a").await;
-        assert!(
-            !send.is_finished(),
-            "the sender is still waiting for admission"
-        );
+        if send.is_finished() {
+            panic!(
+                "the sender was answered while its run was still being admitted: {:?}",
+                (&mut send).await
+            );
+        }
         if replaced {
             lists.serve(Served::Held);
             turn(&broca.trust, Some(verified(B)));

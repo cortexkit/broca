@@ -251,12 +251,12 @@ struct NoticeDelivery {
 
 #[async_trait::async_trait]
 impl HeldDelivery for NoticeDelivery {
-    async fn deliver(
+    async fn deliver_outcome(
         &self,
         _: &LateResultRegistration,
         _: &ToolCallId,
-        _: &LateEntry,
-    ) -> Result<(), String> {
+        _: broca_module::late_results_puller::LateAnswer<'_>,
+    ) -> Result<broca_module::late_results_puller::HeldDeliveryOutcome, String> {
         panic!("a handed-back result must be delivered as a notice")
     }
 
@@ -264,7 +264,7 @@ impl HeldDelivery for NoticeDelivery {
         &self,
         registration: &LateResultRegistration,
         call: &YieldedCall,
-        entry: &LateEntry,
+        entry: broca_module::late_results_puller::LateAnswer<'_>,
     ) -> Result<NoticeOutcome, String> {
         let result = self.inner.notice(registration, call, entry).await;
         let _ = self.attempted.send(result.clone());
@@ -274,12 +274,17 @@ impl HeldDelivery for NoticeDelivery {
 
 #[tokio::test]
 async fn late_notice_intake_does_not_ack_a_failed_order_commit() {
-    late_notice_with_failed_commit(false).await;
+    late_notice_with_failed_commit(false, false).await;
 }
 
 #[tokio::test]
 async fn harness_freeze_late_notice_intake_does_not_ack_a_failed_order_commit() {
-    late_notice_with_failed_commit(true).await;
+    late_notice_with_failed_commit(true, false).await;
+}
+
+#[tokio::test]
+async fn late_notice_for_another_chat_gives_only_an_unknown_outcome_after_reopen() {
+    late_notice_with_failed_commit(false, true).await;
 }
 
 /// The call of an ended run was handed back, and its result comes after the coordinator heard that
@@ -397,7 +402,7 @@ async fn harness_freeze_late_result_after_the_idle_answer_and_a_kill_starts_noth
     assert!(registry.stop_and_seal().await);
     drop(intake);
     drop(registry);
-    take_notice_on_next_turn(&root, &bind, &submission).await;
+    take_notice_on_next_turn(&root, &bind, &submission, false).await;
     let _ = std::fs::remove_dir_all(&before);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -488,6 +493,7 @@ async fn store_slot(root: &std::path::Path, executor: Arc<dyn RunExecutor>) -> A
     slot.open_without_key(&StoreRuntimeSetup {
         outgoing_receipts: None,
         state_root: root.to_path_buf(),
+        run_index: None,
         executor,
         idle_ttl: std::time::Duration::from_secs(600),
         import_roots: None,
@@ -516,9 +522,11 @@ fn registry_over(
     )))
 }
 
-async fn late_notice_with_failed_commit(frozen: bool) {
-    let root = broca_test_support::scratch_root()
-        .join(format!("late-notice-{}-{frozen}", std::process::id()));
+async fn late_notice_with_failed_commit(frozen: bool, mismatch: bool) {
+    let root = broca_test_support::scratch_root().join(format!(
+        "late-notice-{}-{frozen}-{mismatch}",
+        std::process::id()
+    ));
     let store_root = broca_records::session_storage::StorageClass::Ordinary.store_root(&root);
     let bind = BindIdentity::new(root.join("project"), "runner", "yielded");
     let addr = SessionAddr(broca_core::session_addr(&bind));
@@ -552,6 +560,15 @@ async fn late_notice_with_failed_commit(frozen: bool) {
     let store = Arc::new(LateResultsStore::open(&root.join("late-results.db")).unwrap());
     let mut registration = registration(KEY.into(), &bind);
     registration.module = PROVIDER.into();
+    if mismatch {
+        registration.scope = Some(
+            serde_json::from_value(json!({
+                "owner": { "kind": "reserved", "module_id": "other" },
+                "ref": "ref", "scope_epoch": 1,
+            }))
+            .unwrap(),
+        );
+    }
     store.register_calls(&[registration]).unwrap();
     let feed = Arc::new(NoticeFeed::default());
     let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel();
@@ -664,12 +681,17 @@ async fn late_notice_with_failed_commit(frozen: bool) {
             .unwrap();
         session.close().await.unwrap();
     }
-    take_notice_on_next_turn(&root, &bind, &submission_id).await;
+    take_notice_on_next_turn(&root, &bind, &submission_id, mismatch).await;
     // Windows keeps the folder while a puller of this process still has its database open.
     let _ = std::fs::remove_dir_all(&root);
 }
 
-async fn take_notice_on_next_turn(root: &std::path::Path, bind: &BindIdentity, submission: &str) {
+async fn take_notice_on_next_turn(
+    root: &std::path::Path,
+    bind: &BindIdentity,
+    submission: &str,
+    mismatch: bool,
+) {
     use broca_protocol::{AssistantMessage, FinishReason, MessageId, Usage};
     let executor = Arc::new(NoticeRun(StubProvider::new(vec![vec![
         NormalizedEvent::Control(ProviderControl::AssistantMessage {
@@ -726,13 +748,25 @@ async fn take_notice_on_next_turn(root: &std::path::Path, bind: &BindIdentity, s
     )).count(), 1);
     let calls = executor.0.calls();
     assert_eq!(calls.len(), 1);
+    let prompt = serde_json::to_string(&calls[0].prompt).unwrap();
     assert_eq!(
-        serde_json::to_string(&calls[0].prompt)
-            .unwrap()
-            .matches("late answer")
-            .count(),
-        1
+        prompt.matches("late answer").count(),
+        usize::from(!mismatch)
     );
+    // Error rendering includes both the warning and a separate code line.
+    for field in [
+        "outcome_unknown: this tool call was sent and may have run",
+        "code: outcome_unknown",
+    ] {
+        assert_eq!(
+            prompt.matches(field).count(),
+            usize::from(mismatch),
+            "{prompt}"
+        );
+    }
+    if mismatch {
+        assert!(!prompt.contains("has now failed"));
+    }
 }
 
 mod saved_result {

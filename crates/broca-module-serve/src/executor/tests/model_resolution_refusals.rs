@@ -374,6 +374,95 @@ fn assert_vault_transient(frame: &Frame) {
 }
 
 #[derive(Default)]
+struct ChangedPlacement(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl broca_module_serve::account_routing::RoutingTransport for ChangedPlacement {
+    async fn request(&self, body: Vec<u8>) -> broca_module_serve::account_routing::RoutingReply {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        match request["method"].as_str() {
+            Some("route.account_release") => panic!("a disputed placement cannot be released"),
+            Some("route.account_for") => {}
+            _ => return Ok(Ok(br#"{"result":{}}"#.to_vec())),
+        }
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return OpenAiPlatformRouting::default().request(body).await;
+        }
+        Ok(Err(br#"{"code":"account_unservable","detail":{"reason":"spending_placement_changed","retry_after_s":30}}"#.to_vec()))
+    }
+}
+
+#[tokio::test]
+async fn spending_placement_changed_on_immediate_and_queued_sends() {
+    if !run_catalog_drift_child(
+        "model_resolution_refusals::spending_placement_changed_on_immediate_and_queued_sends",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("placement-changed");
+    let (release, gate) = oneshot::channel();
+    let http = resume_http_fixture_with_gate(|_| None, Some(gate)).await;
+    let (live, vault) = TierServeRig::paid_executor(&root, &http.url).await;
+    let router = Arc::new(ChangedPlacement::default());
+    let live = live.with_routing(Arc::new(RoutingClient::new(
+        router.clone(),
+        Default::default(),
+    )));
+    let mut rig = TierServeRig::start_with_executor(&root, live).await;
+    rig.provider = OPENAI_ALIAS;
+    tier_run(&rig.send("first", None).await);
+    let queued = tier_reply(&rig.send("queued", None).await);
+    assert_eq!(queued["result"]["state"], "pending", "{queued}");
+    let run = queued["result"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sub-")
+        .unwrap();
+    release.send(()).unwrap();
+    let (status, result) = rig.ended(run).await;
+    let direct = rig.send("immediate", None).await;
+    let body = tier_reply(&direct);
+    assert_eq!(direct.header.ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], "account_selection_final");
+    assert_eq!(body["detail"]["class"], "permanent");
+    assert_eq!(body["detail"]["cause"], "spending_placement_changed");
+    assert_eq!(body["detail"]["routing_detail"]["retry_after_s"], 30);
+    assert!(body["detail"].get("retry_after_s").is_none());
+    let receipt = tier_reply(
+        &rig.call("session.send_status", json!({"send_id":"queued"}))
+            .await,
+    );
+    assert_eq!(receipt["result"]["state"], "not_delivered", "{receipt}");
+    assert_eq!(receipt["result"]["reason"], "start_refused");
+    assert_eq!(
+        receipt["result"]["detail"]["cause"],
+        "spending_placement_changed"
+    );
+    let frames = refused_stream(&mut rig, run).await;
+    let errors: Vec<_> = frames
+        .iter()
+        .map(|f| tier_reply(f)["unit"].clone())
+        .filter(|v| v["type"] == "error")
+        .collect();
+    assert_eq!(errors.len(), 1);
+    for error in [
+        &tier_reply(&status)["result"]["error"],
+        &tier_reply(&result)["result"]["error"],
+        &errors[0]["error"],
+    ] {
+        assert_eq!(error["provider_code"], "account_selection_final");
+        assert_eq!(error["cause"], "spending_placement_changed");
+    }
+    assert_eq!(router.0.load(Ordering::SeqCst), 3);
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+    rig.close().await;
+    vault.assert_healthy();
+    drop(vault);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[derive(Default)]
 struct SignedOutRouting(std::sync::atomic::AtomicBool);
 
 #[async_trait::async_trait]

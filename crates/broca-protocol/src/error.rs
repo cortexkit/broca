@@ -402,6 +402,18 @@ impl AccountContinueAnswer {
 /// `resets_at_ms`, not the model route, since other accounts on the same route still have room.
 pub const ACCOUNT_LIMIT_EXHAUSTED: &str = "account_limit_exhausted";
 
+/// A repeated request no longer fits the earlier spending check.
+pub const SPENDING_PLACEMENT_CHANGED: &str = "spending_placement_changed";
+pub const SPEND_CHECK_UNAVAILABLE: &str = "spend_check_unavailable";
+
+pub fn spending_placement_changed(code: &str, detail: Option<&serde_json::Value>) -> bool {
+    code == "account_unservable"
+        && detail
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some(SPENDING_PLACEMENT_CHANGED)
+}
+
 /// The `provider_code` of a credit or billing exhaustion refusal (such as xAI's
 /// `personal-team-blocked:spending-limit` or OpenAI's `insufficient_quota`).
 /// Class stays [`ErrorClass::Permanent`]; it carries no `resets_at_ms` and is never retried within

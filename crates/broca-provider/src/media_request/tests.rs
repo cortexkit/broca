@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "test-attachments")]
 mod render_tests;
+mod spend_size;
 
 #[test]
 fn media_negotiation_bypasses_aging_but_keeps_legacy_request_bytes() {

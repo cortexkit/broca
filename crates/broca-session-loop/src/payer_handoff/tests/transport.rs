@@ -244,7 +244,7 @@ async fn settled_refusals_reach_the_provider_caller_with_their_own_class_and_cod
             false,
             false,
             ErrorClass::Transient,
-            None,
+            Some("scope_parent_pending"),
         ),
     ];
     let mut ended_messages = Vec::new();

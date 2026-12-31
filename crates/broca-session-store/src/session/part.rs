@@ -136,6 +136,18 @@ pub fn readable_features() -> &'static [&'static str] {
     broca_records::floor::KNOWN_FEATURES
 }
 
+/// The number of the newest storage format among `names`, such as those of [`SealedPart::features`].
+/// A program whose `broca_records::floor::SESSIONS_FORMAT` is this or higher reads such a part, so a
+/// sender can name this number instead of its own, which counts formats that the part doesn't use.
+/// 0 without a name, and `None` when this build doesn't know one of them.
+pub fn format_number(names: &[String]) -> Option<u64> {
+    let known = broca_records::floor::FORMAT_FEATURES;
+    names.iter().try_fold(0, |newest: u64, name| {
+        let at = known.iter().position(|known| known == name)?;
+        Some(newest.max(at as u64 + 1))
+    })
+}
+
 /// Why a session with sealed messages gives no reference to them.
 #[derive(Debug)]
 pub enum NoPartRef {

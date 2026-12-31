@@ -168,6 +168,7 @@ async fn history(req: &RunRequest, second_key: bool, moved: Move, checkpoint: bo
     records.push(Record::CancelRequest(CancelRequest {
         run_id: RUN.into(),
         at: CancelPoint::Now,
+        reason: None,
     }));
     session.append(&records, true).await.unwrap();
     if checkpoint {

@@ -13,7 +13,7 @@ use cortexkit_role_routing::ops::ROUTE_ACCOUNT_RELEASE;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const SET: &str = "tests/samples/broca-second-admission-v2";
+const SET: &str = "tests/samples/broca-second-admission-v3";
 const RUN: &str = "example-run";
 /// What every recorded second admission is called.
 const SECOND: &str = "example-run:00000000000000a1";

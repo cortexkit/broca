@@ -317,6 +317,9 @@ impl Report {
                 "key_unavailable",
                 "not restored, the deployment key hasn't loaded; nothing changed".into(),
             ),
+            RestoreError::UnsupportedFormat => {
+                self.refused("a saved version of it was written by a newer Model Runner")
+            }
             RestoreError::StillLacking(what) => {
                 self.failed(format!("restore wrote, and the session still lacks {what}"))
             }

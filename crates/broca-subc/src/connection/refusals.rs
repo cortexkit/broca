@@ -80,6 +80,9 @@ pub(crate) fn never_delivered(error: &ConnError) -> bool {
     match error {
         ConnError::Rejected(refusal) => refused_before_delivery(refusal.code()),
         ConnError::StaleRouteHandle(_) => true,
-        ConnError::Transport(_) | ConnError::Protocol(_) | ConnError::StreamLagged { .. } => false,
+        ConnError::Transport(_)
+        | ConnError::ToolCallCancelled
+        | ConnError::Protocol(_)
+        | ConnError::StreamLagged { .. } => false,
     }
 }

@@ -35,7 +35,10 @@ mod call_keepalive {
                 futures::poll!(&mut call).is_pending(),
                 "graceful stop must not abandon an enqueued call"
             );
-            assert!(writes.try_recv().is_err(), "no CANCEL or re-send during grace");
+            assert!(
+                writes.try_recv().is_err(),
+                "no CANCEL or re-send during grace"
+            );
             let sender = match pending.lock().unwrap().get(&(7, 1, request.header.corr)) {
                 Some(PendingEntry::Live { sender, .. }) => sender.clone(),
                 _ => panic!("the reply registration must survive graceful stop"),
@@ -55,7 +58,10 @@ mod call_keepalive {
                 .unwrap();
             assert_eq!(call.await.unwrap()["content"][0]["text"], "done");
             assert!(pending.lock().unwrap().is_empty());
-            assert!(writes.try_recv().is_err(), "a completed call needs no CANCEL");
+            assert!(
+                writes.try_recv().is_err(),
+                "a completed call needs no CANCEL"
+            );
         }
     }
 
@@ -114,7 +120,9 @@ mod call_keepalive {
         signal.cancel();
         assert!(matches!(
             std::future::Future::poll(call.as_mut(), &mut context),
-            std::task::Poll::Ready(Err(ApprovedCallError::AfterPush(ConnError::Transport(_))))
+            std::task::Poll::Ready(Err(ApprovedCallError::AfterPush(
+                ConnError::ToolCallCancelled
+            )))
         ));
         drop(call);
         let cancel = writes.try_recv().unwrap();
@@ -229,10 +237,12 @@ mod call_keepalive {
             }
             signal.cancel();
             let outcome = futures::poll!(&mut call);
-            assert!(
-                matches!(outcome, std::task::Poll::Ready(Err(ApprovedCallError::AfterPush(
-                ConnError::Transport(ref message)))) if message == "tool call abandoned: run cancelled or stopped")
-            );
+            assert!(matches!(
+                outcome,
+                std::task::Poll::Ready(Err(ApprovedCallError::AfterPush(
+                    ConnError::ToolCallCancelled
+                )))
+            ));
             assert!(pending.lock().unwrap().is_empty());
             if !closed {
                 assert_eq!(writes.try_recv().unwrap().header.ty, FrameType::Push);
@@ -264,8 +274,8 @@ mod call_keepalive {
                             ..Default::default()
                         },
                         held,
-                                            None,
-);
+                        None,
+                    );
                     tokio::pin!(open);
                     let request = tokio::select! {
                         result = &mut open => panic!("premature result: {result:?}"),

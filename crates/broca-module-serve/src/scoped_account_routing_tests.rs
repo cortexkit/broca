@@ -125,7 +125,11 @@ pub(super) async fn routing_socket(
                         } => {
                             assert_eq!(
                                 consumer_capabilities,
-                                Some(vec!["open-spend-limit/v1".into()])
+                                Some(vec![
+                                    "open-spend-limit/v1".into(),
+                                    "account-final-on-resume/v1".into(),
+                                    "spend-check-wait/v1".into(),
+                                ])
                             );
                             assert_eq!(
                                 target,
@@ -256,6 +260,7 @@ async fn ask_routing(live: &LiveLoopExecutor, req: &broca_core::RunRequest) {
                 warm_credential: None,
                 admission_id: None,
                 moved: false,
+                first_step: None,
             },
             &AdmissionList::default(),
             (None, None),

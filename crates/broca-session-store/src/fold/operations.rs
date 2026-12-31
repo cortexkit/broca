@@ -32,6 +32,8 @@ mod account_wait;
 mod answer_check;
 mod harness_freeze;
 mod held_result;
+mod model_change;
+mod model_wait;
 mod prepaid_refusal;
 mod queued_admission;
 mod queued_spend_retry;
@@ -43,6 +45,9 @@ mod session_hold;
 mod step_spend;
 pub use account_wait::AccountWaitState;
 pub use harness_freeze::{HarnessExport, HarnessFreeze};
+use model_change::{ModelTransition, Placement as ModelPlacement};
+pub use model_change::{RecordedSettings, SettingsAt};
+pub use model_wait::ModelWait;
 pub use service_waits::ServiceWaits;
 pub use session_hold::SessionHoldState;
 
@@ -601,8 +606,8 @@ state! {
             reset: "run_start",
             bound: Bound::Fixed,
         },
-        /// The run's start as written: its frozen choices and render config, which a resume
-        /// continues under.
+        /// The run's settings in force, which a resume continues under. The original start
+        /// remains in the ledger for readers checking what first admitted the run.
         22 opt pub start: crate::record::RunStart => {
             owner: "admission",
             reset: "run_start",
@@ -730,6 +735,26 @@ state! {
             owner: "provider step spending check",
             reset: "completed step_end, run_end or run_start",
             bound: Bound::OpenWork("one provider step's latest spending question"),
+        },
+        43 opt pub cancel_reason: String => {
+            owner: "admission",
+            reset: "run_start",
+            bound: Bound::PerRun("one cancel reason"),
+        },
+        44 opt pub model_wait: ModelWait => {
+            owner: "session refresh",
+            reset: "choice withdrawn or taken by the run, or run_end",
+            bound: Bound::Fixed,
+        },
+        45 opt pub(crate) [must] model_transition: Box<ModelTransition> => {
+            owner: "model admission",
+            reset: "run_end",
+            bound: Bound::OpenWork("one attempted model change"),
+        },
+        46 opt pub(crate) [must] model_placement: ModelPlacement => {
+            owner: "model admission",
+            reset: "run_start",
+            bound: Bound::Fixed,
         },
     }
     runtime {
@@ -898,6 +923,10 @@ impl Run {
             hard_stopped: None,
             pending_steers: Vec::new(),
             cancel: None,
+            cancel_reason: None,
+            model_wait: None,
+            model_transition: None,
+            model_placement: None,
             budget: Budget::default(),
             last_step_usage: None,
             provider_call_started: false,
@@ -1483,6 +1512,13 @@ state! {
         40 opt pub [must] hold: Box<SessionHoldState> => {
             owner: "session hold",
             reset: "retention release",
+            bound: Bound::Fixed,
+        },
+        /// The accepted request's ledger position when its run changed models. The settings
+        /// there may differ from both the original start and the last settings of the run.
+        41 opt pub [must] last_send_settings_seq: u64 => {
+            owner: "compaction",
+            reset: "restore_boundary or accepted request",
             bound: Bound::Fixed,
         },
     }
@@ -2423,16 +2459,20 @@ impl Operations {
             Record::QueuedSend(send) => {
                 let ordered =
                     self.ordered_next.take().as_deref() == Some(send.submission_id.as_str());
-                let started_at_once =
-                    ordered && self.ordered_next_starts_run.take().unwrap_or(false);
+                let starts_run = ordered && self.ordered_next_starts_run.take().unwrap_or(false);
                 let waits_for_run = self.ordered_next_waits_for_run.take().filter(|_| ordered);
                 let expires_at_ms = self.ordered_next_expires_at_ms.take().filter(|_| ordered);
                 let receipt = send.receipt.as_ref().map(broca_protocol::json::Json::parse);
+                let started_at_once = starts_run
+                    && receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt.get("answered_pending"))
+                        .is_none();
                 let selected = send.is_selected_turn();
                 let pending = Pending {
                     // An unkeyed send that started its run at once was answered without its
-                    // submission id (when that start failed and the answer was Pending instead,
-                    // the log can't tell, so the id stays unserved there too).
+                    // submission id (when that start failed after this record and the answer was
+                    // Pending instead, the log can't tell, so the id stays unserved there too).
                     send_id: send.send_id.clone().or_else(|| {
                         (!selected && !started_at_once).then(|| send.submission_id.clone())
                     }),
@@ -2655,12 +2695,13 @@ impl Operations {
     /// The session's latest sends: a run's start names the current model, an attempt its
     /// request's size and whether it reached the cache, and a step's end the newest step. A restore
     /// boundary clears the pre-restore cache and send evidence so nothing refreshes or rides it.
-    fn apply_sends(&mut self, record: &Record) {
+    fn apply_sends(&mut self, seq: Option<u64>, record: &Record) {
         match record {
             Record::RestoreBoundary(_) => {
                 self.last_cache_send = None;
                 self.last_cache_attempt_digest = None;
                 self.last_send_run = None;
+                self.last_send_settings_seq = None;
             }
             Record::RunStart(start) => {
                 self.estimate
@@ -2677,6 +2718,7 @@ impl Operations {
                 if attempt.reached_cache == Some(true) {
                     self.last_cache_attempt_digest = Some(attempt.request_body_sha256);
                     self.last_send_run = Some(attempt.run_id.clone());
+                    self.note_send_settings(seq, &attempt.run_id);
                     if let Some(sent_at_ms) = attempt.sent_at_ms {
                         if self
                             .last_cache_send
@@ -2722,10 +2764,28 @@ impl Operations {
                 estimate.step_fallback = (step.fallback.clone()).map(|json| json.parse());
                 estimate.stepped = true;
                 estimate.previous_request_bytes = estimate.current_request_bytes;
-                self.last_send_run = Some(step.run_id.clone());
+                // In a changed run, a finished step is not evidence that the
+                // new model's request reached the cache. Keep that reference
+                // until an accepted attempt replaces it.
+                if self.last_send_settings_seq.is_none()
+                    && self
+                        .run
+                        .as_ref()
+                        .is_none_or(|run| run.model_placement().is_none())
+                {
+                    self.last_send_run = Some(step.run_id.clone());
+                }
             }
             _ => {}
         }
+    }
+
+    fn note_send_settings(&mut self, seq: Option<u64>, run_id: &str) {
+        self.last_send_settings_seq = seq.filter(|_| {
+            self.run
+                .as_ref()
+                .is_some_and(|run| run.run_id == run_id && run.model_placement().is_some())
+        });
     }
 
     /// The records a send writes, a run start, a queued send and a steer, each carry the send's
@@ -3045,9 +3105,11 @@ impl Operations {
             _ => {}
         }
         self.check_saved_result_transition(record)?;
-        self.apply_sends(record);
+        self.apply_sends(seq, record);
+        self.apply_model_settings(record);
         self.apply_title(record);
         self.apply_billing(record);
+        self.fold_model_wait(record);
         Plan::apply(&mut self.plan, record);
         if let Record::RunStart(start) = record {
             self.run = Some(Run::new(start));
@@ -3143,6 +3205,9 @@ impl Operations {
         let Some(run) = self.run.as_mut() else {
             return Ok(());
         };
+        if let Record::StepEnd(step) = record {
+            run.model_answered(&step.run_id, step.step_id);
+        }
         run.fold_last_step(record);
         if let Record::RefreshApplied(applied) = record {
             run.removals.clone_from(&applied.removals);
@@ -3409,18 +3474,6 @@ impl Operations {
             Record::StructuredDowngraded(downgraded) if downgraded.run_id == run.run_id => {
                 run.structured_downgraded = true;
             }
-            Record::ConfigRefrozen(refrozen) if refrozen.run_id == run.run_id => {
-                let context_limit = refrozen
-                    .context_limit
-                    .or_else(|| run.refrozen_context_limit());
-                run.refrozen_render = Some(serde_json::json!({
-                    "renderer_version": refrozen.renderer_version,
-                    "render_config": refrozen.render_config,
-                }));
-                if let (Some(window), Some(render)) = (context_limit, &mut run.refrozen_render) {
-                    render["context_limit"] = window.into();
-                }
-            }
             Record::AuthRefrozen(refrozen) if refrozen.run_id == run.run_id => {
                 if run
                     .pending_prepaid_refusal
@@ -3429,7 +3482,6 @@ impl Operations {
                 {
                     run.pending_prepaid_refusal = None;
                 }
-                run.refrozen_auth = Some(refrozen.auth_selection.clone());
             }
             Record::Warmed(warmed)
                 if warmed.run_id == run.run_id
@@ -3452,11 +3504,13 @@ impl Operations {
                 });
             }
             Record::CancelRequest(cancel) => {
-                if cancel.run_id == run.run_id
-                    && run.finished.is_none()
-                    && run.cancel != Some(CancelPoint::Now)
-                {
-                    run.cancel = Some(cancel.at);
+                if cancel.run_id == run.run_id && run.finished.is_none() {
+                    if run.cancel != Some(CancelPoint::Now) {
+                        run.cancel = Some(cancel.at);
+                    }
+                    if run.cancel_reason.is_none() {
+                        run.cancel_reason.clone_from(&cancel.reason);
+                    }
                 }
             }
             Record::Steer(steer) => {
@@ -3524,6 +3578,7 @@ impl Operations {
                 }
             },
             Record::RunEnd(end) => {
+                run.clear_model_change();
                 run.step_spend_question = None;
                 run.account_limit_pause = None;
                 run.pending_prepaid_refusal = None;

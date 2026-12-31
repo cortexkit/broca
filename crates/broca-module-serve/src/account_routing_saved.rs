@@ -225,7 +225,7 @@ pub async fn replay_saved_admission(
                 // Routing can reserve spending for a login that has since disappeared. The
                 // run still owns that reservation, but never one for a login it didn't offer.
                 if let (true, Some(budget), Some(hold)) = (original_pick, budget, budget_hold) {
-                    budget.learn_hold(hold.hold_id);
+                    budget.learn_routed_hold(hold.hold_id.clone(), hold.owner());
                 }
                 client.counters.bump("invalid_pick");
                 tracing::warn!(
@@ -253,7 +253,7 @@ pub async fn replay_saved_admission(
                 decision,
                 view_digest: offered.view_digest,
                 service_tier_chosen,
-                budget_hold,
+                budget_hold: budget_hold.map(|hold| RoutedBudgetHold::from_saved(hold, params)),
                 limits,
             })
         }

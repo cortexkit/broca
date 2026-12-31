@@ -23,6 +23,7 @@ pub mod admission_refusal;
 pub(crate) use absent_send::AFTER_ABSENT_STATUS_HIT;
 pub(crate) use absent_send::{displaced_first_send, AbsentSendGuard};
 mod run_tool_calls;
+mod selected_turn;
 
 use async_trait::async_trait;
 use broca_protocol::SendScope;
@@ -835,6 +836,23 @@ pub(crate) fn send_status_reply(
             submission_id,
             reason,
         } => return Err(ServeError::send_ended(submission_id, &reason)),
+        crate::actor::SendOutcome::PayerUndelivered {
+            submission_id,
+            reason,
+        } => {
+            return Err(crate::billing_owner::undelivered(submission_id, reason));
+        }
+        crate::actor::SendOutcome::SpendingRefusalEnded {
+            submission_id,
+            reason,
+            cause,
+        } => {
+            return Err(ServeError::spending_refusal_ended(
+                submission_id,
+                reason,
+                cause,
+            ))
+        }
         crate::actor::SendOutcome::Error(message) => return Err(ServeError::Open(message, None)),
         _ => unreachable!("recorded send fate cannot admit work"),
     };
@@ -1074,6 +1092,7 @@ pub(crate) fn run_status_response_with_reader_policy(
         // Consumers recognize them from their fields, never from the informational reason.
         State::Active => RunStatusResponse::Active {
             awaits: None,
+            model_change: None,
             auth_selection,
             reason: match (state.ceiling_deadline_ms, state.ride_wait_deadline_ms) {
                 (Some(_), _) => Some("context_ceiling_wait".into()),
@@ -1091,6 +1110,7 @@ pub(crate) fn run_status_response_with_reader_policy(
         },
         State::Paused => RunStatusResponse::Paused {
             awaits: None,
+            model_change: None,
             resume_not_before_ms: state
                 .account_limit_pause
                 .as_ref()
@@ -1315,12 +1335,16 @@ pub enum ServeError {
         submission_id: String,
         outcome: &'static str,
         reason: Option<&'static str>,
+        cause: Option<&'static str>,
     },
     /// A send using the `delivery_order` group was refused by its sender: `code` is
     /// `sender_not_permitted` or `idle_start_not_granted`.
     DeliveryRefused {
         code: &'static str,
         message: String,
+    },
+    ReplacedSendUnproven {
+        send_id: String,
     },
     MoveModelMismatch(serde_json::Value),
     /// A send asked the session store for `feature`, which it doesn't serve: a creating send's
@@ -1351,6 +1375,7 @@ pub enum ServeError {
     Transient(String),
     /// The model list may not be used; nothing was written. Transient.
     CatalogWithdrawn(broca_core::run::CatalogWithdrawn),
+    BillingOwner(broca_core::payer_observation::PayerFailure),
     CredentialsUnavailable,
     CredentialAmbiguous {
         credential: String,
@@ -1440,7 +1465,6 @@ impl ServeError {
         }
     }
 
-    /// The answer to a keyed send that ended undelivered for `reason`.
     /// The queued send `submission_id` waits in a session whose chat went on in another one, so
     /// it is never delivered. The same words may be sent again, to that other session.
     pub(crate) fn send_moved(submission_id: String) -> Self {
@@ -1449,9 +1473,25 @@ impl ServeError {
             submission_id,
             outcome: send::states::NOT_DELIVERED,
             reason: Some(send::REASON_SESSION_MOVED),
+            cause: None,
         }
     }
 
+    /// The answer to a waiting send that its spending check refused, with the refusal's cause.
+    fn spending_refusal_ended(
+        submission_id: broca_protocol::SubmissionId,
+        reason: &'static str,
+        cause: Option<&'static str>,
+    ) -> Self {
+        Self::SendEnded {
+            submission_id: submission_id.0,
+            outcome: cortexkit_role_llm_runner::send::states::NOT_DELIVERED,
+            reason: Some(reason),
+            cause,
+        }
+    }
+
+    /// The answer to a keyed send that ended undelivered for `reason`.
     fn send_ended(
         submission_id: broca_protocol::SubmissionId,
         reason: &broca_records::record::SendEndReason,
@@ -1460,6 +1500,7 @@ impl ServeError {
         Self::SendEnded {
             submission_id: submission_id.0,
             outcome: reason.as_str(),
+            cause: None,
             reason: match reason {
                 SendEndReason::Superseded { .. }
                 | SendEndReason::Expired
@@ -1569,6 +1610,9 @@ impl std::fmt::Display for ServeError {
                 ..
             } => write!(f, "submission '{submission_id}' ended {outcome}"),
             ServeError::DeliveryRefused { message, .. } => f.write_str(message),
+            ServeError::ReplacedSendUnproven { .. } => {
+                f.write_str("broca could not prove that the earlier send was never delivered")
+            }
             ServeError::MoveModelMismatch(_) => f.write_str("the first send's model or preset differs from the sealed move list"),
             ServeError::NotServedOnNewStorage { feature } => {
                 f.write_str(&crate::store_actor::unserved_message(feature))
@@ -1584,6 +1628,7 @@ impl std::fmt::Display for ServeError {
             ),
             ServeError::Transient(s) => write!(f, "transient admission failure: {s}"),
             ServeError::CatalogWithdrawn(refusal) => write!(f, "{refusal}"),
+            ServeError::BillingOwner(refusal) => f.write_str(refusal.message()),
             // Each place keeps the message it has always answered this refusal with.
             ServeError::ModuleStopping(StoppingAt::Admission) => {
                 f.write_str("transient admission failure: module is stopping")
@@ -1914,6 +1959,34 @@ pub trait ServeHandler: Send + Sync {
 
     /// `session.send` — start or durably queue a run.
     async fn send(&self, req: SendRequest) -> Result<SendResponse, ServeError>;
+
+    /// Begin ingress from an attested scope that is stamped parent-billed. Only the serving
+    /// registration can supply this observation; it is not a request parameter.
+    #[doc(hidden)]
+    async fn send_on_route(
+        &self,
+        req: SendRequest,
+        _billed_to_parent: bool,
+    ) -> Result<SendResponse, ServeError> {
+        self.send(req).await
+    }
+
+    /// Whether guarded replacement intake and draining are enabled on this runner.
+    fn selected_turn_enabled(&self) -> bool {
+        false
+    }
+
+    /// Route a selected turn without ever submitting it as an ordinary queue send.
+    async fn send_selected(
+        &self,
+        _req: SendRequest,
+        _selected: cortexkit_role_llm_runner::selected_turn::Request,
+    ) -> Result<SendResponse, ServeError> {
+        Err(ServeError::InvalidParams {
+            field: "delivery".into(),
+            message: "unknown delivery mode selected_turn".into(),
+        })
+    }
 
     /// Read a send's recorded fate without opening the session's actor. An auth-paused
     /// send stays paused here; only an explicit re-send re-drives authentication.
@@ -2247,6 +2320,7 @@ pub trait ServeHandler: Send + Sync {
         session: &LineageKey,
         run_id: broca_protocol::RunId,
         at: broca_records::record::RunCancelAt,
+        _reason: Option<String>,
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
     ) -> Result<CancelResponse, ServeError> {
@@ -2337,6 +2411,15 @@ pub trait ServeHandler: Send + Sync {
         _scope: &broca_protocol::SendScope,
     ) -> Result<broca_wire::HeadResponse, ServeError> {
         self.head(session).await
+    }
+
+    async fn model_change_costs(
+        &self,
+        _session: &LineageKey,
+        _principal: Option<&broca_protocol::BindPrincipal>,
+        _model: cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Result<Box<cortexkit_role_llm_runner::head_selection::ModelChangeCosts>, ServeError> {
+        Err(ServeError::UnknownSession)
     }
 
     /// `session.warm` — re-send the session's most recent model request shaped to generate
@@ -2461,7 +2544,8 @@ pub trait ServeHandler: Send + Sync {
         _session: &LineageKey,
         _principal: Option<&broca_protocol::BindPrincipal>,
         _scope: &SendScope,
-    ) -> Result<Option<broca_protocol::SessionScope>, crate::adopt::AdoptError> {
+    ) -> Result<Option<crate::adopt::Opening<broca_protocol::SessionScope>>, crate::adopt::AdoptError>
+    {
         Err(crate::adopt::AdoptError::NoOwner)
     }
 
@@ -2471,7 +2555,7 @@ pub trait ServeHandler: Send + Sync {
         _principal: Option<broca_protocol::BindPrincipal>,
         _scope: SendScope,
         _request: cortexkit_role_llm_runner::adopt::AdoptRequest,
-        _opening: Option<std::sync::Arc<broca_records::record::PlanManifest>>,
+        _opening: Option<crate::adopt::OpeningPlan>,
         _output_refs: bool,
     ) -> Result<cortexkit_role_llm_runner::adopt::AdoptReply, crate::adopt::AdoptError> {
         Err(crate::adopt::AdoptError::NoOwner)
@@ -2552,7 +2636,8 @@ pub trait ServeHandler: Send + Sync {
         _generation: u64,
         _refetch: Vec<String>,
         _system_note: Option<String>,
-    ) -> Result<cortexkit_role_llm_runner::session_change::RefreshReply, SessionChangeError> {
+        _model_change: crate::model_change::RefreshChoice,
+    ) -> Result<crate::model_change::RefreshReply, SessionChangeError> {
         Err(SessionChangeError::unsupported("session.refresh"))
     }
 
@@ -2836,6 +2921,15 @@ fn send_response(outcome: crate::actor::SendOutcome) -> Result<SendResponse, Ser
             submission_id,
             reason,
         } => Err(ServeError::send_ended(submission_id, &reason)),
+        SendOutcome::SpendingRefusalEnded {
+            submission_id,
+            reason,
+            cause,
+        } => Err(ServeError::spending_refusal_ended(
+            submission_id,
+            reason,
+            cause,
+        )),
         SendOutcome::DeliveryRefused {
             code: "invalid_params",
             field,
@@ -2851,6 +2945,9 @@ fn send_response(outcome: crate::actor::SendOutcome) -> Result<SendResponse, Ser
         SendOutcome::SendIdReuse { differing } => Err(ServeError::SendIdReuse {
             differing: differing.to_owned(),
         }),
+        SendOutcome::ReplacedSendUnproven { send_id } => {
+            Err(ServeError::ReplacedSendUnproven { send_id })
+        }
         SendOutcome::SteerSettingsConflict { field } => Err(ServeError::InvalidParams {
             field: field.to_owned(),
             message: format!("joining steer cannot change the active run's frozen {field}"),
@@ -2884,6 +2981,11 @@ fn send_response(outcome: crate::actor::SendOutcome) -> Result<SendResponse, Ser
         }
         SendOutcome::Transient(e) => Err(ServeError::Transient(e)),
         SendOutcome::CatalogWithdrawn(refusal) => Err(ServeError::CatalogWithdrawn(refusal)),
+        SendOutcome::BillingOwner(refusal) => Err(ServeError::BillingOwner(refusal)),
+        SendOutcome::PayerUndelivered {
+            submission_id,
+            reason,
+        } => Err(crate::billing_owner::undelivered(submission_id, reason)),
         SendOutcome::CredentialsUnavailable => Err(ServeError::CredentialsUnavailable),
         SendOutcome::CredentialAmbiguous {
             credential,
@@ -3324,7 +3426,15 @@ impl ServeHandler for crate::LineageRegistry {
         crate::uploads::media_read(self, session, params).await
     }
 
-    async fn send(&self, mut req: SendRequest) -> Result<SendResponse, ServeError> {
+    async fn send(&self, req: SendRequest) -> Result<SendResponse, ServeError> {
+        self.send_on_route(req, false).await
+    }
+
+    async fn send_on_route(
+        &self,
+        mut req: SendRequest,
+        billed_to_parent: bool,
+    ) -> Result<SendResponse, ServeError> {
         // broca keeps no input-token budget and doesn't declare `input_token_cap`, so a send
         // naming one is refused before anything is staged or opened, rather than admitted and
         // then failed when its run starts.
@@ -3401,6 +3511,17 @@ impl ServeHandler for crate::LineageRegistry {
             }
             absent_send::check_first_send_tools(self, &req).await?;
             crate::send_list::check_before_creating(self, &req.session, &req.list_wait).await?;
+            let first_payer = if billed_to_parent && self.needs_first_payer(&req.session).await? {
+                self.check_first_send_scope(
+                    &req.session,
+                    req.request.principal.as_ref(),
+                    &req.request.scope,
+                )
+                .await?;
+                Some(self.first_payer(&req.request).await?)
+            } else {
+                None
+            };
             let uploads = crate::uploads::NamedUploads::of(self, &req);
             let outcome = self
                 .route_waiting_submission(
@@ -3423,6 +3544,7 @@ impl ServeHandler for crate::LineageRegistry {
                         order: req.order.clone().map(Box::new),
                     },
                     guard,
+                    (billed_to_parent, first_payer),
                 )
                 .await?;
             if let Some(outcome) = outcome {
@@ -3435,6 +3557,18 @@ impl ServeHandler for crate::LineageRegistry {
             checked_absent = false;
             guard = Some(AbsentSendGuard { preliminary: None });
         }
+    }
+
+    fn selected_turn_enabled(&self) -> bool {
+        self.runs_selected_turns()
+    }
+
+    async fn send_selected(
+        &self,
+        req: SendRequest,
+        selected: cortexkit_role_llm_runner::selected_turn::Request,
+    ) -> Result<SendResponse, ServeError> {
+        selected_turn::send(self, req, selected).await
     }
 
     async fn send_status(
@@ -3463,7 +3597,8 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &SendScope,
-    ) -> Result<Option<broca_protocol::SessionScope>, crate::adopt::AdoptError> {
+    ) -> Result<Option<crate::adopt::Opening<broca_protocol::SessionScope>>, crate::adopt::AdoptError>
+    {
         crate::LineageRegistry::adopt_open_scope(self, session, principal, scope).await
     }
 
@@ -3473,7 +3608,7 @@ impl ServeHandler for crate::LineageRegistry {
         principal: Option<broca_protocol::BindPrincipal>,
         scope: SendScope,
         request: cortexkit_role_llm_runner::adopt::AdoptRequest,
-        opening: Option<std::sync::Arc<broca_records::record::PlanManifest>>,
+        opening: Option<crate::adopt::OpeningPlan>,
         output_refs: bool,
     ) -> Result<cortexkit_role_llm_runner::adopt::AdoptReply, crate::adopt::AdoptError> {
         self.route_adopt(session, principal, scope, request, opening, output_refs)
@@ -3941,6 +4076,40 @@ impl ServeHandler for crate::LineageRegistry {
         reply.map_err(|error| self.session_read_error_after_retention(session, error))
     }
 
+    async fn model_change_costs(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        model: cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Result<Box<cortexkit_role_llm_runner::head_selection::ModelChangeCosts>, ServeError> {
+        if !crate::model_change::changes_model_in_a_run() {
+            return Err(ServeError::UnknownSession);
+        }
+        let answer = async {
+            let store = self
+                .store_holding(session)?
+                .ok_or(ServeError::UnknownSession)?;
+            store
+                .read(
+                    self,
+                    session,
+                    crate::store_reads::query::ModelChangeCosts(
+                        Box::new(model),
+                        principal.cloned(),
+                    ),
+                )
+                .await?
+                .ok_or(ServeError::UnknownSession)?
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), answer)
+            .await
+            .map_err(|_| {
+                ServeError::Transient(
+                    "the session did not answer the model-cost read in time".into(),
+                )
+            })?
+    }
+
     async fn warm(
         &self,
         session: &LineageKey,
@@ -3948,6 +4117,7 @@ impl ServeHandler for crate::LineageRegistry {
     ) -> Result<broca_wire::WarmReply, ServeError> {
         use crate::actor::WarmOutcome;
         match self.route_warm(session, lineage_id).await? {
+            WarmOutcome::BillingOwner(refusal) => Err(ServeError::BillingOwner(refusal)),
             WarmOutcome::SessionMoving { cut_id } => Err(ServeError::SessionMoving { cut_id }),
             WarmOutcome::SessionMoved { holder } => Err(ServeError::SessionMoved { holder }),
             WarmOutcome::Warmed(reply) => Ok(reply),
@@ -4069,7 +4239,8 @@ impl ServeHandler for crate::LineageRegistry {
         generation: u64,
         refetch: Vec<String>,
         system_note: Option<String>,
-    ) -> Result<cortexkit_role_llm_runner::session_change::RefreshReply, SessionChangeError> {
+        model_change: crate::model_change::RefreshChoice,
+    ) -> Result<crate::model_change::RefreshReply, SessionChangeError> {
         use cortexkit_role_llm_runner::{plan_notes::NOTES_UNTIL_REBUILD, rungs, session_change};
         let supported = self
             .store_holding(session)
@@ -4120,22 +4291,31 @@ impl ServeHandler for crate::LineageRegistry {
                 message: "the plan is not canonical JSON".into(),
             }
         })?;
-        if let Some((run_in_progress, applies_from_next_run)) = crate::plan_change::refresh_order(
-            &read.facts,
-            generation,
-            &plan_identity,
-            &policy,
-            &refetch,
-            system_note.as_deref(),
-        )? {
-            return Ok(session_change::RefreshReply::new(
-                cortexkit_role_llm_runner::baseline::PendingChange {
-                    generation,
-                    policy: policy.clone(),
-                },
-                run_in_progress,
-                applies_from_next_run,
-            ));
+        let reply = |run_in_progress, applies_from_next_run, model_from| {
+            crate::model_change::RefreshReply {
+                receipt: session_change::RefreshReply::new(
+                    cortexkit_role_llm_runner::baseline::PendingChange {
+                        generation,
+                        policy: policy.clone(),
+                    },
+                    run_in_progress,
+                    applies_from_next_run,
+                ),
+                model_from,
+            }
+        };
+        if let Some((run_in_progress, applies_from_next_run, model_from)) =
+            crate::plan_change::refresh_order_with_choice(
+                &read.facts,
+                generation,
+                &plan_identity,
+                &policy,
+                &refetch,
+                system_note.as_deref(),
+                &model_change,
+            )?
+        {
+            return Ok(reply(run_in_progress, applies_from_next_run, model_from));
         }
         let plan_model = self
             .check_plan_selection(&plan_value)
@@ -4237,24 +4417,22 @@ impl ServeHandler for crate::LineageRegistry {
         )?;
         // Durably record the accepted generation, policy and fetched manifest before replying.
         match self
-            .route_session_refresh(
+            .route_session_refresh_with_choice(
                 session,
                 generation,
                 policy.clone(),
                 Box::new(admitted.manifest),
                 refetch,
                 system_note,
+                model_change,
             )
             .await
         {
             Ok(crate::actor::SessionRefreshOutcome::Accepted {
                 run_in_progress,
                 applies_from_next_run,
-            }) => Ok(session_change::RefreshReply::new(
-                cortexkit_role_llm_runner::baseline::PendingChange { generation, policy },
-                run_in_progress,
-                applies_from_next_run,
-            )),
+                model_from,
+            }) => Ok(reply(run_in_progress, applies_from_next_run, model_from)),
             Ok(crate::actor::SessionRefreshOutcome::Reopen) => Err(SessionChangeError::Transient(
                 "the session actor is closing; retry the refresh".into(),
             )),
@@ -4438,6 +4616,7 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         run_id: broca_protocol::RunId,
         at: broca_records::record::RunCancelAt,
+        reason: Option<String>,
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
     ) -> Result<CancelResponse, ServeError> {
@@ -4446,15 +4625,22 @@ impl ServeHandler for crate::LineageRegistry {
             .resolve_cancel_authority(session, principal, scope, at)
             .await?
         {
-            crate::actor::CancelAuthority::Owner => {
+            crate::actor::CancelAuthority::Owner if reason.is_none() => {
                 return self.cancel_at(session, run_id, at).await
             }
-            crate::actor::CancelAuthority::Sender => {}
+            crate::actor::CancelAuthority::Owner | crate::actor::CancelAuthority::Sender => {}
         }
         // Refuse before opening an actor: recovery itself can write. The actor rechecks
         // the sender grant against any session.refresh accepted since this read.
         match self
-            .route_cancel_from(session, run_id, at, principal.cloned(), scope.clone())
+            .route_cancel_from_with_reason(
+                session,
+                run_id,
+                at,
+                reason,
+                principal.cloned(),
+                scope.clone(),
+            )
             .await?
         {
             CancelOutcome::ScopeRefused(refusal) => Err(ServeError::ScopeRefused(refusal)),
@@ -4534,291 +4720,13 @@ impl ServeHandler for crate::LineageRegistry {
 }
 
 #[cfg(test)]
-mod held_status_tests {
-    use super::*;
-
-    fn state(index: broca_core::RunIndexState) -> broca_core::ReconciledRunState {
-        broca_core::ReconciledRunState {
-            finish: None,
-            account_limit_pause: None,
-            spend_limit: None,
-            state: index,
-            held_calls: Vec::new(),
-            budget_detail: None,
-            context_ceiling: None,
-            ceiling_deadline_ms: None,
-            ride_wait_deadline_ms: None,
-            structured_output: None,
-            live_step: None,
-            undelivered_steers: None,
-            final_step_finish_reason: None,
-            indeterminate_tool_calls: None,
-            usage: None,
-            run_usage: Default::default(),
-            retries_used: 0,
-            error: None,
-            pause_reason: None,
-            auth_selection: None,
-            title: None,
-        }
-    }
-
-    #[test]
-    fn active_and_paused_status_omit_empty_held_calls() {
-        for index in [
-            broca_core::RunIndexState::Active,
-            broca_core::RunIndexState::Paused,
-        ] {
-            let wire = serde_json::to_value(run_status_response_with_reader_policy(
-                Some(state(index)),
-                false,
-            ))
-            .unwrap();
-            assert!(
-                wire.get("held_calls").is_none(),
-                "empty held_calls must be omitted, not null or []: {wire}"
-            );
-            let decoded: cortexkit_role_llm_runner::run::RunStatus =
-                serde_json::from_value(wire).unwrap();
-            assert!(!decoded.is_held_wait());
-            assert!(decoded.held_calls().is_empty());
-        }
-    }
-
-    #[test]
-    fn provider_held_recovery_parks_report_active_status_with_open_calls() {
-        let expected = serde_json::json!([{
-            "call_key": "lineage:4", "tool": "ask", "provider": "tools",
-            "reason": "running", "held_at_ms": 42
-        }]);
-        for index in [
-            broca_core::RunIndexState::Active,
-            broca_core::RunIndexState::Paused,
-        ] {
-            let mut reconciled = state(index.clone());
-            reconciled.pause_reason = (index == broca_core::RunIndexState::Paused)
-                .then_some(broca_protocol::PauseReason::ToolHeld);
-            reconciled
-                .held_calls
-                .push(cortexkit_role_llm_runner::run::HeldCall::new(
-                    "lineage:4",
-                    "ask",
-                    "tools",
-                    "running",
-                    42,
-                ));
-            let wire = serde_json::to_value(run_status_response_with_reader_policy(
-                Some(reconciled),
-                false,
-            ))
-            .unwrap();
-            assert_eq!(
-                wire["held_calls"], expected,
-                "open held calls must be reported on live and paused runs"
-            );
-            assert!(wire.get("deadline_ms").is_none());
-            assert_eq!(wire["state"], "active");
-            assert!(wire.get("pause_reason").is_none());
-            assert!(wire.get("reason").is_none());
-            let decoded: cortexkit_role_llm_runner::run::RunStatus =
-                serde_json::from_value(wire).unwrap();
-            assert!(decoded.is_held_wait());
-            assert_eq!(decoded.held_calls()[0].tool(), "ask");
-            assert!(!cortexkit_role_tool_provider::result::is_person_wait(
-                decoded.held_calls()[0].reason()
-            ));
-        }
-    }
-}
+mod held_status_tests;
 
 #[cfg(test)]
-mod paused_auth_tests {
-    use super::run_status_response_with_reader_policy;
-
-    #[test]
-    fn paused_auth_uses_frozen_identity_and_open_path_vocabulary() {
-        for (frozen, wire) in [
-            ("routed", "routed"),
-            ("pinned", "pinned"),
-            ("disabled", "default"),
-            ("unreachable", "default"),
-            ("unsupported", "default"),
-            ("single_candidate", "default"),
-            ("legacy_static", "default"),
-            ("candidates_unknown", "default"),
-            ("auth_required", "default"),
-            ("future_choice", "future_choice"),
-        ] {
-            for reason in [
-                broca_protocol::PauseReason::Restart,
-                broca_protocol::PauseReason::AuthRequired,
-            ] {
-                let state = broca_core::ReconciledRunState {
-                    finish: None,
-                    account_limit_pause: None,
-                    spend_limit: None,
-                    held_calls: Vec::new(),
-                    run_usage: Default::default(),
-                    budget_detail: None,
-                    context_ceiling: None,
-                    ceiling_deadline_ms: None,
-                    structured_output: None,
-                    live_step: None,
-                    title: None,
-                    state: broca_core::RunIndexState::Paused,
-                    undelivered_steers: None,
-                    final_step_finish_reason: None,
-                    indeterminate_tool_calls: None,
-                    usage: None,
-                    retries_used: 0,
-                    error: None,
-                    pause_reason: Some(reason),
-                    auth_selection: Some(broca_records::record::AuthSelection {
-                        billing_vault_facts: None,
-                        auth_method: None,
-                        credential_id: "requested-key".into(),
-                        resolved_credential_id: Some("resolved-key".into()),
-                        account_ref: Some("7b66addd-0000-4000-8000-000000000001".into()),
-                        vault_request: None,
-                        account_decision: Some(broca_records::record::AccountDecision {
-                            path: frozen.into(),
-                            conversation_key: None,
-                            conversation_key_source: None,
-                            admission_id: None,
-                            decision_id: None,
-                            routed_ref: None,
-                        }),
-                    }),
-                    ride_wait_deadline_ms: None,
-                };
-                let value = serde_json::to_value(run_status_response_with_reader_policy(
-                    Some(state.clone()),
-                    false,
-                ))
-                .unwrap();
-                assert_eq!(value["auth_selection"], "requested-key");
-                assert_eq!(value["auth"]["path"], wire);
-                assert_eq!(value["auth"]["credential_id"], "resolved-key");
-                assert_eq!(
-                    value["auth"]["account_ref"],
-                    "7b66addd-0000-4000-8000-000000000001"
-                );
-                let mut legacy = state;
-                let selection = legacy.auth_selection.as_mut().unwrap();
-                selection.resolved_credential_id = None;
-                selection.account_ref = None;
-                selection.account_decision = None;
-                let value = serde_json::to_value(run_status_response_with_reader_policy(
-                    Some(legacy.clone()),
-                    false,
-                ))
-                .unwrap();
-                assert_eq!(
-                    value["auth"],
-                    serde_json::json!({"credential_id": "requested-key"})
-                );
-                legacy
-                    .auth_selection
-                    .as_mut()
-                    .unwrap()
-                    .credential_id
-                    .clear();
-                let value = serde_json::to_value(run_status_response_with_reader_policy(
-                    Some(legacy.clone()),
-                    false,
-                ))
-                .unwrap();
-                assert!(value.get("auth_selection").is_none());
-                legacy.auth_selection = None;
-                let value = serde_json::to_value(run_status_response_with_reader_policy(
-                    Some(legacy),
-                    false,
-                ))
-                .unwrap();
-                assert!(value.get("auth").is_none());
-                assert!(value.get("auth_selection").is_none());
-            }
-        }
-    }
-}
+mod paused_auth_tests;
 
 #[cfg(test)]
-mod context_ceiling_tests {
-    use super::*;
-    fn reconciled(state: broca_core::RunIndexState) -> broca_core::ReconciledRunState {
-        broca_core::ReconciledRunState {
-            finish: None,
-            account_limit_pause: None,
-            spend_limit: None,
-            held_calls: Vec::new(),
-            state,
-            context_ceiling: None,
-            ceiling_deadline_ms: None,
-            ride_wait_deadline_ms: None,
-            budget_detail: None,
-            structured_output: None,
-            live_step: None,
-            undelivered_steers: None,
-            final_step_finish_reason: None,
-            indeterminate_tool_calls: None,
-            usage: None,
-            run_usage: Default::default(),
-            retries_used: 0,
-            error: None,
-            pause_reason: None,
-            auth_selection: None,
-            title: None,
-        }
-    }
-    #[test]
-    fn a_ceiling_wait_status_is_active_with_reason_and_absolute_deadline() {
-        let mut state = reconciled(broca_core::RunIndexState::Active);
-        state.ceiling_deadline_ms = Some(123_456);
-        let wire = serde_json::to_value(run_status_response_with_reader_policy(Some(state), false))
-            .unwrap();
-        assert_eq!(wire["state"], "active");
-        assert_eq!(
-            wire["reason"],
-            cortexkit_role_llm_runner::run::RUN_REASON_CONTEXT_CEILING_WAIT
-        );
-        assert_eq!(wire["deadline_ms"], 123_456);
-        assert!(wire.get("pause_reason").is_none());
-    }
-    #[test]
-    fn a_ceiling_terminal_status_carries_detail_without_a_provider_error() {
-        let mut state = reconciled(broca_core::RunIndexState::ContextCeiling);
-        state.context_ceiling = Some(broca_protocol::ContextCeilingDetail::new(
-            100,
-            90,
-            "view_timeout",
-        ));
-        let wire = serde_json::to_value(run_status_response_with_reader_policy(Some(state), false))
-            .unwrap();
-        assert_eq!(wire["state"], "context_ceiling");
-        assert_eq!(
-            wire["context_ceiling"],
-            serde_json::json!({"window":100,"size":90,"cause":"view_timeout"})
-        );
-        assert!(wire.get("error").is_none());
-        assert!(wire.get("deadline_ms").is_none());
-    }
-    /// A rewrite ride's reported wait is a runner-owned wait (llm-runner 0.5.2 §6): the
-    /// active run carries its `deadline_ms`, with the display reason `compaction_wait`, and the
-    /// role's `RunStatus` reads it as a wait until that deadline.
-    #[test]
-    fn a_ride_wait_reports_compaction_wait_by_its_deadline() {
-        let mut state = reconciled(broca_core::RunIndexState::Active);
-        state.ride_wait_deadline_ms = Some(234_567);
-        let wire = serde_json::to_value(run_status_response_with_reader_policy(Some(state), false))
-            .unwrap();
-        assert_eq!(wire["state"], "active");
-        assert_eq!(wire["reason"], "compaction_wait");
-        assert_eq!(wire["deadline_ms"], 234_567);
-        let status: cortexkit_role_llm_runner::run::RunStatus =
-            serde_json::from_value(wire).unwrap();
-        assert_eq!(status.runner_wait_until(), Some(234_567));
-    }
-}
+mod context_ceiling_tests;
 
 fn media_preflight_error(error: broca_core::RunError) -> ServeError {
     match error {
@@ -4853,109 +4761,4 @@ fn vault_reload_refusal_matches_transient_for_media_preflight() {
 }
 
 #[cfg(test)]
-mod typed_store_read_tests {
-    use super::{
-        authorization_read_checked, change_read_from_checked, ChangeRead, ServeError,
-        SessionChangeError,
-    };
-    use crate::store_reads::{query, query::Query, PlanChangeRead, StoreReadReply};
-
-    fn check_reply_mismatch() -> ServeError {
-        query::HeldCalls::check_reply(StoreReadReply::Baseline(Ok(None)))
-            .expect_err("a Baseline reply does not answer a HeldCalls question")
-    }
-
-    fn word_wal(message: String) -> String {
-        format!("cannot read the session's log: {message}")
-    }
-
-    fn assert_transient(got: Result<ChangeRead, SessionChangeError>, expected: String) {
-        match got {
-            Err(SessionChangeError::Transient(message)) => assert_eq!(message, expected),
-            other => panic!("expected Transient({expected:?}), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn plan_change_checked_layers_separate_mismatch_from_same_words_outer_error() {
-        let mismatch = check_reply_mismatch();
-        let ServeError::Open(bare, _) = &mismatch else {
-            panic!("check_reply mismatch is ServeError::Open, got {mismatch:?}");
-        };
-        let bare = bare.clone();
-        assert_ne!(word_wal(format!("{mismatch:?}")), bare);
-
-        assert_transient(
-            change_read_from_checked(Ok(Some(Err(mismatch.clone()))), word_wal),
-            bare,
-        );
-        // The identical error in the outer slot is an ordinary read refusal, not a mismatch.
-        assert_transient(
-            change_read_from_checked(Err(mismatch.clone()), word_wal),
-            word_wal(format!("{mismatch:?}")),
-        );
-        assert_transient(
-            change_read_from_checked(Ok(Some(Ok(Err("fold broke".into())))), word_wal),
-            word_wal("fold broke".into()),
-        );
-        let Ok(default_read) = change_read_from_checked(Ok(None), word_wal) else {
-            panic!("a missing session is ChangeRead::default()");
-        };
-        assert!(default_read.first_run.is_none() && default_read.opener.is_none());
-        let Ok(read) = change_read_from_checked(
-            Ok(Some(Ok(Ok(PlanChangeRead(ChangeRead {
-                opener: Some("op".into()),
-                ..ChangeRead::default()
-            }))))),
-            word_wal,
-        ) else {
-            panic!("a matching Ok reply is Ok");
-        };
-        assert_eq!(read.opener.as_deref(), Some("op"));
-    }
-
-    #[test]
-    fn authorization_read_checked_layers_reword_only_non_mismatch_errors() {
-        // Models read_error_after_retention once the session has been removed meanwhile.
-        let removed = |error: ServeError| match error {
-            ServeError::Open(..) => ServeError::UnknownSession,
-            other => other,
-        };
-        let mismatch = check_reply_mismatch();
-        let ServeError::Open(expected_message, expected_class) = &mismatch else {
-            panic!("check_reply mismatch is ServeError::Open, got {mismatch:?}");
-        };
-
-        match authorization_read_checked(Ok(Some(Err(mismatch.clone()))), removed) {
-            Some(Err(ServeError::Open(message, class))) => {
-                assert_eq!(&message, expected_message);
-                assert_eq!(&class, expected_class);
-            }
-            other => panic!("a mismatch must not be reclassified by retention, got {other:?}"),
-        }
-        assert!(matches!(
-            authorization_read_checked(Err(mismatch.clone()), removed),
-            Some(Err(ServeError::UnknownSession))
-        ));
-        assert!(matches!(
-            authorization_read_checked(Ok(Some(Ok(Err(mismatch)))), removed),
-            Some(Err(ServeError::UnknownSession))
-        ));
-        assert!(matches!(
-            authorization_read_checked(
-                Err(ServeError::Expired {
-                    expired_at_ms: 1234
-                }),
-                removed
-            ),
-            Some(Err(ServeError::Expired {
-                expired_at_ms: 1234
-            }))
-        ));
-        assert!(authorization_read_checked(Ok(None), removed).is_none());
-        assert!(matches!(
-            authorization_read_checked(Ok(Some(Ok(Ok(())))), removed),
-            Some(Ok(()))
-        ));
-    }
-}
+mod typed_store_read_tests;

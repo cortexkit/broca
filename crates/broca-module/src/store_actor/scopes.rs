@@ -181,6 +181,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         run_id: &RunId,
         at: broca_records::record::RunCancelAt,
+        reason: Option<String>,
         principal: Option<&BindPrincipal>,
         scope: &SendScope,
     ) -> CancelOutcome {
@@ -188,7 +189,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(by_grant) => by_grant,
             Err(refused) => return refused,
         };
-        let outcome = self.cancel(run_id, at).await;
+        let outcome = self.cancel_with_reason(run_id, at, reason).await;
         if let (true, CancelOutcome::Ack, Some(sender)) = (by_grant, &outcome, principal) {
             tracing::info!(
                 session = ?self.key,

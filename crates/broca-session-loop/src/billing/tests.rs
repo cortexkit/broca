@@ -10,6 +10,8 @@ use futures::executor::block_on;
 use super::{billing_records, run_records};
 use crate::parts::MemoryParts;
 
+mod first_step_grant;
+
 /// A stored history: its records and setup parts, as the converter that moved sessions from the
 /// old storage wrote them. In `log`, run `r1` ends and is warmed twice, once after `r2`
 /// started; `r2` pauses, then continues to its end; `r3` pauses and never ends. Every run
@@ -211,6 +213,7 @@ fn kinds(records: &[BillingRecord]) -> Vec<String> {
             BillingEvent::RunStarted { run_id, .. } => format!("run_started {}", run_id.0),
             BillingEvent::ConfigRefrozen { .. } => "config_refrozen".into(),
             BillingEvent::AuthRefrozen { .. } => "auth_refrozen".into(),
+            BillingEvent::ModelSettings { .. } => "model_settings".into(),
             BillingEvent::StepFinished { .. } => "step_finished".into(),
             BillingEvent::StepRefused { .. } => "step_refused".into(),
             BillingEvent::StoppedAttempt { .. } => "stopped_attempt".into(),

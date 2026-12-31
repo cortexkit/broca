@@ -88,6 +88,24 @@ recorded at plan version 6 can write this field, and only for a reply whose clea
 The store adds that name to the state root's required reader features before appending the reply,
 so an older build refuses the state root rather than exposing different text.
 
+`ModelChange` (ledger kind 124) requires `record-fields/v39`. The transition keeps the
+original `RunStart` intact: its `Sending` record supplies the model settings needed from
+that request on and starts another rendering episode of the same run. `Failed` can restore
+the prior settings before the new model answers. Assistant or step-end evidence settles
+the new settings even if an explicit `Done` is absent. A checkpoint keeps both settings
+while the outcome is unresolved, including both sets of setup references.
+When a seal or repair copies transcript records into a log whose ledger is already sealed,
+the checkpoint keeps the model boundaries needed to interpret those copied records. Opening
+the log replays each boundary at its original position without reading the sealed ledger.
+
+A reader that does not initiate model changes continues a run left at `Sending` under
+its new settings. At `Asked` it continues under the old settings while returning the unused
+admission in the background. After routing answers, it writes `Dropped` if the question is
+still open. `Dropped` after `Sending` means that no request had left for the new model: the old
+settings apply again. If the process stops first, recovery can repeat the release for the same
+admission id, but cannot release a second admission. When `Failed` keeps a new routing
+request for the prior model, routing must admit that request before the run sends again.
+
 The repetition checkpoint's optional cycle window takes no floor name. A reader that drops it
 loses only the cycle count from before the cut and starts a fresh window. In contrast, the frozen
 render config value `repetition_rules = 3` takes `record-fields/v7`: an older reader cannot

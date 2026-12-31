@@ -47,9 +47,13 @@ pub(super) const VAULT_AWAY_CACHED: &str = "Credential Vault doesn't answer. Cha
                                             with `ck health claustrum`.";
 pub(super) const NO_MODEL_LIST: &str = "The list of AI models hasn't arrived, so no chat can \
                                         start a turn yet. See why with `ck health fusiform`.";
+pub(super) const MODEL_LIST_WITHDRAWN: &str =
+    "The list of AI models was withdrawn. No chat can go \
+                                               on until a new list arrives, which happens by \
+                                               itself. See why with `ck health fusiform`.";
 pub(super) const OLD_MODEL_LIST: &str = "The list of AI models couldn't be renewed several times. \
-                                         Chats go on with the last one. See why with \
-                                         `ck health fusiform`.";
+                                         Chats go on with the last one as long as Model Catalog \
+                                         confirms it. See why with `ck health fusiform`.";
 pub(super) const LATE_RESULTS_REBUILD: &str = "Broca is looking up again which tool results its \
                                                chats still wait for. A result that comes later \
                                                than its call can take longer until that's done.";
@@ -84,6 +88,7 @@ pub(super) fn look(
     vault: &VaultReading,
     now_ms: i64,
     catalog_cache: Option<&broca_catalog::CatalogCache>,
+    list_withdrawn: bool,
     registry: &LineageRegistry,
     bus_connector: Option<&NatsConnector>,
     database_faults: &[String],
@@ -117,6 +122,11 @@ pub(super) fn look(
         }
         _ => "disconnected",
     };
+    // Before the other reasons about the list: a withdrawn one isn't renewed either, and the
+    // sentence for that says that chats go on.
+    if list_withdrawn {
+        faults.add("model catalog withdrawn", MODEL_LIST_WITHDRAWN);
+    }
     let mut catalog_info = None;
     let catalog = catalog_cache.map(|cache| {
         let health = cache.health(now_ms);
@@ -260,6 +270,7 @@ mod tests {
             VAULT_AWAY,
             VAULT_AWAY_CACHED,
             NO_MODEL_LIST,
+            MODEL_LIST_WITHDRAWN,
             OLD_MODEL_LIST,
             LATE_RESULTS_REBUILD,
             DECISIONS_DAMAGED,

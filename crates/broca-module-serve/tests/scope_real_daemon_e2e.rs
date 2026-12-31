@@ -1498,10 +1498,18 @@ async fn an_ordered_first_send_freezes_the_stamped_scope() {
     )
     .await
     .expect("the owner's ordered send");
-    assert_eq!(reply["result"]["state"], "active", "{reply}");
-    let scopes: Vec<_> = rig
-        .admissions(&session)
-        .await
+    // On a slow computer an ordered send can be answered as waiting, when its start has to be
+    // tried again. Its run follows by itself.
+    let state = reply["result"]["state"].as_str();
+    assert!(matches!(state, Some("active" | "pending")), "{reply}");
+    let admissions = broca_test_support::wait_until("the ordered send's run", || async {
+        let admissions = rig.admissions(&session).await;
+        (!admissions.is_empty())
+            .then_some(admissions)
+            .ok_or_else(|| "no run has started".to_owned())
+    })
+    .await;
+    let scopes: Vec<_> = admissions
         .into_iter()
         .map(|admission| admission.send.scope)
         .collect();

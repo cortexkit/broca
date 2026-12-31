@@ -343,6 +343,7 @@ pub struct Complete {
     poll: Duration,
     /// How long a run broca cancelled is waited on to stop; [`STOP_WAIT`] unless a test sets it.
     stop_wait: Duration,
+    spending_wait: bool,
     /// Calls running in this process, by key: a concurrent repeat of a key with the same
     /// arguments and scope waits for the first.
     flights: Mutex<HashMap<String, Flight>>,
@@ -390,6 +391,7 @@ impl Complete {
             clock: Arc::new(crate::system_one::now_ms),
             poll: Duration::from_millis(250),
             stop_wait: STOP_WAIT,
+            spending_wait: broca_module::spend_card::waits_for_spending_checks(),
             flights: Mutex::new(HashMap::new()),
         }
     }
@@ -1129,8 +1131,13 @@ impl Complete {
         };
         match self.wait(&session, &run_id).await {
             Ok((result, stop)) => {
-                let (answer, spend_nanos, tokens) =
-                    finish(&call.request, frozen, &result, stop, call.ceiling_nanos);
+                let spending_end = self
+                    .spending_wait
+                    .then(|| finish_spending(frozen, &result, stop.as_ref(), call.ceiling_nanos))
+                    .flatten();
+                let (answer, spend_nanos, tokens) = spending_end.unwrap_or_else(|| {
+                    finish(&call.request, frozen, &result, stop, call.ceiling_nanos)
+                });
                 (
                     answer,
                     Some(Ended {
@@ -1144,9 +1151,9 @@ impl Complete {
         }
     }
 
-    /// Wait for the run to end, and say whether broca stopped it. A run that pauses is stopped,
-    /// since a tool call can't wait on a person signing in or an account limit resetting, and so
-    /// is one that runs past [`MAX_RUN`]. A run paused for a restart is left alone: the restarted
+    /// Wait for the run to end, and say whether broca stopped it. A tool call can't wait for a
+    /// person to sign in or approve spending. It can wait for the run's first spending check,
+    /// which already has its own bound. A run paused for a restart is left alone: the restarted
     /// broca goes on with it, and a repeat of the key reads its answer there. A stopped run that is
     /// still active or paused after `stop_wait` is answered as unread: broca didn't see it end.
     async fn wait(
@@ -1155,6 +1162,8 @@ impl Complete {
         run_id: &RunId,
     ) -> Result<(RunResultResponse, Option<Stop>), Refusal> {
         let deadline = tokio::time::Instant::now() + MAX_RUN;
+        let context = broca_session_loop::spend_limit::CallSpendContext::current();
+        let spending_end = context.deadline.map_or(deadline, |end| end.min(deadline));
         let mut stop = None;
         let mut stop_by = None;
         loop {
@@ -1168,7 +1177,12 @@ impl Complete {
                         format!("the completion's run could not be read: {error}"),
                     )
                 })?;
+            let checking_spend = self.spending_wait
+                && result.state == "paused"
+                && result.reason.as_deref()
+                    == Some(broca_protocol::PauseReason::SpendCheck.as_str());
             match (result.state.as_str(), &stop) {
+                ("completed", Some(Stop::SpendCheck)) => return Ok((result, None)),
                 ("active" | "paused", Some(_)) => {
                     if stop_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
                         return Err(refused(
@@ -1187,6 +1201,21 @@ impl Complete {
                 ("active", None) if tokio::time::Instant::now() < deadline => {}
                 ("paused", None)
                     if paused_for_restart(&result) && tokio::time::Instant::now() < deadline => {}
+                ("paused", None) if checking_spend => {
+                    if context.cancel.is_cancelled() || tokio::time::Instant::now() >= spending_end
+                    {
+                        stop = Some(Stop::SpendCheck);
+                        stop_by = Some(tokio::time::Instant::now() + self.stop_wait);
+                        let _ = self.sessions.cancel(session, run_id.clone()).await;
+                    } else {
+                        tokio::select! {
+                            () = context.cancel.cancelled() => {},
+                            () = tokio::time::sleep_until(spending_end) => {},
+                            () = tokio::time::sleep(self.poll) => {},
+                        }
+                        continue;
+                    }
+                }
                 ("active", None) => {
                     stop = Some(Stop::TimedOut);
                     stop_by = Some(tokio::time::Instant::now() + self.stop_wait);
@@ -1211,6 +1240,8 @@ struct Ended {
     tokens: (Option<u64>, Option<u64>),
 }
 
+type FinishedAttempt = (Answer, u64, (Option<u64>, Option<u64>));
+
 /// Why broca stopped a completion's run before it ended on its own.
 #[derive(Debug, PartialEq)]
 enum Stop {
@@ -1218,6 +1249,8 @@ enum Stop {
     Paused(String),
     /// The run ran past [`MAX_RUN`].
     TimedOut,
+    /// The caller stopped waiting while the run was checking spending.
+    SpendCheck,
 }
 
 /// Releases the record's hold when the call ends, whichever way it ends.
@@ -1518,6 +1551,52 @@ fn send_request(
     Ok(send)
 }
 
+/// A stopped or unanswered spending check cannot bill the caller for a model request that
+/// never went out. Preserve the original error wording and any repair detail.
+fn finish_spending(
+    frozen: &Frozen,
+    result: &RunResultResponse,
+    stop: Option<&Stop>,
+    ceiling: u64,
+) -> Option<FinishedAttempt> {
+    use broca_session_loop::spend_limit::{CheckWait, SpendUnavailable};
+    let (message, causes) = match &result.error {
+        Some(error)
+            if error.as_inner().provider_code.as_deref() == Some(SpendUnavailable::CODE) =>
+        {
+            let wire = serde_json::to_value(error).ok()?;
+            (
+                error.as_inner().message.clone(),
+                wire["detail"].get("causes").cloned(),
+            )
+        }
+        _ if stop == Some(&Stop::SpendCheck) && result.state == "cancelled" => {
+            (CheckWait::unavailable().message, None)
+        }
+        _ => return None,
+    };
+    let usage = &result.usage;
+    let measured = tool_usage(usage);
+    let (spend, debit) = match cost_of(usage, frozen) {
+        Some(nanos) => (Spend::Measured(usd(nanos)), nanos),
+        None if usage.steps == 0 && usage.stopped_steps.unwrap_or(0) == 0 => (Spend::Nothing, 0),
+        None => (Spend::Unknown, ceiling),
+    };
+    let refusal = spend.mark(
+        Refusal::new(SpendUnavailable::CODE, message)
+            .with_detail(batch::RefusalDetail::new(batch::ErrorClass::Permanent)),
+    );
+    let mut body = serde_json::to_value(refusal).expect("refusal encodes");
+    if let Some(causes) = causes {
+        body["detail"]["causes"] = causes;
+    }
+    Some((
+        Err(serde_json::to_vec(&body).expect("refusal encodes")),
+        debit,
+        (measured.input_tokens, measured.output_tokens),
+    ))
+}
+
 /// The answer, spend and measured tokens of an attempt whose run ended.
 fn finish(
     request: &complete::Request,
@@ -1525,7 +1604,7 @@ fn finish(
     result: &RunResultResponse,
     stop: Option<Stop>,
     ceiling_nanos: u64,
-) -> (Answer, u64, (Option<u64>, Option<u64>)) {
+) -> FinishedAttempt {
     let usage = &result.usage;
     let measured = tool_usage(usage);
     let tokens = (measured.input_tokens, measured.output_tokens);
@@ -1542,7 +1621,7 @@ fn finish(
                 ),
                 false,
             ),
-            None => run_refusal(result),
+            Some(Stop::SpendCheck) | None => run_refusal(result),
         };
         // A free refusal does not erase an earlier stream or a possibly sent attempt recovered
         // after a crash.
@@ -1852,7 +1931,13 @@ fn undelivered(error: &ServeError) -> Option<Vec<u8>> {
     let refusal = || Some(unspent(send_refusal(error)));
     // A send left behind by a session that went on elsewhere has no recorded end, so this reason
     // is the only one that no `SendEndReason` names.
-    if reason == Some(cortexkit_role_llm_runner::send::REASON_SESSION_MOVED) {
+    if matches!(
+        reason,
+        Some(
+            cortexkit_role_llm_runner::send::REASON_SESSION_MOVED
+                | broca_protocol::error::SPEND_CHECK_UNAVAILABLE
+        )
+    ) {
         return refusal();
     }
     // The error carries the end only by name: the reason, or the outcome when there is none. It

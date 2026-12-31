@@ -157,8 +157,10 @@ impl Disposition {
 /// Whether a registered call still needs its feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistrationState {
-    /// Written before the call's key was sent; the call has not been seen in its log yet.
+    /// An older registration or one rebuilt from the chat. The epoch can be the run's.
     Registered,
+    /// The registered scope is the dispatch route's, not a reconstruction from the run.
+    DispatchScoped,
     /// A terminal was written for the call, or its batch commit barrier or seal was recorded, so
     /// the feed no longer has to wait for it. The row is kept so a later entry is still classed.
     Settled,
@@ -167,8 +169,11 @@ pub enum RegistrationState {
 impl RegistrationState {
     fn from_str(value: &str) -> Self {
         match value {
+            "registered" => RegistrationState::Registered,
             "settled" => RegistrationState::Settled,
-            _ => RegistrationState::Registered,
+            // Only a known older state can use the wider epoch check. Earlier readers
+            // treat any non-settled state as registered and require an exact match.
+            _ => RegistrationState::DispatchScoped,
         }
     }
 }
@@ -863,7 +868,8 @@ impl LateResultsStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        insert_calls(&transaction, calls)?;
+        // Backfill and recovery must never certify a run's epoch as a dispatch epoch.
+        insert_calls(&transaction, calls, Origin::Recovery)?;
         transaction.commit().map_err(|error| error.to_string())?;
         self.held_history
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1137,7 +1143,16 @@ fn mark_registered(root: &Path) -> Result<(), String> {
     sync_marker(root, REGISTRATION_MARKER)
 }
 
-fn insert_calls(transaction: &Connection, calls: &[LateResultRegistration]) -> Result<(), String> {
+enum Origin {
+    Dispatch,
+    Recovery,
+}
+
+fn insert_calls(
+    transaction: &Connection,
+    calls: &[LateResultRegistration],
+    origin: Origin,
+) -> Result<(), String> {
     transaction
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS held_withdrawals (
@@ -1148,13 +1163,18 @@ fn insert_calls(transaction: &Connection, calls: &[LateResultRegistration]) -> R
         .map_err(|error| error.to_string())?;
     for call in calls {
         let json = serde_json::to_string(call).map_err(|error| error.to_string())?;
+        let state = if matches!(origin, Origin::Dispatch) && call.scope.is_some() {
+            "dispatch_scoped"
+        } else {
+            "registered"
+        };
         // A repeated registration must name exactly the same lineage and scope. Never
         // retarget an already-issued provider key to a different session.
         let changed = transaction.execute(
-            "INSERT INTO registrations (module, call_key, lineage, registration, state) VALUES (?1, ?2, ?3, ?4, 'registered')
+            "INSERT INTO registrations (module, call_key, lineage, registration, state) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (module, call_key) DO UPDATE SET registration = excluded.registration
                  WHERE registrations.registration = excluded.registration",
-            params![canonical_module(&call.module), call.call_key, call.lineage, json],
+            params![canonical_module(&call.module), call.call_key, call.lineage, json, state],
         ).map_err(|error| error.to_string())?;
         if changed != 1 {
             return Err("late-results key already registered to another session or scope".into());
@@ -1199,8 +1219,8 @@ fn advance_unsent(
     let before = serde_json::to_string(original).map_err(|error| error.to_string())?;
     let after = serde_json::to_string(&updated).map_err(|error| error.to_string())?;
     for sql in [
-        "UPDATE registrations SET registration=?4 WHERE module=?1 AND call_key=?2
-         AND registration=?3 AND state='registered'",
+        "UPDATE registrations SET registration=?4, state='dispatch_scoped' WHERE module=?1 AND call_key=?2
+          AND registration=?3 AND state IN ('registered', 'dispatch_scoped')",
         "UPDATE held_withdrawals SET registration=?4 WHERE module=?1 AND call_key=?2
          AND registration=?3 AND state='watching' AND attempts=0",
     ] {

@@ -41,6 +41,9 @@ use tokio::sync::OnceCell;
 
 mod cut_in_part;
 mod fallback;
+pub(crate) mod folder_claim;
+#[cfg(test)]
+pub(crate) mod folder_observation;
 mod sealed_formats;
 mod waiting_send;
 
@@ -237,6 +240,7 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         plan_reply: None,
         last_run_error,
         model,
+        model_change: None,
         service_tier,
         usage: usage.filter(|usage| usage.consistent()),
         last_ordinal: served.newest_in_chat(),
@@ -460,6 +464,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         applied_in_run.as_deref().or(latest_manifest.as_deref()),
     );
     reply.waiting_send = Box::pin(waiting_send::project(session)).await?;
+    reply.model_change = latest.and_then(crate::model_change::visible_wait);
     let mut clock = crate::store_awaits::HeadClock::default();
     if let Some(last) = &mut reply.last_run_state {
         let finished = latest
@@ -633,6 +638,34 @@ async fn model_cut<B: SessionBackend>(
     Ok(Some(ModelCut::Own(first, cut)))
 }
 
+/// Read from the same actor that admitted the turn. If that actor closes, a cached
+/// head from before the start cannot confirm whether the turn got its folder.
+async fn after_start(
+    handle: crate::registry::ActorHandle,
+) -> Result<StoreHead, crate::serve::ServeError> {
+    use crate::store_reads::{StoreReadOutcome, StoreReadReply};
+    let retry = || {
+        crate::serve::ServeError::Open(
+            "The chat closed during the folder check. Read its status again.".into(),
+            Some(broca_protocol::ErrorClass::Transient),
+        )
+    };
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    handle
+        .send(crate::session_cmd::LineageCmd::HeadAfterStart { reply })
+        .await
+        .map_err(|_| retry())?;
+    crate::store_reads::turn::place_taken().await;
+    match answer.await.map_err(|_| retry())? {
+        StoreReadOutcome::Served(reply) => match *reply {
+            StoreReadReply::Head(head) => head.map(|head| *head),
+            _ => Err(crate::store_reads::mismatched()),
+        },
+        StoreReadOutcome::Refused(error) => Err(error),
+        StoreReadOutcome::Reopen | StoreReadOutcome::Stored { .. } => Err(retry()),
+    }
+}
+
 /// Serves `session.head` for the session `key`, kept in the session store: the head built from a
 /// read-only load of the session, the input profile it names, the session's prompt-cache clock,
 /// and what the caller (`principal`, bound with `scope`) may send.
@@ -643,6 +676,29 @@ pub(crate) async fn serve_head(
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
 ) -> Result<broca_wire::HeadResponse, crate::serve::ServeError> {
+    let owner = matches!(scope, SendScope::Stamped(bind)
+        if bind.kind == broca_protocol::ScopeKind::Head && bind.scope.run_id.is_none()
+            && bind.scope.flow_id.is_none() && principal == Some(&bind.scope.owner));
+    let built = match owner.then(|| registry.open_handle(key)).flatten() {
+        Some(handle) => Some(Box::pin(after_start(handle)).await?),
+        None => ordinary_head(registry, store, key).await?,
+    };
+    let Some(mut built) = built else {
+        return Ok(broca_wire::HeadResponse::default());
+    };
+    let addr = broca_core::session_addr(key);
+    built.read_cut(store, &addr).await;
+    // Finding the first message still in the model's view can open an earlier part.
+    // Read formats second so that part's head need not be opened twice.
+    built.read_formats(store, &addr).await;
+    Ok(finish_head(registry, store, key, built, principal, scope).await)
+}
+
+async fn ordinary_head(
+    registry: &crate::registry::LineageRegistry,
+    store: &crate::store_open::StoreRuntime,
+    key: &BindIdentity,
+) -> Result<Option<StoreHead>, crate::serve::ServeError> {
     use crate::store_reads::query;
     let addr = broca_core::session_addr(key);
     let saw_actor = matches!(registry.slot_state(key), Some("open" | "closing"));
@@ -673,7 +729,7 @@ pub(crate) async fn serve_head(
                 Some((built, served_at)) => (*built?, served_at),
                 // The session's creation never committed, so it holds nothing: this is the
                 // answer for a session never written.
-                None => return Ok(broca_wire::HeadResponse::default()),
+                None => return Ok(None),
             };
             // Kept only when it was built from the session as stored at the position probed,
             // with no actor holding it, so the head is the one that position holds.
@@ -685,13 +741,7 @@ pub(crate) async fn serve_head(
             built
         }
     };
-    let mut built = built;
-    let addr = broca_core::session_addr(key);
-    built.read_cut(store, &addr).await;
-    // After the cut, which opens the part that it lies in: the head of an open part isn't read
-    // again.
-    built.read_formats(store, &addr).await;
-    Ok(finish_head(registry, store, key, built, principal, scope).await)
+    Ok(Some(built))
 }
 
 /// Adds the same caller and runtime fields to an ordinary head or a release refusal's head. An

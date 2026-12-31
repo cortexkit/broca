@@ -155,6 +155,7 @@ async fn stale_closed_matches_leave_the_previous_route_streams_and_bound_log_unt
             tokio::time::resume();
         }
         let logs = BoundLog::default();
+        broca_test_support::keep_log_interest();
         let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(logs.clone()));
         ingress
             .finish(completion)

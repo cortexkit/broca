@@ -34,7 +34,6 @@ use std::sync::{Arc, Mutex};
 
 mod media_generation;
 pub mod outgoing;
-#[cfg(test)]
 pub(crate) mod replacement;
 mod source;
 mod walks;
@@ -755,6 +754,11 @@ struct Walk {
     /// Usage over every start bearing the run's id, including stopped attempts.
     usage: broca_protocol::usage::RunUsage,
     usage_model: Option<(broca_protocol::ModelHandle, Option<String>)>,
+    settings: Option<broca_session_store::fold::operations::RecordedSettings>,
+    model_changed: bool,
+    first_request_tier: Option<String>,
+    mixed_request_tiers: bool,
+    noted_attempt_tier: Option<u64>,
     steps: broca_core::step_usage::RunUsageSteps,
     /// Whether the records walked now belong to one of this run's starts.
     usage_active: bool,
@@ -798,6 +802,11 @@ impl Walk {
             run_id: run_id.to_owned(),
             usage: Default::default(),
             usage_model: None,
+            settings: None,
+            model_changed: false,
+            first_request_tier: None,
+            mixed_request_tiers: false,
+            noted_attempt_tier: None,
             steps: Default::default(),
             usage_active: false,
             active_run: None,
@@ -834,8 +843,39 @@ impl Walk {
 
     fn record(&mut self, seq: u64, record: &Record, parts: &dyn Parts) -> Result<(), StatusError> {
         let ours = self.ours();
+        let changed = self
+            .settings
+            .as_mut()
+            .is_some_and(|settings| settings.observe(seq, record));
         match record {
-            Record::RunStart(start) => self.run_start(start, parts)?,
+            Record::RunStart(start) => {
+                self.settings = (start.run_id == self.run_id).then(|| {
+                    broca_session_store::fold::operations::RecordedSettings::new(seq, start)
+                });
+                self.run_start(start, parts)?;
+            }
+            Record::ModelChange(_) if changed => {
+                if let Some(entry) = self.settings.as_ref().and_then(|settings| settings.at(seq)) {
+                    let config = broca_session_loop::run::run_config_at(entry, parts)
+                        .map_err(|error| damaged(format!("the run's model settings: {error:?}")))?;
+                    self.usage_model = Some((config.model, config.variant));
+                    self.auth_selection = config.auth_selection;
+                    self.frozen_structured_output = broca_protocol::structured_output::FrozenStructuredOutput::from_frozen_render_config(
+                        Some(&config.frozen_render_config),
+                    );
+                    self.steps
+                        .run_started(&mut self.usage, &config.frozen_render_config);
+                    self.frozen_finish_config = Arc::new(config.frozen_render_config);
+                    self.model_changed = true;
+                }
+            }
+            Record::ConfigRefrozen(refrozen) if refrozen.run_id == self.run_id => {
+                if self.model_changed {
+                    self.steps
+                        .run_started(&mut self.usage, &refrozen.render_config);
+                    self.frozen_finish_config = Arc::new(refrozen.render_config.clone());
+                }
+            }
             Record::Event(event) => self.event(event)?,
             Record::CeilingDecided(decided) if ours => {
                 let detail: Option<broca_protocol::ContextCeilingDetail> = decided
@@ -885,7 +925,22 @@ impl Walk {
                     }
                 }
                 if self.usage_active {
-                    let shares = shares(&end.by_model);
+                    if self.noted_attempt_tier.take() != Some(end.step_id) {
+                        self.note_request_tier(None);
+                    }
+                    let mut shares = shares(&end.by_model);
+                    if self.model_changed && shares.is_empty() {
+                        if let (Some((model, variant)), Some(usage)) =
+                            (&self.usage_model, end.usage)
+                        {
+                            shares.push((
+                                &model.provider_module_id,
+                                &model.model_id,
+                                variant.as_deref(),
+                                usage,
+                            ));
+                        }
+                    }
                     self.steps.step_ended(
                         &mut self.usage,
                         Some(broca_core::step_usage::StepServed {
@@ -911,7 +966,23 @@ impl Walk {
                         iterations.as_deref(),
                     ));
                 if self.usage_active {
-                    let shares = shares(&refused.by_model);
+                    if self.noted_attempt_tier.take() != Some(refused.step_id) {
+                        self.note_request_tier(None);
+                    }
+                    let mut shares = shares(&refused.by_model);
+                    if self.model_changed && shares.is_empty() {
+                        if let Some((model, variant)) = &self.usage_model {
+                            shares.push((
+                                &model.provider_module_id,
+                                &model.model_id,
+                                variant.as_deref(),
+                                broca_protocol::usage::step_usage(
+                                    refused.usage,
+                                    iterations.as_deref(),
+                                ),
+                            ));
+                        }
+                    }
                     self.steps.step_ended(&mut self.usage, None, Some(&shares));
                 }
             }
@@ -920,6 +991,18 @@ impl Walk {
                     attempt.telemetry.as_ref(),
                     attempt.billing.as_ref(),
                 );
+                if attempt.sent_at_ms.is_some()
+                    || logical
+                        .as_ref()
+                        .is_some_and(|facts| facts.tiers.applied.is_some())
+                {
+                    self.noted_attempt_tier = Some(attempt.step_id);
+                    self.note_request_tier(
+                        logical
+                            .as_ref()
+                            .and_then(|facts| facts.tiers.applied.as_deref()),
+                    );
+                }
                 if attempt.stopped_after_start == Some(true) {
                     if let Some((model, variant)) = &self.usage_model {
                         let routed = attempt
@@ -1107,7 +1190,21 @@ impl Walk {
             }
             _ => {}
         }
+        if self.model_changed && self.mixed_request_tiers {
+            self.usage.service_tier_applied = None;
+            self.usage.service_tier_served = None;
+        }
         Ok(())
+    }
+
+    fn note_request_tier(&mut self, applied: Option<&str>) {
+        let tier = applied
+            .unwrap_or_else(|| broca_protocol::frozen_service_tier(&self.frozen_finish_config));
+        let tier = if tier == "default" { "standard" } else { tier };
+        self.mixed_request_tiers |= self
+            .first_request_tier
+            .get_or_insert_with(|| tier.to_owned())
+            != tier;
     }
 
     fn run_start(&mut self, start: &RunStart, parts: &dyn Parts) -> Result<(), StatusError> {
@@ -2243,12 +2340,30 @@ impl Reader<'_> {
         &self,
         facts: Option<RunFacts>,
         run_id: &str,
+        operations: &broca_session_store::fold::operations::Operations,
     ) -> Result<broca_wire::RunStatusResponse, crate::serve::ServeError> {
         let live_step = self
             .live_step
             .filter(|live| live.run_id == run_id)
             .and_then(|live| live.step.clone());
-        status_response(facts, run_id, live_step)
+        let mut status = status_response(facts, run_id, live_step)?;
+        if let Some(change) = operations
+            .run
+            .as_ref()
+            .filter(|run| run.run_id == run_id)
+            .and_then(crate::model_change::visible_wait)
+        {
+            use broca_wire::RunStatusResponse;
+            match &mut status {
+                RunStatusResponse::Active { model_change, .. }
+                | RunStatusResponse::Paused { model_change, .. } => {
+                    *model_change = Some(Box::new(change))
+                }
+                _ => {}
+            }
+            return crate::serve::checked_run_status(status, run_id);
+        }
+        Ok(status)
     }
 
     /// `run.status` for the run `run_id`: its own status, `unknown` when no run carries the id.
@@ -2271,7 +2386,7 @@ impl Reader<'_> {
             .facts_from(source, &run_id.0, status_only)
             .await
             .map_err(|error| error.serve(&source.head().triple, Some(&run_id.0)))?;
-        self.status(facts, &run_id.0)
+        self.status(facts, &run_id.0, source.operations())
     }
 
     /// `run.status` for the run id `run_id` as the wire answers it: the run's status, or, for a
@@ -2299,7 +2414,9 @@ impl Reader<'_> {
             .await
             .map_err(refused)?
         {
-            return self.status(Some(facts), &run_id.0).map(Into::into);
+            return self
+                .status(Some(facts), &run_id.0, source.operations())
+                .map(Into::into);
         }
         // No run carries this id. It may still be the id a queued send was minted from, which
         // callers poll until the send is a run; the session's records say what became of it.
@@ -2530,6 +2647,12 @@ pub async fn queued_send_fate<B: SessionBackend>(
     queued_send_fate_from(&StatusSource::session(session), run_id).await
 }
 
+pub(crate) mod spending_end;
+type ObservedQueuedFate = (
+    broca_core::delivery_order::QueuedSendFate,
+    Option<spending_end::Projection>,
+);
+
 impl<B: SessionBackend> StatusSource<'_, B> {
     fn pending_queued_records<'r>(
         &self,
@@ -2551,10 +2674,19 @@ async fn queued_send_fate_from<B: SessionBackend>(
     source: &StatusSource<'_, B>,
     run_id: &str,
 ) -> Result<Option<broca_core::delivery_order::QueuedSendFate>, StatusError> {
+    Ok(observed_queued_fate(source, run_id)
+        .await?
+        .map(|(fate, _)| fate))
+}
+
+async fn observed_queued_fate<B: SessionBackend>(
+    source: &StatusSource<'_, B>,
+    run_id: &str,
+) -> Result<Option<ObservedQueuedFate>, StatusError> {
     use broca_core::delivery_order::QueuedSendFate;
     let submission = format!("sub-{run_id}");
     if source.operations().bound_send(&submission).is_some() {
-        return Ok(Some(QueuedSendFate::Pending));
+        return Ok(Some((QueuedSendFate::Pending, None)));
     }
     let mut records = source.find_id(IdKind::SubmissionId, &submission).await?;
     if let Some(current) = source.pending_queued_records(&records, &submission) {
@@ -2566,7 +2698,7 @@ async fn queued_send_fate_from<B: SessionBackend>(
                 "the queued send {submission} has no request record"
             )));
         }
-        return Ok(Some(QueuedSendFate::Pending));
+        return Ok(Some((QueuedSendFate::Pending, None)));
     }
     // A send that started its own run directly is named by that run's start.
     records.extend(
@@ -2580,9 +2712,10 @@ async fn queued_send_fate_from<B: SessionBackend>(
     records.dedup_by_key(|(seq, _)| *seq);
     let mut fate = None;
     for (_, record) in records {
+        let mut spending = None;
         let settled = match &record {
             Record::QueuedSend(send) if send.submission_id == submission => {
-                fate.get_or_insert(QueuedSendFate::Pending);
+                fate.get_or_insert((QueuedSendFate::Pending, None));
                 continue;
             }
             Record::Delivery(delivery) if delivery.submission_id == submission => {
@@ -2602,14 +2735,19 @@ async fn queued_send_fate_from<B: SessionBackend>(
             }
             Record::Retraction(retraction) if retraction.submission_id == submission => {
                 match &retraction.ended {
-                    Some(ended) => QueuedSendFate::Ended(end_reason(&ended.reason)?),
+                    Some(ended) => {
+                        let reason = end_reason(&ended.reason)?;
+                        spending =
+                            spending_end::project(&reason, retraction.failure.as_ref(), run_id);
+                        QueuedSendFate::Ended(reason)
+                    }
                     None => QueuedSendFate::Retracted,
                 }
             }
             _ => continue,
         };
         match fate {
-            None | Some(QueuedSendFate::Pending) => fate = Some(settled),
+            None | Some((QueuedSendFate::Pending, _)) => fate = Some((settled, spending)),
             Some(_) => {}
         }
     }
@@ -3622,6 +3760,7 @@ impl Reader<'_> {
             .source
             .pending_queued_records(&records, &submission_id.0);
         let records = current.unwrap_or(&records);
+        let mut payer_refusal = None;
         for (_, record) in records {
             match record {
                 Record::QueuedSend(send) if send.submission_id == submission_id.0 => {
@@ -3647,12 +3786,33 @@ impl Reader<'_> {
                         }
                     }
                 }
+                Record::Retraction(retraction)
+                    if crate::billing_owner::bills_linked_chats()
+                        && retraction.submission_id == submission_id.0 =>
+                {
+                    if let Some(failure) = retraction.failure.as_ref() {
+                        let failure: broca_records::record::QueuedAdmissionFailure =
+                            decode(failure, "a queued send's admission failure")?;
+                        if &failure.run_id == own_run {
+                            payer_refusal = crate::billing_owner::reason(
+                                failure.error.provider_code.as_deref(),
+                            );
+                        }
+                    }
+                }
                 _ => {}
             }
         }
-        let Some(fate) = queued_send_fate_from(lookup.source, &own_run.0).await? else {
+        let Some((fate, spending)) = observed_queued_fate(lookup.source, &own_run.0).await? else {
             return Ok(None);
         };
+        if let Some(spending) = spending {
+            return Ok(Some(SendOutcome::SpendingRefusalEnded {
+                submission_id,
+                reason: spending.reason,
+                cause: spending.cause,
+            }));
+        }
         Ok(Some(match fate {
             QueuedSendFate::Pending => SendOutcome::Pending {
                 send_awaits: pending_send_awaits(
@@ -3663,6 +3823,14 @@ impl Reader<'_> {
                 )?,
                 submission_id,
             },
+            QueuedSendFate::Ended(broca_records::record::SendEndReason::StartRefused)
+                if payer_refusal.is_some() =>
+            {
+                SendOutcome::PayerUndelivered {
+                    submission_id,
+                    reason: payer_refusal.expect("matched a payer refusal"),
+                }
+            }
             QueuedSendFate::Ended(reason) => SendOutcome::SendEnded {
                 submission_id,
                 reason,

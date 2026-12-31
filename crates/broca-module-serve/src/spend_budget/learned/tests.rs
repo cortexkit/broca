@@ -47,6 +47,29 @@ fn an_incomplete_catalog_cannot_erase_the_last_definite_answer() {
 }
 
 #[test]
+fn a_newer_incomplete_listing_fences_an_older_empty_listing() {
+    let root = root("incomplete-fence");
+    let service = Learned::open_locked(&root).unwrap();
+    service.begin().unwrap().roster(true, Some(true));
+    let older = service.begin().unwrap();
+    service.begin().unwrap().roster(false, Some(false));
+    older.roster(false, Some(true));
+    service.close().unwrap();
+    assert!(Learned::open_locked(&root).unwrap().must_wait());
+}
+
+#[test]
+fn a_newer_failed_listing_fences_an_older_empty_listing() {
+    let root = root("failed-fence");
+    let service = Learned::open_locked(&root).unwrap();
+    service.begin().unwrap().roster(true, Some(true));
+    let older = service.begin().unwrap();
+    service.begin().unwrap().roster_failed();
+    older.roster(false, Some(true));
+    assert!(service.must_wait());
+}
+
+#[test]
 fn even_a_second_set_fences_an_older_none_and_survives_restart() {
     let root = root("fence");
     let service = unlimited(&root);

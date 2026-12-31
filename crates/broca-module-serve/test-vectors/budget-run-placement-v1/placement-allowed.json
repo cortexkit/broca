@@ -1,0 +1,27 @@
+{
+  "reply": {
+    "result": {
+      "decision": "allow",
+      "hold_expires_at_ms": 1767227400014,
+      "hold_id": "example-hold"
+    }
+  },
+  "request": {
+    "method": "budget.verdict",
+    "params": {
+      "agent_id": "example-agent",
+      "credential_id": "apikey:example",
+      "decision_id": "example-decision",
+      "est_cost_nanos": 80000000,
+      "kind": "model",
+      "project_id": "example-project",
+      "request_id": "example-admission",
+      "run": {
+        "run_id": "example-run",
+        "runner": "broca"
+      },
+      "strict_placement": true
+    }
+  },
+  "spender_principal": "striatum"
+}

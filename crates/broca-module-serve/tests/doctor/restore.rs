@@ -87,6 +87,9 @@ fn leave_completed_journal(fixture: &Fixture, evidence: &Evidence<'_>) -> (Hando
         resolved_undo: undo.canonicalize().unwrap(),
         undo,
         addresses: Vec::new(),
+        kept: Vec::new(),
+        replaced: Vec::new(),
+        reserved: Vec::new(),
         original_present: false,
     };
     let placement = serde_json::from_value(json!({
@@ -104,6 +107,8 @@ fn leave_completed_journal(fixture: &Fixture, evidence: &Evidence<'_>) -> (Hando
             candidate: "candidate".into(),
             candidate_digest: "c".repeat(64),
             old_digest: None,
+            closed_at_place: Vec::new(),
+            moved_at_place: Vec::new(),
             floors: RecordedFloors::default(),
             send_checkpoint: serde_json::from_value(json!({
                 "version": 1,

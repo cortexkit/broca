@@ -13,8 +13,12 @@ use std::num::NonZeroU32;
 const QUESTION: &str = "sentinel-actor-spend-question";
 const MESSAGE: &str = "sentinel-actor-provider-contents";
 
+#[path = "terminal_close/disputed_tests.rs"]
+mod disputed_tests;
 #[path = "terminal_close/retry.rs"]
 mod retry;
+#[path = "terminal_close/rollback_fixture_tests.rs"]
+mod rollback_fixture_tests;
 
 pub(super) struct Script {
     mode: StoreRunMode,
@@ -1001,6 +1005,60 @@ async fn account_wake(fixture: &mut Fixture, records: Vec<Record>) {
     fixture.actor.wake_account_limit(timer).await.unwrap();
     assert!(fixture.actor.run.as_ref().unwrap().account_limit_resume);
     fixture.actor.run_current_to_end().await;
+}
+
+#[tokio::test]
+async fn spending_placement_changed_leaves_the_previous_card_and_hold_alone() {
+    use broca_session_store::keys::Cipher;
+    for (name, cipher, restart) in [
+        ("plain-live-placement", Cipher::None, false),
+        ("plain-restarted-placement", Cipher::None, true),
+        ("encrypted-live-placement", Cipher::XChaCha20Poly1305, false),
+        (
+            "encrypted-restarted-placement",
+            Cipher::XChaCha20Poly1305,
+            true,
+        ),
+    ] {
+        let mut fixture = Fixture::with_deployment(
+            RUN,
+            name,
+            Lane::Continuation,
+            pending(),
+            deployment().creating(cipher),
+        )
+        .await;
+        let mut cards = Cards::install(&fixture, true).await;
+        fixture.start().await;
+        if restart {
+            fixture = fixture.reopen().await;
+        }
+        let sends = fixture.count_sends();
+        let questions = fixture.executor.budget.requests.lock().unwrap().len();
+        let mut end = end();
+        end.reason = RunFinishReason::Error;
+        end.interrupt_reason = None;
+        end.error = Some(json!({"provider_code":"account_selection_final", "class":"permanent", "message":"The placement changed.", "cause":"spending_placement_changed"}).into());
+        *fixture.executor.terminal_script.lock().unwrap() = Some(Script {
+            mode: StoreRunMode::RecheckSpendLimit,
+            records: vec![Record::RunEnd(end)],
+        });
+        fixture.tick(RESET).await;
+        let run = fixture.actor.session.operations().run.as_ref().unwrap();
+        assert_eq!(run.finished, Some(RunFinishReason::Error));
+        assert_eq!(
+            run.end_error.as_ref().unwrap()["cause"],
+            "spending_placement_changed"
+        );
+        assert_eq!(fixture.count_sends(), sends);
+        assert_eq!(
+            fixture.executor.budget.requests.lock().unwrap().len(),
+            questions
+        );
+        assert!(fixture.executor.budget.released.lock().unwrap().is_empty());
+        assert_eq!(hooks(&fixture), 0);
+        cards.check_empty().await;
+    }
 }
 
 #[tokio::test]

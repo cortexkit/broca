@@ -62,6 +62,7 @@ mod held_release;
 mod late_registration;
 pub use held_release::release_held_call;
 mod payer_observation;
+pub use late_registration::confirm_late_scope;
 pub use payer_observation::{describe_payer, observe_owner_bind_payer};
 pub use scope_reading::current_stamp;
 mod reconnect;
@@ -70,7 +71,7 @@ mod run_transport;
 pub(crate) use run_transport::keep_admitted as keep_admitted_transport;
 mod scope_reading;
 use scope_reading::{describe_either_owner, followable_later_epoch, read_describe};
-pub(crate) use scope_reading::{followed_scope_selector, scope_folder};
+pub(crate) use scope_reading::{followed_scope_selector, observe_folder, scope_folder};
 mod scope_wait;
 pub use scope_wait::SCOPE_END_WAIT;
 use scope_wait::{ScopeNow, ScopeQuestion, ScopeReads, ScopeWait};
@@ -1427,14 +1428,27 @@ impl SubcToolPlane {
                 blocked: yield_blocked,
             }),
         };
-        if let Some(key) = sent_key.filter(|_| self.held_reply_declared() && late_results) {
+        let report = if let Some(key) = sent_key.filter(|_| {
+            self.held_reply_declared()
+                && (late_results || (frozen.call_key && self.conn.consumer_module_id().is_some()))
+        }) {
             if let Err(reason) = self
                 .confirm_registration(ctx, module, &call.tool_call_id, key, stamp)
                 .await
             {
                 return SendAttempt::NotSent { reason };
             }
-        }
+            self.provider_held.as_ref().map(|support| {
+                broca_core::tool_plane::LiveWithdrawalReport {
+                    lifecycle: Arc::clone(&support.lifecycle),
+                    module: module.to_owned(),
+                    federated: module.starts_with("fed:")
+                        && self.routed_default(ctx, &call.tool_call_id).is_some(),
+                }
+            })
+        } else {
+            None
+        };
         if let Some(mut args) = args {
             let original = ToolOpenGuard::from(&args.signals);
             if let Some(ceiling) = ToolOpenGuard::from(signals).deadline {
@@ -1452,6 +1466,7 @@ impl SubcToolPlane {
             if yieldable {
                 args.signals = args.signals.observing_dispatch();
             }
+            args.signals = args.signals.with_live_withdrawal(report);
             SendAttempt::approved_reply(
                 self.conn
                     .tool_call_approved(
@@ -1479,7 +1494,8 @@ impl SubcToolPlane {
                 signals.clone().observing_dispatch()
             } else {
                 signals.clone()
-            };
+            }
+            .with_live_withdrawal(report);
             let reply = self
                 .conn
                 .tool_call_staged(
@@ -2488,22 +2504,26 @@ impl SubcToolPlane {
             }
             Err(
                 e @ (ConnError::Transport(_)
+                | ConnError::ToolCallCancelled
                 | ConnError::Protocol(_)
                 | ConnError::StreamLagged { .. }),
             ) => {
-                // The channel may be reset/closed — INVALIDATE the cached route so the next
-                // dispatch re-opens a fresh one, instead of dispatching to a stale channel.
                 self.remove_batch_call_route(ctx, &call.tool_call_id);
-                // The request was sent, and its scoped route closed while it was in flight. The
-                // outcome is unknown whatever the scope's state. Asking the daemon about the
-                // scope only names why.
+                let deliberately_cancelled = matches!(e, ConnError::ToolCallCancelled);
+                // A local CANCEL leaves the route open for the withdrawal's reply.
+                if deliberately_cancelled && self.conn.route_is_open(&sent_on) {
+                    return DispatchResult::SentButOutcomeUnknown {
+                        reason: e.to_string(),
+                    };
+                }
+                // Reading the closed route's scope can name why, not establish delivery.
                 if let Some(drained) = self
                     .sent_call_route_closed(ctx, module_id, sent_on, composed_under.as_ref())
                     .await
                 {
                     return drained;
                 }
-                let known_dead = route_failure_is_known_dead(&e);
+                let known_dead = deliberately_cancelled || route_failure_is_known_dead(&e);
                 if let Some(handle) =
                     self.invalidate_route_for_module(&ctx.bind, scope, module_id, sent_on)
                 {
@@ -2514,7 +2534,7 @@ impl SubcToolPlane {
                     }
                 }
                 DispatchResult::SentButOutcomeUnknown {
-                    reason: if known_dead {
+                    reason: if known_dead && !deliberately_cancelled {
                         format!("tool route closed: {e}")
                     } else {
                         e.to_string()
@@ -4471,10 +4491,10 @@ impl ToolPlane for SubcToolPlane {
                 continue;
             };
             let routed_from = self.routed_default(ctx, &call.tool_call_id);
-            let late_results = self
-                .frozen_contract(ctx, routed_from.as_deref().unwrap_or(&module))
-                .late_results;
-            if !late_results || (!call.approved && self.conn.consumer_module_id().is_none()) {
+            let contract = self.frozen_contract(ctx, routed_from.as_deref().unwrap_or(&module));
+            if !(contract.late_results || contract.call_key)
+                || (!call.approved && self.conn.consumer_module_id().is_none())
+            {
                 continue;
             }
             let Some((lineage, _)) = call.call_key.rsplit_once(':') else {
@@ -4975,3 +4995,6 @@ mod approved_queue_contract_tests;
 /// that module are paced by the module's availability gate.
 #[cfg(test)]
 mod module_gate_tests;
+
+#[cfg(test)]
+mod folder_observation_tests;

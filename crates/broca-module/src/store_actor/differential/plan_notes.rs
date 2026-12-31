@@ -823,6 +823,7 @@ async fn a_refresh_equal_to_the_noted_state_preserves_the_rendered_prefix_after_
             generation,
             Vec::new(),
             note,
+            Default::default(),
         )
     };
     let first = refresh(1, &changed, Some(NOTE.into())).await.unwrap();

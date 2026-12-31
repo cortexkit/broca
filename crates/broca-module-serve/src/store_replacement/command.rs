@@ -18,8 +18,8 @@ use super::handoff::{
     call_run, check_plan, destination, preflight_typed, request_place_answer, MODULE,
 };
 use super::{
-    checks, exchange, place, undo, CheckError, CheckResult, CHAT_DELETION_UNFINISHED,
-    CHAT_MOVED_SINCE, NEWER_RESTORE,
+    checks, place, undo, CheckError, CheckResult, CHAT_DELETION_UNFINISHED, CHAT_MOVED_SINCE,
+    NEWER_RESTORE,
 };
 
 const UNKNOWN: CheckError = CheckError::Refused(codes::RUN_UNKNOWN);
@@ -84,22 +84,33 @@ impl UndoOutcome {
             Self::Completed => "The chat restore was undone.",
             Self::Staged => "Model Runner will finish undoing the chat restore when it starts.",
         };
-        let mut answer = Answer::new(AnswerResult::Undone, message);
-        if self == Self::Staged {
-            answer.extra.insert("pending_start".into(), true.into());
+        let answer = Answer::new(AnswerResult::Undone, message);
+        match self {
+            Self::Completed => answer,
+            Self::Staged => answer.with_pending_start(),
         }
-        answer
     }
 }
 
 /// This inventory is not a reservation. The stopped operation must check
 /// the actual names again under the writer lock.
-fn here(state: &Path) -> CheckResult<Answer> {
-    checks::check_here(state)?;
-    Ok(Answer::new(
-        AnswerResult::Nothing,
-        "No chats will be deleted.",
-    ))
+fn here(state: &Path, since_ms: Option<u64>, now_ms: u64) -> CheckResult<Answer> {
+    let rows = if let Some(since_ms) = since_ms {
+        checks::here_since(state, since_ms, now_ms)?
+    } else {
+        checks::check_here(state)?;
+        vec![]
+    };
+    let sentence = if rows.is_empty() {
+        "No chats will be deleted."
+    } else if rows.iter().any(|row| row.is_unreadable_store()) {
+        "The chat store on this computer could not be read."
+    } else {
+        "Some chats have changed since the backup."
+    };
+    let mut answer = Answer::new(AnswerResult::Nothing, sentence);
+    answer.here_now = rows;
+    Ok(answer)
 }
 
 pub async fn receive(
@@ -108,70 +119,74 @@ pub async fn receive(
     at_ms: u64,
     progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
 ) -> CheckResult<Answer> {
-    if matches!(call.kind, CallKind::Here) && call.run.is_none() {
-        let state = crate::state_root::resolve_state_root()
-            .map_err(|_| CheckError::Refused(codes::NO_DESTINATION))?;
-        return here(&state);
-    }
-    let run = call_run(call)?;
-    let service = SubcConsumer::connect_default_local(Default::default())
-        .await
-        .map_err(|_| CheckError::NotFinished)?;
-    from_service(call, at_ms, progress, || {
-        request_place_answer(&service, run, timeout)
-    })
-    .await
+    receive_with_since(call, None, timeout, at_ms, progress).await
 }
 
-/// Confirm the current Undo step. If Undo would move the active chat store,
-/// save the decision for the next registered start instead of moving it now.
-pub async fn stage_undo(
+pub async fn receive_with_since(
     call: &Call,
+    since_ms: Option<u64>,
     timeout: Duration,
+    at_ms: u64,
     progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
 ) -> CheckResult<Answer> {
-    let run = match call_run(call) {
-        Ok(run) => run,
-        Err(CheckError::Refused(code)) => return Ok(staged_refusal(code)),
-        Err(error) => return Err(error),
-    };
-    if !call.is_undo() {
-        return Ok(staged_refusal(codes::RUN_UNKNOWN));
-    }
-    let service = SubcConsumer::connect_default_local(Default::default())
-        .await
-        .map_err(|_| CheckError::NotFinished)?;
-    staged_answer(
+    receive_with(
         call,
+        since_ms,
+        at_ms,
         progress,
-        async || request_place_answer(&service, run, timeout).await,
+        async {
+            SubcConsumer::connect_default_local(Default::default())
+                .await
+                .map_err(|_| CheckError::NotFinished)
+        },
+        async |service, run| request_place_answer(service, run, timeout).await,
         |root| fs2::available_space(root),
     )
     .await
 }
 
-pub(super) async fn staged_answer(
+pub(super) async fn receive_with<S>(
+    call: &Call,
+    since_ms: Option<u64>,
+    at_ms: u64,
+    progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
+    connect: impl std::future::Future<Output = CheckResult<S>>,
+    mut request: impl AsyncFnMut(&S, &str) -> CheckResult<RestoreRunReply>,
+    free: impl FnOnce(&Path) -> io::Result<u64>,
+) -> CheckResult<Answer> {
+    if matches!(call.kind, CallKind::Here) && call.run.is_none() {
+        let state = crate::state_root::resolve_state_root()
+            .map_err(|_| CheckError::Refused(codes::NO_DESTINATION))?;
+        return here(&state, since_ms, at_ms);
+    }
+    let run = call_run(call)?;
+    let service = connect.await?;
+    from_service(
+        call,
+        since_ms,
+        at_ms,
+        progress,
+        async || request(&service, run).await,
+        free,
+    )
+    .await
+}
+
+async fn staged_answer(
     call: &Call,
     progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
     request: impl AsyncFnOnce() -> CheckResult<RestoreRunReply>,
     free: impl FnOnce(&Path) -> io::Result<u64>,
 ) -> CheckResult<Answer> {
     let mut shortage = None;
-    let result = undo::with_room_check(
-        undo::Mode::Stage,
-        call,
-        exchange::project_chats,
-        progress,
-        request,
-        |root, bytes| {
-            check_room(
-                bytes,
-                free(root)?,
-                "There is not enough space to undo the chat restore.",
-                &mut shortage,
-            )
-        },
-    )
+    let result = undo::with_room_check(call, progress, request, |root, bytes| {
+        check_room(
+            bytes,
+            free(root)?,
+            "There is not enough space to undo the chat restore.",
+            &mut shortage,
+        )
+    })
     .await;
     match result {
         Ok(outcome) => Ok(outcome.into_answer()),
@@ -180,51 +195,36 @@ pub(super) async fn staged_answer(
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn stage_undo_from_service(
+async fn from_service(
     call: &Call,
-    progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
-    request: impl AsyncFnOnce() -> CheckResult<RestoreRunReply>,
-) -> CheckResult<UndoOutcome> {
-    undo::with_answer(
-        undo::Mode::Stage,
-        call,
-        exchange::project_chats,
-        progress,
-        request,
-    )
-    .await
-}
-
-pub(super) async fn from_service<F: std::future::Future<Output = CheckResult<RestoreRunReply>>>(
-    call: &Call,
+    since_ms: Option<u64>,
     at_ms: u64,
     progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
-    request: impl Fn() -> F,
+    mut request: impl AsyncFnMut() -> CheckResult<RestoreRunReply>,
+    free: impl FnOnce(&Path) -> io::Result<u64>,
 ) -> CheckResult<Answer> {
-    // Undo must also work when the backup is gone or the installed chats can
-    // no longer be read. Its evidence is the current step and the saved receipt.
+    // Undo verifies the current step and the saved receipt without needing the
+    // backup. Only registered startup may move the active class.
     if call.is_undo() {
-        let outcome = undo::with_answer(
-            undo::Mode::Immediate,
-            call,
-            exchange::project_chats,
-            progress,
-            async || request().await,
-        )
-        .await?;
-        return Ok(outcome.into_answer());
+        return staged_answer(call, progress, request, free).await;
     }
     let reply = request().await?;
-    confirmed(call, &reply, at_ms, progress, request, |root| {
-        fs2::available_space(root)
-    })
+    confirmed(
+        call,
+        &reply,
+        since_ms,
+        at_ms,
+        progress,
+        || async move { request().await },
+        free,
+    )
     .await
 }
 
 pub(super) async fn confirmed<F: std::future::Future<Output = CheckResult<RestoreRunReply>>>(
     call: &Call,
     reply: &RestoreRunReply,
+    since_ms: Option<u64>,
     at_ms: u64,
     progress: &mut (dyn FnMut(&ProgressStatus) -> io::Result<()> + Send),
     confirm: impl FnOnce() -> F,
@@ -238,14 +238,14 @@ pub(super) async fn confirmed<F: std::future::Future<Output = CheckResult<Restor
     let mut counter = WorkProgress::new("placing the restore", progress);
     let mut worked = |n| counter.advance(n);
     let checked = match (&call.kind, step.phase) {
-        (CallKind::Here, Phase::Here) => return here(&state),
+        (CallKind::Here, Phase::Here) => return here(&state, since_ms, at_ms),
         (CallKind::Check { .. }, Phase::Check) => preflight_typed(call, reply)?,
         (CallKind::TakeOver { replace: false, .. }, Phase::Place) => {
             place::preflight(call, reply, &mut worked)?
         }
         _ => return Err(UNKNOWN),
     };
-    let count = checked.checked.addresses.len() as u64;
+    let count = (checked.checked.addresses.len() - checked.checked.kept.len()) as u64;
     let mut answer = if step.phase == Phase::Check {
         let folder = step.folder.as_ref().ok_or(UNKNOWN)?;
         let size = std::fs::symlink_metadata(folder.join(DOCUMENT_NAME))?.len();

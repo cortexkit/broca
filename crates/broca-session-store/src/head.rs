@@ -288,7 +288,7 @@ impl Head {
     }
 
     /// Whether the session says that it needs a reader that knows `feature`.
-    pub(crate) fn names(&self, feature: &str) -> bool {
+    pub fn names(&self, feature: &str) -> bool {
         self.features.iter().any(|name| name == feature)
     }
 
@@ -422,11 +422,22 @@ pub struct StoppedHeadPreview {
     pub session_id: Id128,
     /// The physical incarnation, not the identity served to readers of the history.
     pub incarnation: Id128,
+    pub history_identity: Option<Id128>,
     pub cipher: Cipher,
     pub is_local: bool,
     pub residence: Residence,
+    /// The file name of the current log, if the head names one.
+    pub open_log_id: Option<Id128>,
     /// Candidate deployment key IDs in the order listed by the head. Empty for a plain head.
     pub deployment_ids: Vec<u16>,
+}
+
+impl Head {
+    /// The IDs that qualify new call keys after a history exchange.
+    pub fn replaced_call_namespace(&self) -> Option<(Id128, Id128)> {
+        self.history_identity
+            .map(|_| (self.session_id, self.generation))
+    }
 }
 
 /// Checks a head's format and features, then previews it without opening it.
@@ -460,9 +471,11 @@ pub fn preview_stopped(bytes: &[u8]) -> Result<StoppedHeadPreview, HeadError> {
         triple: head.triple,
         session_id: head.session_id,
         incarnation: head.incarnation,
+        history_identity: head.history_identity,
         cipher,
         is_local: matches!(head.residence, Residence::Local(())),
         residence: head.residence,
+        open_log_id: head.open_log.map(|log| log.change),
         deployment_ids: head.keys.iter().map(|key| key.deployment).collect(),
     })
 }

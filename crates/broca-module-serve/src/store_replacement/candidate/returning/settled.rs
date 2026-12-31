@@ -112,6 +112,13 @@ impl Settled {
                             previous.map(|id| hex(&id.0)).as_deref(),
                             &hex(&installed.0),
                         )?;
+                        broca_records::move_fence::carry_moved(
+                            history.state_root,
+                            &addr.0,
+                            &hex(&incarnation.0),
+                            previous.map(|id| hex(&id.0)).as_deref(),
+                            &hex(&installed.0),
+                        )?;
                         #[cfg(test)]
                         super::super::super::transaction_tests::at("return leave mark carried")?;
                         #[cfg(test)]

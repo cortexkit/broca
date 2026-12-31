@@ -363,6 +363,7 @@ async fn the_grant_is_checked_every_time_and_a_refusal_writes_nothing() {
             manifest: Box::new(without),
             refetch: Vec::new(),
             system_note: None,
+            model_change: Default::default(),
             reply,
         })
         .unwrap();

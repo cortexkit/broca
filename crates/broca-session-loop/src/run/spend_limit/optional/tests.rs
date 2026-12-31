@@ -251,18 +251,22 @@ fn selection(resolved: &str) -> AuthSelection {
     })).unwrap()
 }
 
-struct Rig {
-    writer: Session<MemoryBackend>,
+pub(in crate::run) struct Rig {
+    pub(in crate::run) writer: Session<MemoryBackend>,
     provider: StubProvider,
     tools: StubToolPlane,
-    admission: Admission,
+    pub(in crate::run) admission: Admission,
     route: Route,
-    opts: CallOptions,
+    pub(in crate::run) opts: CallOptions,
     accounts: Accounts,
     owner: Arc<Owner>,
 }
 
 impl Rig {
+    pub(in crate::run) async fn without_replies() -> Self {
+        Self::new(Owner::new([]), false).await
+    }
+
     async fn new(owner: Owner, accelerated: bool) -> Self {
         let mut writer = Session::create(
             MemoryBackend::default(),
@@ -313,6 +317,7 @@ impl Rig {
             crate::run::entry::StartFacts {
                 checkpoint: 0,
                 abandoned_routing_admission: None,
+                spend_budget: None,
             },
             None,
             None,
@@ -337,10 +342,18 @@ impl Rig {
         }
     }
 
-    fn seams(&self) -> Seams<'_, StubProvider, StubToolPlane> {
+    pub(in crate::run) fn seams(&self) -> Seams<'_, StubProvider, StubToolPlane> {
+        Self::make_seams(&self.provider, &self.tools, &self.accounts)
+    }
+
+    fn make_seams<'a>(
+        provider: &'a StubProvider,
+        tools: &'a StubToolPlane,
+        accounts: &'a Accounts,
+    ) -> Seams<'a, StubProvider, StubToolPlane> {
         Seams {
-            provider: &self.provider,
-            tools: &self.tools,
+            provider,
+            tools,
             bind: bind(),
             out: None,
             ordered: None,
@@ -363,7 +376,7 @@ impl Rig {
             step_progress: None,
             model_call_ready: None,
             pause_for_auth_at_start: None,
-            account_continue: Some(&self.accounts),
+            account_continue: Some(accounts),
             steer_yields: None,
         }
     }
@@ -386,10 +399,10 @@ impl Rig {
         ready
     }
 
-    async fn ordinary(&self) -> Option<Box<SpendLimitPause>> {
+    async fn ordinary(&mut self) -> Option<Box<SpendLimitPause>> {
         check(
-            &self.writer,
-            &self.seams(),
+            &mut self.writer,
+            &Self::make_seams(&self.provider, &self.tools, &self.accounts),
             &self.admission,
             STEP,
             &self.route,
@@ -421,7 +434,7 @@ fn params(id: &str, nanos: Option<u64>, hold: Option<&str>, never: bool) -> Valu
 
 #[tokio::test]
 async fn optional_step_extends_current_hold_and_leaves_ordinary_card_defaults_alone() {
-    let rig = Rig::new(Owner::new([held(), held(), held()]), false).await;
+    let mut rig = Rig::new(Owner::new([held(), held(), held()]), false).await;
     assert!(rig.ordinary().await.is_none());
     // An ordinary allowance, even for this step, is not a current optional permit.
     assert!(rig.optional().await);
@@ -517,7 +530,7 @@ async fn optional_step_uses_explicit_unpriced_never_and_never_falls_back_to_zero
         );
     }
 
-    let ordinary = Rig::new(no_support(held()), false).await;
+    let mut ordinary = Rig::new(no_support(held()), false).await;
     assert_eq!(
         ordinary.ordinary().await.unwrap().detail.card_id.as_deref(),
         Some("example-card")
@@ -530,7 +543,7 @@ async fn optional_step_uses_explicit_unpriced_never_and_never_falls_back_to_zero
         ]
     );
 
-    let ordinary = Rig::new(
+    let mut ordinary = Rig::new(
         Owner {
             priced: false,
             ..Owner::new([held(), held()])
@@ -568,7 +581,7 @@ async fn optional_step_refuses_failed_invalid_pending_or_limited_answers_without
             [(RUN.to_owned(), HOLD.to_owned())]
         );
     }
-    let ordinary = Rig::new(Owner::new([Reply::Failed]), false).await;
+    let mut ordinary = Rig::new(Owner::new([Reply::Failed]), false).await;
     assert!(ordinary.ordinary().await.is_none());
     assert!(ordinary.accounts.0.is_checked(STEP));
 }

@@ -14,7 +14,7 @@ use super::{
     conditions::{self, SendContext},
     received::ReceivedView,
     render,
-    runtime::{Plane, RideReply, Runtime, COLD_RIDE_DEADLINE, RIDE_DEADLINE},
+    runtime::{Plane, RideReply, Runtime, SetupStatus, COLD_RIDE_DEADLINE, RIDE_DEADLINE},
     state::{Boundary, Journal, State},
     views,
 };
@@ -274,14 +274,13 @@ pub async fn prepare_reading_back(
     mut estimate: impl FnMut(&[Message]) -> Result<u64, String>,
 ) -> Result<Prepared, String> {
     let mut restored = Vec::new();
-    let (mut view, frozen, own, accepted) = {
+    let (mut view, frozen, own) = {
         let mut state = state.lock().await;
         // A step that was started before, and may have sent its request, keeps the view it had.
         let frozen = state.step_is_frozen(at.step) && at.after_apply != AfterApply::Unsent;
         state.start_step(at.step);
         let own = state.own_entries(at.entries);
-        let accepted = state.latest().map(|view| view.version);
-        (state.shared_view_for_step(at.step), frozen, own, accepted)
+        (state.shared_view_for_step(at.step), frozen, own)
     };
     let mut setup = conditions::setup_request(
         at.preset,
@@ -292,13 +291,18 @@ pub async fn prepare_reading_back(
     );
     setup.applied_view = view.as_deref().map(View::applied);
     setup.newest = views::newest(own);
+    // Promise a first view only while the request is still open to one. In
+    // particular, a replay can have frozen the absence of a view.
+    if view.is_none() && !frozen && !at.media_replay && !at.media_reentry && at.overflow.is_none() {
+        setup.view_in_setup = Some(true);
+    }
     runtime.observe(own);
     // With no view to fall back on, an unanswered Setup is waited out for a bounded time before
     // the run ends; a refused one ends it at once.
-    let Some(ready) = set_up(runtime, plane, &setup, &at).await else {
+    let Some(status) = set_up(runtime, plane, &setup, &at).await else {
         return Ok(Prepared::Stopped);
     };
-    if !ready && view.is_none() {
+    if status == SetupStatus::NotReady && view.is_none() {
         let ready = tokio::select! {
             biased;
             () = at.stopped() => return Ok(Prepared::Stopped),
@@ -309,18 +313,15 @@ pub async fn prepare_reading_back(
         }
     }
     let mut at = at;
-    // A provider may hand over a session's first view while it answers Setup, which comes after
-    // the step's boundary. The step has sent nothing yet, so its request can still start with
-    // that view. Left for the next boundary, the view would come after a reply that was made
-    // without it, and a model whose reasoning is bound to what came before it would refuse it.
-    let mut given = None;
-    if view.is_none() && !frozen {
-        given = first_view(
-            state, runtime, journal, &mut setup, &at, accepted, read_back,
-        )
-        .await?;
+    // Take the newest accepted view after ready, including one that arrived between the
+    // step boundary and Setup. A later Setup during a ride or notice cannot promise this.
+    let given = if setup.view_in_setup.take() == Some(true) && status != SetupStatus::AlreadyReady {
+        let reached = first_view(state, runtime, journal, &mut setup, &at, read_back).await?;
         view = state.lock().await.shared_view_for_step(at.step);
-    }
+        reached
+    } else {
+        None
+    };
     if let Some(reached) = &given {
         at = at.over(reached);
         at.conditions = &reached.applied;
@@ -479,11 +480,12 @@ pub async fn prepare_reading_back(
         reached: second
             .as_ref()
             .or(first.as_ref())
+            .or(given.as_ref())
             .map(|reached| reached.view),
     })
 }
 
-/// Whether the provider is ready, after sending it Setup when it needs one. `None` once the run
+/// Whether Setup was needed and answered. `None` once the run
 /// stopped waiting for the answer ([`At::stops`]): the provider still counts as needing Setup, so
 /// the session's next request sends it again.
 async fn set_up(
@@ -491,12 +493,12 @@ async fn set_up(
     plane: &dyn Plane,
     setup: &cortexkit_role_compaction::setup::SetupRequest,
     at: &At<'_>,
-) -> Option<bool> {
+) -> Option<SetupStatus> {
     tokio::select! {
         // A provider that is ready already is never waited for, so a stop doesn't change what
         // follows.
         biased;
-        ready = runtime.ensure_setup(plane, setup) => Some(ready),
+        status = runtime.ensure_setup(plane, setup) => Some(status),
         () = at.stopped() => None,
     }
 }
@@ -522,16 +524,14 @@ enum RideOutcome {
     Stopped,
 }
 
-/// Applies the view that the session accepted since this step's boundary, when its version isn't
-/// `before`, the newest one accepted until then. Returns the transcript the view needs when that
-/// is more than the step's own.
+/// Apply the first view under the same boundary rules as a ride. Keep any older
+/// messages read back for it only if the step actually adopted that view.
 async fn first_view(
     state: &tokio::sync::Mutex<State>,
     runtime: &Runtime,
     journal: &impl Journal,
     setup: &mut cortexkit_role_compaction::setup::SetupRequest,
     at: &At<'_>,
-    before: Option<u64>,
     read_back: &impl ReadBack,
 ) -> Result<Option<Reached>, String> {
     let accepted = state
@@ -539,7 +539,7 @@ async fn first_view(
         .await
         .latest_received()
         .map(ReceivedView::shared_view);
-    let Some(accepted) = accepted.filter(|view| Some(view.version) != before) else {
+    let Some(accepted) = accepted else {
         return Ok(None);
     };
     let reached = read_back.reach(&accepted).await?;

@@ -47,7 +47,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Some(broca_protocol::ErrorClass::Transient),
             ));
         }
-        if !request.is_authorization() {
+        if !request.is_authorization() && !request.is_model_costs() {
             // Flush before caller reads so their subscribe cursor includes the durable controls
             // projected from every returned record. Broca's own reads take no cursor, so they
             // leave the subscriber projection unseeded.

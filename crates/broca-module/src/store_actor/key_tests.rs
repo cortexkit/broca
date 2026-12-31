@@ -85,6 +85,7 @@ async fn module_with(name: &str, billing: Option<StoreBilling>, new_sessions: Ci
     let setup = StoreRuntimeSetup {
         outgoing_receipts: None,
         state_root: dir.clone(),
+        run_index: None,
         executor,
         idle_ttl: OPEN,
         import_roots: None,

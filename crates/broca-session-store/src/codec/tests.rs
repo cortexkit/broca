@@ -247,6 +247,29 @@ fn an_older_reader_skips_an_unknown_field_but_refuses_a_must_understand_one() {
 }
 
 #[test]
+fn cancel_reason_is_readable_as_a_cancel_by_the_previous_schema() {
+    use crate::record::{CancelPoint, CancelRequest};
+    message! {
+        #[derive(Debug, Clone, PartialEq)]
+        struct PreviousCancel {
+            1 req run_id: String,
+            2 req at: CancelPoint,
+        }
+    }
+    let previous = PreviousCancel {
+        run_id: "run".into(),
+        at: CancelPoint::Now,
+    };
+    let mut cancel = CancelRequest::decode(&previous.encode()).unwrap();
+    assert_eq!(cancel.reason, None);
+    assert_eq!(cancel.encode(), previous.encode());
+    cancel.reason = Some("future_reason".into());
+    assert_ne!(cancel.encode(), previous.encode());
+    assert_eq!(PreviousCancel::decode(&cancel.encode()).unwrap(), previous);
+    assert_eq!(CancelRequest::decode(&cancel.encode()).unwrap(), cancel);
+}
+
+#[test]
 fn malformed_fields_refuse() {
     assert_eq!(
         err_kind(Inner::decode(&{

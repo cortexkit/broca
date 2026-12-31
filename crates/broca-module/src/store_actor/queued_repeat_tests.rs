@@ -315,6 +315,7 @@ async fn a_repeat_of_a_waiting_send_is_pending_after_the_model_changed() {
             manifest: Box::new(on("plan-2", "m2")),
             refetch: Vec::new(),
             system_note: None,
+            model_change: Default::default(),
             reply,
         })
         .unwrap();

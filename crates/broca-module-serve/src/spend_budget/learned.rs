@@ -145,16 +145,22 @@ impl Drop for Ticket<'_> {
 }
 
 impl Ticket<'_> {
+    pub(super) fn roster_failed(self) {
+        if let Some(state) = self.source.live.lock().unwrap().as_mut() {
+            state.last_roster = state.last_roster.max(self.asked_at);
+        }
+    }
+
     pub(super) fn roster(self, enabled_provider: bool, complete: Option<bool>) {
         let mut live = self.source.live.lock().unwrap();
         let Some(state) = live.as_mut() else { return };
         if self.asked_at <= state.last_roster {
             return;
         }
+        state.last_roster = self.asked_at;
         if let OwnerCatalog::Definite(answer) =
             OwnerCatalog::from_response(enabled_provider, complete, state.saved.installed)
         {
-            state.last_roster = self.asked_at;
             state.saved.installed = Some(answer);
         }
     }

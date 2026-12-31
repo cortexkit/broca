@@ -363,18 +363,19 @@ async fn run_handoff(cipher: Cipher, boundary: Boundary, change_payer: bool) -> 
     drive(&mut session, &mut link, writer.arm_payer_lane())
         .await
         .unwrap();
-    ready(
-        drive(
-            &mut session,
-            &mut link,
-            socket.check(&budget, &mut writer, &selected, PRICE, false),
-        )
-        .await,
-    );
+    assert!(drive(
+        &mut session,
+        &mut link,
+        socket
+            .reservation(&budget, &mut writer)
+            .reserve_fallback(&selected, RUN, STEP.1, 2, PRICE),
+    )
+    .await
+    .unwrap(),);
     let before = session.next_seq();
-    socket.trace(2, 2, &[(ADMISSION, false), (FIRST_EXTENSION, false)]);
+    socket.trace(2, 2, &[(ADMISSION, false), (FALLBACK, false)]);
     let opener = opener();
-    let extension = payer_request(FIRST_EXTENSION, Some(PRICE), Some(HOLD), true);
+    let extension = fallback_request();
     socket.requests(2, 2, &[opener.clone(), extension.clone()]);
     assert!(budget.has_hold());
 

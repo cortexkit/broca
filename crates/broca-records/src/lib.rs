@@ -12,6 +12,7 @@ pub mod recovery;
 #[cfg(feature = "fs-override")]
 pub mod repeatable;
 pub mod session_storage;
+pub mod settings_timeline;
 pub mod vault_facts;
 
 pub use floor::{raise_floor, read_floor, FEATURE_FLOOR_FILENAME};

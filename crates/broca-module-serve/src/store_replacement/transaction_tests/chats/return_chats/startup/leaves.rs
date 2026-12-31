@@ -21,7 +21,7 @@ fn frozen() -> Record {
     })
 }
 
-async fn freeze(chat: &Chat, rig: &Rig, key: &DeploymentKey) {
+pub(super) async fn freeze(chat: &Chat, rig: &Rig, key: &DeploymentKey) {
     let mut writer = Session::load(
         LocalBackend::for_state_root(rig.live(), &rig.state),
         chat.addr.clone(),
@@ -34,7 +34,7 @@ async fn freeze(chat: &Chat, rig: &Rig, key: &DeploymentKey) {
     writer.close().await.unwrap();
 }
 
-async fn leave(registry: &LineageRegistry, chat: &Chat) {
+pub(super) async fn leave(registry: &LineageRegistry, chat: &Chat) {
     registry
         .leave_session(
             &bind(chat),
@@ -362,6 +362,73 @@ async fn cutting_leave_carry_or_part_name_invalidation_resumes_with_safe_names()
         assert_eq!(part_names::list(&rig.state, &chat.addr.0).unwrap(), None);
         assert_eq!(left::left_names(&rig.state).unwrap().len(), 3);
         assert!(mark_for(&rig, &chat, &key).is_some());
+    }
+}
+
+#[tokio::test]
+async fn two_places_of_the_same_frozen_chat_and_undo_preserve_which_history_was_left() {
+    for cipher in CIPHERS {
+        let mut first = Rig::new(false);
+        first.this_computer = true;
+        let key = deployment(cipher);
+        let chat = backup_chat(&first, "same-address-twice", &key, true).await;
+        fs::create_dir_all(&first.state).unwrap();
+        crate::store_replacement::tree::copy_tree(
+            &first.entry(),
+            &first.live(),
+            TreeKind::Entry,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let original = reader(&first.state, &key).await;
+        leave(&original, &chat).await;
+        assert!(original.stop_and_seal().await);
+        drop(original);
+        assert!(mark_for(&first, &chat, &key).is_some());
+        place(&first, &key).await;
+        assert!(mark_for(&first, &chat, &key).is_none());
+        assert!(chat
+            .view(&first.live(), &key)
+            .await
+            .operations
+            .harness_freeze
+            .is_some());
+        let first_history = chat.head(&first.live(), &key).history_identity;
+
+        let registry = reader(&first.state, &key).await;
+        leave(&registry, &chat).await;
+        assert!(registry.stop_and_seal().await);
+        drop(registry);
+        let first_mark = mark_for(&first, &chat, &key).unwrap();
+
+        let mut second = Rig::new(false);
+        second.run = "place-matching-backup-again";
+        second.this_computer = true;
+        second.state.clone_from(&first.state);
+        for (path, bytes) in snapshot(&first.entry()) {
+            let target = second.entry().join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, bytes).unwrap();
+        }
+        place(&second, &key).await;
+        assert_ne!(
+            chat.head(&second.live(), &key).history_identity,
+            first_history
+        );
+        assert!(mark_for(&second, &chat, &key).is_none());
+        assert_eq!(
+            repeat(&first).await,
+            Err(CheckError::Refused(crate::store_replacement::NEWER_RESTORE))
+        );
+        undo(&second, &key).await;
+        let returned_mark = mark_for(&second, &chat, &key).unwrap();
+        assert_ne!(returned_mark.history(), first_mark.history());
+        let registry = reader(&second.state, &key).await;
+        assert!(matches!(
+            registry.check_move(&bind(&chat), true),
+            Err(OpenError::SessionLeft)
+        ));
+        assert!(registry.stop_and_seal().await);
     }
 }
 

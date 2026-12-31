@@ -118,15 +118,17 @@ pub async fn rebuild_at<W: Writer>(
         .map(|cut| cut.operational.clone())
         .unwrap_or_default();
     for (seq, record) in &records[..=attempt_at] {
-        if record.stream() == Stream::Ledger
-            && checkpoint
-                .as_ref()
-                .is_none_or(|cut| *seq > cut.covers_through)
-            && !matches!(record, Record::ChangeIntent(_) | Record::ChangeAborted(_))
+        if checkpoint
+            .as_ref()
+            .is_none_or(|cut| *seq > cut.covers_through)
         {
-            operations
-                .apply_at(Some(*seq), record)
-                .map_err(|error| format!("the recorded step's state: {error:?}"))?;
+            if record.stream() != Stream::Ledger {
+                operations.observe_model_answer(record);
+            } else if !matches!(record, Record::ChangeIntent(_) | Record::ChangeAborted(_)) {
+                operations
+                    .apply_at(Some(*seq), record)
+                    .map_err(|error| format!("the recorded step's state: {error:?}"))?;
+            }
         }
     }
     let conversation = {
@@ -153,11 +155,13 @@ pub async fn rebuild_at<W: Writer>(
         if let Some(cut) = checkpoint {
             let mut conversation = cut.conversation;
             conversation.enrolled(enrolled);
-            for (_, record) in &records[..=placed_at] {
+            for (seq, record) in &records[..=placed_at] {
                 if record.stream() == Stream::Transcript {
                     conversation
-                        .apply(record)
+                        .apply_at(Some(*seq), record)
                         .map_err(|error| format!("the open step's conversation: {error:?}"))?;
+                } else if *seq > cut.covers_through {
+                    conversation.apply_model_boundary_at(*seq, record);
                 }
             }
             conversation
@@ -325,8 +329,9 @@ fn conversation_as_of(
     let mut conversation = Conversation::starting(now.appends_in_conversation, now.session);
     conversation.enrolled(enrolled_through);
     let fold = |error| format!("the recorded step's conversation: {error:?}");
-    for (_, record) in records {
+    for (seq, record) in records {
         if record.stream() != Stream::Transcript {
+            conversation.apply_model_boundary_at(*seq, record);
             continue;
         }
         // A log starts, and so a seal falls, only at an input or an assistant message with no
@@ -347,7 +352,7 @@ fn conversation_as_of(
                 conversation.seal_window(next, None).map_err(fold)?;
             }
         }
-        conversation.apply(record).map_err(fold)?;
+        conversation.apply_at(Some(*seq), record).map_err(fold)?;
     }
     Ok(conversation)
 }
@@ -398,6 +403,8 @@ impl<'a, W: Writer> Before<'a, W> {
                 conversation.apply_at(Some(*seq), record).map_err(|error| {
                     SessionError::Fold(format!("the conversation before the plan apply: {error:?}"))
                 })?;
+            } else if *seq > log.checkpoint.covers_through {
+                conversation.apply_model_boundary_at(*seq, record);
             }
         }
         Ok(Self {

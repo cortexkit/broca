@@ -23,6 +23,7 @@ use super::super::exchange::ProjectionDirection;
 use super::rig::{snapshot, Attempt, Rig, AT, INDEX};
 
 mod history;
+mod missing_key;
 mod outgoing_fixture;
 mod place_preparation;
 mod return_chats;
@@ -73,7 +74,7 @@ impl Chat {
         .unwrap()
     }
 
-    fn head(&self, class: &Path, key: &DeploymentKey) -> Head {
+    pub(super) fn head(&self, class: &Path, key: &DeploymentKey) -> Head {
         let (bytes, _) = LocalBackend::new(class)
             .read_stored_head(&self.addr)
             .unwrap()
@@ -199,6 +200,7 @@ async fn real_plain_and_encrypted_chats_acknowledge_without_activating_backup_wo
                 Ok(PreparationKeys {
                     deployment: Arc::new(deployment(cipher)),
                     status: KeyStatus::Settled,
+                    absent: Default::default(),
                 })
             }),
             project: Some(&|direction| {
@@ -319,6 +321,7 @@ async fn both_index_writes_survive_an_interruption_before_acknowledgement() {
                     Ok(PreparationKeys {
                         deployment: Arc::new(deployment(cipher)),
                         status: KeyStatus::Settled,
+                        absent: Default::default(),
                     })
                 }),
                 ..Attempt::default()
@@ -331,13 +334,27 @@ async fn both_index_writes_survive_an_interruption_before_acknowledgement() {
         rig.start(&Attempt::default()).await.unwrap();
         rig.acknowledged();
         assert_eq!(addresses(), installed);
+        use crate::store_replacement::command::UndoOutcome;
+        assert_eq!(rig.undo(&Attempt::default()).await, Ok(UndoOutcome::Staged));
+        assert_eq!(addresses(), installed);
         {
-            let _cut = cut_at("after undo marker removal");
-            assert_eq!(rig.undo(&Attempt::default()).await, Err(STOP));
+            let _cut = cut_at("return markers removed");
+            let keys = || {
+                Ok(PreparationKeys {
+                    deployment: Arc::new(deployment(cipher)),
+                    status: KeyStatus::Settled,
+                    absent: Default::default(),
+                })
+            };
+            let run = Attempt {
+                keys: Some(&keys),
+                ..Attempt::default()
+            };
+            assert_eq!(rig.start_return(&run, AT + 1).await, Err(STOP));
         }
         assert!(rig.sentinel().is_file());
         assert_eq!(addresses(), original);
-        rig.undo(&Attempt::default()).await.unwrap();
+        rig.start_return(&Attempt::default(), AT + 2).await.unwrap();
         rig.acknowledged();
         assert_eq!(addresses(), original);
     }

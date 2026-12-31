@@ -245,6 +245,7 @@ async fn a_frozen_cancel_without_its_end_holds_the_feed_until_a_start_or_the_tha
             let cancel = Record::CancelRequest(broca_session_store::record::CancelRequest {
                 run_id: "r1".into(),
                 at,
+                reason: None,
             });
             seed(&side, &[freeze(), cancel]).await;
             let rig = Intake::for_key(&side, key.clone()).await;
@@ -302,6 +303,7 @@ async fn a_frozen_cancel_of_an_unpaused_run_is_ended_by_the_open_that_intake_ask
     let cancel = Record::CancelRequest(broca_session_store::record::CancelRequest {
         run_id: "r1".into(),
         at: CancelPoint::StepBoundary,
+        reason: None,
     });
     seed(&side, &[freeze(), cancel]).await;
     let rig = Intake::for_key(&side, key).await;

@@ -161,6 +161,123 @@ async fn an_attempt_under_way_takes_the_identity_of_its_deleted_chat() {
     assert_eq!(owed.state(), Some(("done".into(), 1)));
 }
 
+/// Turns the cancelled chat's held call into one that was still running when the turn was stopped,
+/// which leaves no hold and an outcome that nobody knows unless the call ended first.
+fn running_when_stopped(records: &mut Vec<Record>, reason: Option<&str>, ended: CallOutcome) {
+    use broca_session_store::record::{CancelPoint, CancelRequest};
+    records.truncate(3);
+    records.extend([
+        Record::CancelRequest(CancelRequest {
+            run_id: "run".into(),
+            at: CancelPoint::Now,
+            reason: reason.map(str::to_owned),
+        }),
+        outcome("run", "b", "a", ended),
+        batch_end("run", "b"),
+        run_end("run", RunFinishReason::Cancelled),
+    ]);
+}
+
+#[derive(Default)]
+struct Asked(Mutex<Vec<Option<String>>>);
+
+#[async_trait]
+impl crate::held_withdrawals::WithdrawTransport for Asked {
+    async fn withdraw(
+        &self,
+        call: &LateResultRegistration,
+        session_identity: bool,
+    ) -> crate::held_withdrawals::Withdrawal {
+        self.withdraw_with_reason(call, session_identity, None)
+            .await
+    }
+
+    async fn withdraw_with_reason(
+        &self,
+        _: &LateResultRegistration,
+        _: bool,
+        reason: Option<&str>,
+    ) -> crate::held_withdrawals::Withdrawal {
+        use cortexkit_role_tool_provider::withdraw::caller_verdict;
+        self.0.lock().unwrap().push(reason.map(str::to_owned));
+        let raw = json!({"answer": "withdrawn"});
+        Ok((caller_verdict(Ok(&raw)), raw))
+    }
+}
+
+/// A person's Stop has to reach the provider of a call that was running, or an approval card that
+/// the call opened stays on the person's screen. A crash right after the stop leaves that to the
+/// next start, which has only the log to tell it.
+#[tokio::test]
+async fn a_running_call_that_a_person_stopped_is_withdrawn_at_the_next_start() {
+    let person = Some("person_stopped");
+    for (name, reason, ended, asked, state) in [
+        ("stop-running", person, CallOutcome::Unknown, true, true),
+        (
+            "stop-answered",
+            person,
+            CallOutcome::Completed,
+            false,
+            false,
+        ),
+        ("stop-by-program", None, CallOutcome::Unknown, false, false),
+    ] {
+        let owed = Owed::new(name, |records| running_when_stopped(records, reason, ended)).await;
+        let route = Arc::new(Asked::default());
+        owed.withdrawals(route.clone()).recover().await.unwrap();
+        let expected = asked.then(|| person.map(str::to_owned));
+        assert_eq!(*route.0.lock().unwrap(), Vec::from_iter(expected), "{name}");
+        assert_eq!(
+            owed.state(),
+            state.then(|| ("done".into(), 1)),
+            "{name}: a call that owes nothing keeps no watch"
+        );
+    }
+}
+
+/// The provider acts on a person's Stop by closing its approval card. A withdrawal owed because the
+/// call's scope ended isn't that, also when a person stopped the turn as well.
+#[tokio::test]
+async fn a_withdrawal_owed_since_the_scopes_end_does_not_name_a_person() {
+    let owed = Owed::new("scope-end-and-stop", |records| {
+        running_when_stopped(records, Some("person_stopped"), CallOutcome::Unknown);
+    })
+    .await;
+    owed.store
+        .owe_withdrawal_after_scope_end("tools", CALL)
+        .await
+        .unwrap();
+    let route = Arc::new(Asked::default());
+    owed.withdrawals(route.clone()).recover().await.unwrap();
+    assert_eq!(*route.0.lock().unwrap(), [None]);
+    assert_eq!(owed.state(), Some(("done".into(), 1)));
+}
+
+/// The outcome alone doesn't show whether such a call owes a withdrawal, so its watch may only go
+/// once the rest of the chat could be read.
+#[tokio::test]
+async fn a_stopped_running_call_keeps_its_watch_while_its_plan_cannot_be_read() {
+    use broca_session_loop::parts::{MemoryParts, Parts};
+    use broca_session_store::record::PartKind;
+
+    let part = MemoryParts::default()
+        .put(PartKind::Tools, &json!([]))
+        .unwrap();
+    let owed = Owed::new("stop-running-plan-unreadable", |records| {
+        running_when_stopped(records, Some("person_stopped"), CallOutcome::Unknown);
+        let Record::RunStart(start) = &mut records[0] else {
+            panic!("expected a run start");
+        };
+        start.setup.push(part);
+    })
+    .await;
+    let route = Arc::new(Asked::default());
+    let error = owed.withdrawals(route.clone()).recover().await.unwrap_err();
+    assert!(error.contains("withdrawal plan is unreadable"), "{error}");
+    assert!(route.0.lock().unwrap().is_empty());
+    assert_eq!(owed.state(), Some(("watching".into(), 0)));
+}
+
 /// A provider that is being restarted: the daemon refuses each withdrawal before it gets there, for
 /// as long as `back` says, and then the provider withdraws the call.
 struct RestartingProvider {

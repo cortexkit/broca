@@ -238,6 +238,12 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
 /// A new store session for `root`'s test request.
 async fn store_session(
 ) -> broca_session_store::session::Session<&'static broca_session_store::backend::MemoryBackend> {
+    store_session_with_encryption(true).await
+}
+
+async fn store_session_with_encryption(
+    encrypted: bool,
+) -> broca_session_store::session::Session<&'static broca_session_store::backend::MemoryBackend> {
     let backend: &'static broca_session_store::backend::MemoryBackend = Box::leak(Box::default());
     broca_session_store::session::Session::create(
         backend,
@@ -247,7 +253,11 @@ async fn store_session(
             harness: "test".into(),
             session: "session".into(),
         },
-        &broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+        &broca_session_store::keys::DeploymentKey::new(1, &[7; 32]).creating(if encrypted {
+            broca_session_store::keys::Cipher::XChaCha20Poly1305
+        } else {
+            broca_session_store::keys::Cipher::None
+        }),
         false,
     )
     .await
@@ -830,14 +840,10 @@ async fn a_store_run_refused_by_routing_starts_then_ends_with_the_refusal() {
         })
         .unwrap();
     let reads = session.backend().log_reads();
-    let (writer, mut link) = broca_session_loop::shared::ActorWriter::new(&session, None);
-    let (reported, ()) = tokio::join!(
-        store_terminal_error(&writer, "store-run-routed", start),
-        async {
-            let request = link.next().await.unwrap();
-            link.serve(&mut session, request).await;
-        }
-    );
+    let (writer, link) = broca_session_loop::shared::ActorWriter::new(&session, None);
+    // The writer already has the finished run in memory. It needs no request to the actor.
+    drop(link);
+    let reported = store_terminal_error(&writer, "store-run-routed", Some(start)).await;
     assert_eq!(
         reported.unwrap().provider_code.as_deref(),
         Some("routing_decision_refused")

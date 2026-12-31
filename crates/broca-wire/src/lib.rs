@@ -1861,6 +1861,7 @@ mod approval_wire_tests {
     fn active_awaiting_approval_golden() {
         let response = RunStatusResponse::Active {
             awaits: None,
+            model_change: None,
             held_calls: Vec::new(),
             auth_selection: None,
             reason: None,
@@ -2070,6 +2071,21 @@ pub struct PausedRunAuth {
     pub routing_code: Option<String>,
 }
 
+/// A session selection that its running turn has not taken.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingModelChange {
+    pub running: cortexkit_role_llm_runner::head_selection::PlanModel,
+    pub from: ModelChangeMoment,
+    pub since_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelChangeMoment {
+    NextStep,
+    NextRun,
+}
+
 /// A run-keyed status response resolved from the live actor, durable index, or the session's log.
 /// `auth_selection` is the credential id frozen at admission, never a current routing
 /// decision. It is absent when no credential was frozen or the frozen config is unavailable.
@@ -2079,6 +2095,8 @@ pub enum RunStatusResponse {
     Active {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         awaits: Option<cortexkit_role_llm_runner::awaits::RunAwaits>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_change: Option<Box<WaitingModelChange>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_selection: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2109,6 +2127,8 @@ pub enum RunStatusResponse {
     Paused {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         awaits: Option<cortexkit_role_llm_runner::awaits::RunAwaits>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_change: Option<Box<WaitingModelChange>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_selection: Option<String>,
         /// Absolute send floor from the durable account-limit pause, absent on other pauses.
@@ -3671,6 +3691,8 @@ pub const ACCOUNT_SELECTION_REFUSED: &str = "account_selection_refused";
 /// an account wait by the outer code alone must not wait on it.
 pub const ACCOUNT_SELECTION_FINAL: &str = "account_selection_final";
 
+pub const SPENDING_PLACEMENT_MESSAGE: &str = "The earlier spending approval does not cover this request. Start a new request to check the current cost.";
+
 /// The error body for [`ACCOUNT_SELECTION_REFUSED`]. Nothing was written: the run never
 /// started. Callers branch on `detail.routing_code` and `detail.class`, never on the message.
 ///
@@ -3690,6 +3712,9 @@ pub struct AccountSelectionRefused {
 /// Routing's refusal, copied verbatim, with broca's classification of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountSelectionRefusedDetail {
+    /// Runner-assigned cause, distinct from the opaque Routing detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
     /// Routing's own refusal code, for example `account_pool_exhausted`.
     pub routing_code: String,
     /// `transient` when retrying the same send later may be admitted (an account hold, an
@@ -3754,6 +3779,7 @@ impl AccountSelectionRefused {
             ),
             detail: AccountSelectionRefusedDetail {
                 routing_code,
+                cause: None,
                 class: class.into(),
                 retry_after_s,
                 retry_after_secs: retry_after_s.map(|seconds| seconds as f64),
@@ -3770,6 +3796,20 @@ impl AccountSelectionRefused {
         detail: Option<Box<serde_json::Value>>,
         routing_deadline_ms: Option<u64>,
     ) -> Self {
+        if broca_protocol::error::spending_placement_changed(
+            &self.detail.routing_code,
+            detail.as_deref(),
+        ) {
+            self.code = ACCOUNT_SELECTION_FINAL.into();
+            self.message = SPENDING_PLACEMENT_MESSAGE.into();
+            self.detail.class = broca_protocol::ErrorClass::Permanent.into();
+            self.detail.cause = Some(broca_protocol::error::SPENDING_PLACEMENT_CHANGED.into());
+            self.detail.retry_after_s = None;
+            self.detail.retry_after_secs = None;
+            self.detail.resets_at_ms = None;
+            self.detail.routing_detail = detail;
+            return self;
+        }
         // Direct refusals and queued errors use this same body. Routing's quota
         // deadline already informs retry_after_secs. Only the provider knows
         // when a particular account refills. Capacity waits keep their deadline.
@@ -4420,6 +4460,7 @@ mod title_wire_tests {
         assert_eq!(
             serde_json::to_value(RunStatusResponse::Active {
                 awaits: None,
+                model_change: None,
                 held_calls: Vec::new(),
                 auth_selection: None,
                 reason: None,
@@ -4439,6 +4480,7 @@ mod title_wire_tests {
             .unwrap(),
             RunStatusResponse::Active {
                 awaits: None,
+                model_change: None,
                 held_calls: Vec::new(),
                 auth_selection: None,
                 reason: None,

@@ -737,10 +737,14 @@ async fn activation_keeps_a_live_setup_copy_only_when_it_holds_the_same_part() {
             .await;
             assert!(!cut.live(0) && !cut.live(1));
             assert!(cut.state().intent.is_none());
+            assert!(cut.staged(1, &path).is_file());
             continue;
         }
         cut.to.call("activate", cut.params.clone()).await.unwrap();
         assert!(cut.live(0) && cut.live(1));
+        assert!(!cut.staged(1, &path).try_exists().unwrap());
+        let stage = cut.receiver.staged(CUT, &cut.chats[1]);
+        assert!(!stage.parent().unwrap().try_exists().unwrap());
         assert_eq!(std::fs::read(&live).unwrap(), copy);
         let read = SetupReader::new(&store, &deployment_key(), cut.export(1).header.cipher)
             .get(&part)
@@ -748,6 +752,36 @@ async fn activation_keeps_a_live_setup_copy_only_when_it_holds_the_same_part() {
             .unwrap();
         assert_eq!(&*read, plain.as_slice());
     }
+}
+
+#[tokio::test]
+async fn resumed_activation_clears_only_the_finished_sessions_staging() {
+    let mut cut = imported("resume-cleanup").await;
+    let other = cut.receiver.staged(BACK, &cut.chats[0]).join("setup/other");
+    put(&other, b"unrelated import");
+    let sibling = cut
+        .receiver
+        .staged(CUT, &cut.receiver.session("unlisted"))
+        .join("other");
+    put(&sibling, b"not part of this activation");
+    cut.activation_pending();
+    cut.install(0);
+    // The first chat is installed. A restart can encounter its staging already gone.
+    std::fs::remove_dir_all(cut.receiver.staged(CUT, &cut.chats[0])).unwrap();
+    let reply = cut.to.call("activate", cut.params.clone()).await.unwrap();
+    for chat in &cut.chats {
+        assert!(!cut.receiver.staged(CUT, chat).try_exists().unwrap());
+        assert!(!cut.receiver.stored(chat).is_empty());
+    }
+    assert_eq!(
+        cut.to.call("activate", cut.params.clone()).await.unwrap(),
+        reply
+    );
+    assert_eq!(std::fs::read(other).unwrap(), b"unrelated import");
+    assert_eq!(
+        std::fs::read(sibling).unwrap(),
+        b"not part of this activation"
+    );
 }
 
 /// A session that arrives on a computer that never held it can't be started there under the same

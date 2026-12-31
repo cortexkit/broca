@@ -169,6 +169,32 @@ class DependencyGraphProof(unittest.TestCase):
             subc_os_requirement("broca-module-serve"),
         )
 
+    def test_crates_linked_from_git_take_version_ranges(self):
+        # Another program that links these crates pins its own patch version of the shared crates.
+        # With an exact version here, Cargo finds no version that fits both.
+        shared = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]
+        exact, checked, seen, todo = [], 0, set(), ["broca-session-store", "broca-neutral"]
+        while todo:
+            member = todo.pop()
+            if member in seen:
+                continue
+            seen.add(member)
+            manifest = tomllib.loads((ROOT / "crates" / member / "Cargo.toml").read_text())
+            for scope in [manifest, *manifest.get("target", {}).values()]:
+                for table in ("dependencies", "build-dependencies"):
+                    for name, spec in scope.get(table, {}).items():
+                        if (ROOT / "crates" / name).is_dir():
+                            todo.append(name)
+                            continue
+                        if isinstance(spec, dict) and spec.get("workspace"):
+                            spec = shared[name]
+                        version = spec if isinstance(spec, str) else spec.get("version", "")
+                        checked += 1
+                        if version.startswith("="):
+                            exact.append(f"{member}: {name} {version}")
+        self.assertGreater(checked, 20)
+        self.assertEqual(exact, [])
+
     def test_non_live_normal_graphs_exclude_live_transport(self):
         # These packages must not acquire the provider's optional networking stack
         # through feature unification or a workspace-hack dependency. broca-catalog is not

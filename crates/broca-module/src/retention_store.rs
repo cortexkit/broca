@@ -30,8 +30,9 @@ use broca_session_store::keys::Cipher;
 use broca_session_store::record::{Placement, Record};
 use broca_session_store::session::{Position, Session, SessionError};
 
-use super::{policy_of, PolicyEvent, RetentionService};
+use super::{policy_of, PolicyEvent, RetentionService, WithdrawBeforeDelete};
 use crate::closed_view_load;
+use crate::store_head::folder_claim::retirement::RetirementGuard;
 use crate::store_open::StoreRuntime;
 
 #[path = "retention_store_counters.rs"]
@@ -89,6 +90,12 @@ pub(super) struct StoreRetention {
 /// questions spent. The export refuses a write only for as long as its disk or its database is in
 /// trouble. A week outlasts that, and a fork whose spend can never be written still goes.
 const OWED_FORK_SPEND_KEPT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+struct PreparedDeletion<'a> {
+    next_tag: u64,
+    withdrawal: Option<(&'a dyn WithdrawBeforeDelete, StorageClass)>,
+    folder: RetirementGuard<'a>,
+}
 
 /// Until when the session holding `records` is kept because it is a fork's and what one of its
 /// questions spent isn't in the usage export; `None` for any other session.
@@ -695,6 +702,10 @@ impl RetentionService {
         let Some(stamp) = backend.head_stamp(addr).map_err(described)? else {
             return Ok(None);
         };
+        if backend.restore_key_absent(addr).map_err(described)? {
+            // Only the encrypted ledger knows the deadline. The fence is not a deletion right.
+            return Ok(None);
+        }
         if self.unchanged_and_unexpired(addr, &stamp, now_ms) {
             return Ok(None);
         }
@@ -974,6 +985,9 @@ impl RetentionService {
             }
             return Ok(());
         };
+        if backend.restore_key_absent(addr).map_err(described)? {
+            return Ok(());
+        }
         let triple = head::stored_triple(&stored).map_err(described)?;
         if head::stored_cipher(&stored).map_err(described)? != Cipher::None && !runtime.key_loaded()
         {
@@ -1139,6 +1153,7 @@ impl RetentionService {
                     "a fork is deleted although what it spent could not be written to the usage export; spending limits count that much too little");
             }
         }
+        let prepared = self.prepare_deletion(runtime, key, &records)?;
         self.remove_read_session(
             runtime,
             backend,
@@ -1151,6 +1166,7 @@ impl RetentionService {
             position.version,
             deadline,
             policy_deleted(&view.operations),
+            &prepared,
         )
         .await?;
         self.store
@@ -1263,6 +1279,7 @@ impl RetentionService {
                 .cloned()
                 .map(|pause| (broca_protocol::RunId(run.run_id.clone()), pause))
         });
+        let prepared = self.prepare_deletion(runtime, key, &records)?;
         self.remove_read_session(
             runtime,
             &backend,
@@ -1275,6 +1292,7 @@ impl RetentionService {
             position.version,
             now_ms,
             policy_deleted(&view.operations),
+            &prepared,
         )
         .await?;
         if let Some(abandoned) = abandoned {
@@ -1284,10 +1302,39 @@ impl RetentionService {
         // it; a startup would find no session there.
         crate::store_open::recovery_index::remove(&class.store_root(state_root), &addr)
             .map_err(|error| error.to_string())?;
+        drop(prepared);
         drop(deleting);
         drop(lease);
         tracing::info!(target: "retention", session = %addr.0, "session deleted for the operator");
         Ok(OperatorDeletion::Deleted)
+    }
+
+    /// Resolve fallible reads before retiring folder evidence, withdrawing calls or writing a fence.
+    /// The caller already holds the session lease and keeps it until the returned guard drops.
+    fn prepare_deletion<'a>(
+        &'a self,
+        runtime: &'a StoreRuntime,
+        key: &BindIdentity,
+        records: &[(u64, Record)],
+    ) -> Result<PreparedDeletion<'a>, String> {
+        let withdrawal = if let Some(withdraw) = self.withdraw.get() {
+            let class = runtime
+                .class_of(key)
+                .map_err(|error| error.to_string())?
+                .ok_or("the deleted session has no storage class")?;
+            Some((withdraw.as_ref(), class))
+        } else {
+            None
+        };
+        let next_tag = counters::next_tag(records)?.unwrap_or(1);
+        let folder = runtime
+            .retire_folder_evidence(key)
+            .map_err(|error| error.to_string())?;
+        Ok(PreparedDeletion {
+            next_tag,
+            withdrawal,
+            folder,
+        })
     }
 
     /// Deletes the session `key` at `addr` in the root of `class`, read as `view` and `records`
@@ -1308,21 +1355,17 @@ impl RetentionService {
         version: broca_session_store::backend::Version,
         expired_at_ms: u64,
         policy_deleted: bool,
+        prepared: &PreparedDeletion<'_>,
     ) -> Result<(), String> {
         let state_root = runtime.state_root();
         let deployment = runtime.deployment();
         // While the ledger still names them, so each withdrawal can say whose call it is.
-        if let Some(withdraw) = self.withdraw.get() {
-            let class = runtime
-                .class_of(key)
-                .map_err(|error| error.to_string())?
-                .ok_or("the deleted session has no storage class")?;
+        if let Some((withdraw, class)) = prepared.withdrawal {
             let calls = held::held_at_deletion(runtime, class, view.head().cipher(), records);
             if !calls.is_empty() {
                 withdraw.withdraw_before_delete(calls).await;
             }
         }
-        let next_tag = counters::next_tag(records)?.unwrap_or(1);
         let next_notice_seq = records
             .iter()
             .filter_map(|(_, record)| match record {
@@ -1344,7 +1387,7 @@ impl RetentionService {
                 triple: triple.clone(),
                 expired_at_ms,
                 seq: 0,
-                next_tag,
+                next_tag: prepared.next_tag,
                 next_notice_seq,
                 runs: records
                     .iter()
@@ -1381,6 +1424,7 @@ impl RetentionService {
         Session::delete(backend, addr, version)
             .await
             .map_err(described)?;
+        prepared.folder.invalidate();
         runtime.forget_sealed_view_summary(addr);
         // Retire the candidate while the lease still excludes a new writer. A failed unlink
         // does not undo the deletion; startup can retry it from the durable expiry marker.

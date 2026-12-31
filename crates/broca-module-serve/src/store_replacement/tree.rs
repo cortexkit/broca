@@ -22,7 +22,7 @@ pub(super) fn copy_tree(
     kind: TreeKind,
     worked: impl FnMut(u64) -> CheckResult<()>,
 ) -> CheckResult<BTreeMap<String, String>> {
-    copy(source, target, kind, true, worked)
+    copy(source, target, kind, CopyRoot::New, |_| true, worked)
 }
 
 /// Copy into a freshly created class whose directory identity is already recorded.
@@ -31,25 +31,64 @@ pub(super) fn copy_into_class(
     target: &Path,
     worked: impl FnMut(u64) -> CheckResult<()>,
 ) -> CheckResult<BTreeMap<String, String>> {
-    copy(source, target, TreeKind::Class, false, worked)
+    copy(
+        source,
+        target,
+        TreeKind::Class,
+        CopyRoot::Empty,
+        |_| true,
+        worked,
+    )
+}
+
+/// Copy the chosen subtrees, without merging per-address files into an existing address.
+pub(super) fn copy_filtered(
+    source: &Path,
+    target: &Path,
+    kind: TreeKind,
+    create_root: bool,
+    include: impl FnMut(&str) -> bool,
+    worked: impl FnMut(u64) -> CheckResult<()>,
+) -> CheckResult<BTreeMap<String, String>> {
+    let root = if create_root {
+        CopyRoot::New
+    } else {
+        CopyRoot::JoinGroups
+    };
+    copy(source, target, kind, root, include, worked)
+}
+
+#[derive(Clone, Copy)]
+enum CopyRoot {
+    New,
+    Empty,
+    JoinGroups,
 }
 
 fn copy(
     source: &Path,
     target: &Path,
     kind: TreeKind,
-    create_root: bool,
+    root: CopyRoot,
+    include: impl FnMut(&str) -> bool,
     mut worked: impl FnMut(u64) -> CheckResult<()>,
 ) -> CheckResult<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
-    walk(source, kind, |path, relative, node| {
+    walk(source, kind, include, |path, relative, node| {
         let output = if relative.is_empty() {
             target.to_path_buf()
         } else {
             target.join(relative)
         };
         match node {
-            Node::Directory if relative.is_empty() && !create_root => Ok(()),
+            Node::Directory if relative.is_empty() && !matches!(root, CopyRoot::New) => Ok(()),
+            Node::Directory
+                if matches!(root, CopyRoot::JoinGroups)
+                    && !relative.contains('/')
+                    && super::paths::real_dir(&output)? =>
+            {
+                Ok(())
+            }
             Node::Directory => create_dir(&output),
             Node::EndDirectory => {
                 sync_dir(&output)?;
@@ -71,14 +110,19 @@ fn copy(
 /// Count logical file lengths, including Finder metadata that the copy keeps.
 pub(super) fn tree_bytes(root: &Path, kind: TreeKind) -> CheckResult<u64> {
     let mut bytes = 0u64;
-    walk(root, kind, |_, _, node| {
-        if let Node::File(len) = node {
-            bytes = bytes
-                .checked_add(len)
-                .ok_or(CheckError::Refused(codes::NO_ROOM))?;
-        }
-        Ok(())
-    })?;
+    walk(
+        root,
+        kind,
+        |_| true,
+        |_, _, node| {
+            if let Node::File(len) = node {
+                bytes = bytes
+                    .checked_add(len)
+                    .ok_or(CheckError::Refused(codes::NO_ROOM))?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(bytes)
 }
 
@@ -91,10 +135,14 @@ enum Node {
 fn walk(
     source: &Path,
     kind: TreeKind,
+    mut include: impl FnMut(&str) -> bool,
     mut visit: impl FnMut(&Path, &str, Node) -> CheckResult<()>,
 ) -> CheckResult<()> {
     let mut stack = vec![(String::new(), false)];
     while let Some((relative, leaving)) = stack.pop() {
+        if !leaving && !include(&relative) {
+            continue;
+        }
         let path = if relative.is_empty() {
             source.to_path_buf()
         } else {

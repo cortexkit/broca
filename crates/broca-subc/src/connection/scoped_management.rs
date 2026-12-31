@@ -56,8 +56,7 @@ impl SubcConnection {
         .await
     }
 
-    /// Ask Spending Tracker and AI Model Routing how much of a spending limit is
-    /// reserved for unfinished work. Other management clients do not opt in.
+    /// Ask Spending Tracker how much of a spending limit is reserved for unfinished work.
     pub async fn route_open_spending_within(
         &self,
         module_id: &str,
@@ -65,18 +64,32 @@ impl SubcConnection {
         retry: RouteOpenRetry,
     ) -> ConnResult<RouteHandle> {
         self.retry_open_through_gate(GateTarget::management_surface(module_id), retry, || {
-            self.route_open_spending_once(module_id, identity, None)
+            self.route_open_spending_once(module_id, identity, None, None)
         })
         .await
     }
 
-    /// When a session chooses an account under its own scope, the caller handles retries.
-    /// Declare the reserved-amount capability again on every replacement channel.
+    pub async fn route_open_account_within(
+        &self,
+        module_id: &str,
+        identity: &BindIdentity,
+        retry: RouteOpenRetry,
+        waits_for_spending: bool,
+    ) -> ConnResult<RouteHandle> {
+        self.retry_open_through_gate(GateTarget::management_surface(module_id), retry, || {
+            self.route_open_spending_once(module_id, identity, None, Some(waits_for_spending))
+        })
+        .await
+    }
+
+    /// Declare the capabilities again on every replacement channel. `Some` selects
+    /// AI Model Routing; `None` opens the legacy Spending Tracker channel.
     pub(crate) async fn route_open_spending_once(
         &self,
         module_id: &str,
         identity: &BindIdentity,
         scope: Option<&ScopeSelector>,
+        account_waits_for_spending: Option<bool>,
     ) -> ConnResult<RouteHandle> {
         self.route_open_target_with_capabilities(
             RouteTarget::ManagementSurface {
@@ -85,10 +98,36 @@ impl SubcConnection {
             identity,
             scope.cloned(),
             None,
-            Some(vec![
-                broca_protocol::spend_budget::OPEN_SPEND_LIMIT_CONSUMER.into(),
-            ]),
+            Some(spending_capabilities(account_waits_for_spending)),
         )
         .await
     }
+}
+
+fn spending_capabilities(account_waits_for_spending: Option<bool>) -> Vec<String> {
+    let mut capabilities = vec![broca_protocol::spend_budget::OPEN_SPEND_LIMIT_CONSUMER.into()];
+    if let Some(waits) = account_waits_for_spending {
+        capabilities.push(cortexkit_role_llm_runner::capabilities::ACCOUNT_FINAL_ON_RESUME.into());
+        if waits {
+            capabilities.push("spend-check-wait/v1".into());
+        }
+    }
+    capabilities
+}
+
+#[test]
+fn routing_capability_pairs_keep_final_on_resume_independent_of_the_wait_switch() {
+    assert_eq!(spending_capabilities(None), ["open-spend-limit/v1"]);
+    assert_eq!(
+        spending_capabilities(Some(false)),
+        ["open-spend-limit/v1", "account-final-on-resume/v1"]
+    );
+    assert_eq!(
+        spending_capabilities(Some(true)),
+        [
+            "open-spend-limit/v1",
+            "account-final-on-resume/v1",
+            "spend-check-wait/v1"
+        ]
+    );
 }

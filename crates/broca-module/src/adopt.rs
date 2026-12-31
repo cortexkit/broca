@@ -7,6 +7,26 @@ use cortexkit_role_llm_runner::adopt::{AdoptReply, AdoptRequest};
 
 use crate::serve::ServeError;
 
+/// A plan fetched for an import must never create a new chat or open a replacement
+/// that took the same address during the fetch. Carry the imported message mapping's generation
+/// to the writer so it can check that this is still the same import.
+#[derive(Clone, Debug)]
+pub struct Opening<T> {
+    pub value: T,
+    pub(crate) import_generation: Option<broca_session_store::codec::Id128>,
+}
+
+impl<T> Opening<T> {
+    pub fn with<U>(&self, value: U) -> Opening<U> {
+        Opening {
+            value,
+            import_generation: self.import_generation,
+        }
+    }
+}
+
+pub type OpeningPlan = Opening<std::sync::Arc<broca_records::record::PlanManifest>>;
+
 #[derive(Debug)]
 pub enum AdoptError {
     Serve(ServeError),
@@ -25,7 +45,8 @@ pub(crate) fn scope_for_open(
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
     recorded: bool,
-) -> Result<Option<SessionScope>, AdoptError> {
+    import_generation: Option<broca_session_store::codec::Id128>,
+) -> Result<Option<Opening<SessionScope>>, AdoptError> {
     if !matches!(principal, Some(BindPrincipal::Reserved { .. })) {
         return Err(AdoptError::NoOwner);
     }
@@ -67,8 +88,15 @@ pub(crate) fn scope_for_open(
                 ServeError::ScopeRefused(ScopeRefusal::OwnerMismatch(Box::new(mismatch))).into(),
             );
         }
-        decide_scope(ownership, principal, scope).map_err(ServeError::ScopeRefused)?;
-        return Ok(None);
+        if import_generation.is_none() {
+            decide_scope(ownership, principal, scope).map_err(ServeError::ScopeRefused)?;
+            return Ok(None);
+        }
+        if ownership.first_principal.as_ref() != principal
+            || !matches!(scope, SendScope::Stamped(bind) if bind.scope.flow_id.is_none() && bind.scope.run_id.is_none())
+        {
+            return Err(AdoptError::NoOwner);
+        }
     }
     check_scope_reservation(ownership, principal, scope).map_err(ServeError::ScopeRefused)?;
     if !matches!(scope, SendScope::Stamped(bind) if bind.scope.flow_id.is_none() && bind.scope.run_id.is_none())
@@ -78,7 +106,11 @@ pub(crate) fn scope_for_open(
     Ok(decide_scope(ownership, principal, scope)
         .map_err(ServeError::ScopeRefused)?
         .scope()
-        .cloned())
+        .cloned()
+        .map(|value| Opening {
+            value,
+            import_generation,
+        }))
 }
 
 pub(crate) fn plan_identity(request: &AdoptRequest) -> Result<String, AdoptError> {

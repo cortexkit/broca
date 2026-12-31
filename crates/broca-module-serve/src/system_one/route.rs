@@ -4,7 +4,14 @@ use super::{
     caller_module, log_served_request, request_operation, send_error_bytes, send_json_response,
     Arc, BindObservation, BrocaBindIdentity, EgressSender, Frame, JoinSet, RouteRole, ServeIoError,
 };
+use crate::serve::request_terminal::RequestTerminal;
 use crate::system_one::{internal_refusal, refusal_body, SystemOne};
+
+pub(super) struct RequestLifetime {
+    pub frames: (u8, u16, u32, u64),
+    pub in_flight: super::accepting_drain::InFlight,
+    pub terminal: Option<Arc<RequestTerminal>>,
+}
 
 pub(super) fn spawn_request(
     body: Vec<u8>,
@@ -13,20 +20,23 @@ pub(super) fn spawn_request(
     service: Option<Arc<SystemOne>>,
     writer: &EgressSender<Frame>,
     request_tasks: &mut JoinSet<Result<(), ServeIoError>>,
-    ((ver, channel, epoch, corr), in_flight): (
-        (u8, u16, u32, u64),
-        super::accepting_drain::InFlight,
-    ),
+    lifetime: RequestLifetime,
 ) {
     let writer = writer.clone();
     request_tasks.spawn(async move {
-        let _in_flight = in_flight;
+        let RequestLifetime {
+            frames: (ver, channel, epoch, corr),
+            in_flight: _in_flight,
+            terminal,
+        } = lifetime;
+        let spending = terminal.as_ref().and_then(|terminal| terminal.spending()).unwrap_or_default();
+        let _terminal = terminal;
         let operation = request_operation(&body);
         let caller = caller_module(&bind).map(str::to_owned);
         log_served_request(&operation, &session, caller.as_deref(), "reply", async move {
             let extractor = bind.role == RouteRole::Extractor;
             let answered = match service {
-                Some(service) => tokio::spawn(async move {
+                Some(service) => tokio::spawn(spending.scope(async move {
                     let principal = bind.principal.as_ref();
                     let project_id =
                         bind.stamped_project.as_ref().and_then(|stamp| stamp.project_id.as_deref());
@@ -37,7 +47,7 @@ pub(super) fn spawn_request(
                     } else {
                         service.answer_in_project(&body, principal, &bind.scope, project_id).await
                     }
-                }).await,
+                })).await,
                 None => {
                     let role = if extractor { "extractor" } else { "classifier" };
                     Ok(Err(serde_json::to_vec(&subc_protocol::ErrorBody::new(

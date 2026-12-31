@@ -163,6 +163,7 @@ async fn change_during_reply(
             )),
             refetch: Vec::new(),
             system_note: None,
+            model_change: Default::default(),
             reply,
         })
         .unwrap();

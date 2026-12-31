@@ -38,10 +38,11 @@ fn gaps(cases: &[CaseReport]) -> Vec<&'static str> {
 }
 
 pub(super) fn check(subject: &BrocaSubject, report: &SuiteReport) {
-    let advertised = broca_wire::broca_role_describe_with_writers("test", true, true, true)
-        .capabilities
-        .iter()
-        .any(|group| group == cortexkit_role_llm_runner::capabilities::BILLING_OWNER);
+    let advertised = *subject
+        .shared
+        .billing_owner
+        .get()
+        .expect("the served billing capability was read");
     assert_eq!(
         advertised,
         subject.capabilities().contains(&Capability::BillingOwner)

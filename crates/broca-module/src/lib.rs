@@ -20,6 +20,7 @@ static ALLOCATOR: broca_test_support::alloc::CountingAlloc =
 
 pub mod actor;
 pub mod adopt;
+pub mod billing_owner;
 pub mod cache;
 pub mod chat_border;
 pub mod chat_parts;
@@ -48,6 +49,7 @@ pub mod late_results_store;
 pub mod lease_sweep;
 mod memory_relief;
 pub mod memory_report;
+pub mod model_change;
 pub mod move_in;
 pub mod move_package;
 mod notice_yield;

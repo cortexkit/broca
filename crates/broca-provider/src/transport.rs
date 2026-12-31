@@ -1491,6 +1491,28 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
         Ok(self.family.rendered_len(&route.for_step(opts), opts))
     }
 
+    fn media_input_tokens(&self, opts: &CallOptions) -> Option<Result<u64, Box<ProviderError>>> {
+        let render = self.media_renderer.read().unwrap();
+        let render = render.as_ref()?;
+        let mut provenance =
+            broca_protocol::render_provenance::RenderProvenance::for_spend_estimate();
+        let route = self.route_frozen();
+        let frozen = route.for_step(opts);
+        let body = render(
+            &serde_json::to_value(&frozen).expect("frozen render config serializes"),
+            opts,
+            self.media_render_tags.load(Ordering::Relaxed),
+            false,
+            Some(&mut provenance),
+        );
+        Some(body.map(|bytes| {
+            provenance
+                .media_cost()
+                .unwrap_or_default()
+                .input_tokens(bytes.len() as u64)
+        }))
+    }
+
     fn output_limits(&self) -> Option<broca_core::output_reservation::OutputLimits> {
         self.route_frozen().output_limits()
     }

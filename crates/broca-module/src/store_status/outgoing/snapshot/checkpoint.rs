@@ -5,6 +5,7 @@ use std::num::NonZeroU128;
 use std::sync::Arc;
 
 const VERSION: &[u8; 8] = b"BRCPT001";
+const VERSION_WITH_UNKNOWN_ADDRESSES: &[u8; 8] = b"BRCPT002";
 const HEADER_LEN: u64 = 8 + 16 + 8;
 const DIGEST_LEN: u64 = 32;
 const GROUP_HEADER_LEN: u64 = DIGEST_LEN + 8;
@@ -47,12 +48,24 @@ impl std::error::Error for CheckpointError {}
 impl Snapshot {
     /// Exact length of the digest-only payload, with no outer evidence header.
     pub fn checkpoint_len(&self) -> Result<u64, CheckpointError> {
-        self.groups.iter().try_fold(HEADER_LEN, |len, group| {
+        let len = self.groups.iter().try_fold(HEADER_LEN, |len, group| {
             let entries = count(group.entries.len())?;
             len.checked_add(GROUP_HEADER_LEN)
                 .and_then(|len| len.checked_add(entries.checked_mul(DIGEST_LEN)?))
                 .ok_or(CheckpointError::Length)
-        })
+        })?;
+        if self.unknown_addresses.is_empty() {
+            return Ok(len);
+        }
+        len.checked_add(8)
+            .and_then(|len| {
+                len.checked_add(
+                    count(self.unknown_addresses.len())
+                        .ok()?
+                        .checked_mul(DIGEST_LEN)?,
+                )
+            })
+            .ok_or(CheckpointError::Length)
     }
 
     /// Write the canonical payload. Buffer the writer if it would otherwise issue a syscall
@@ -60,7 +73,11 @@ impl Snapshot {
     pub fn write_checkpoint(&self, mut writer: impl Write) -> Result<(), CheckpointError> {
         self.checkpoint_len()?;
         let mut write = |bytes: &[u8]| writer.write_all(bytes).map_err(|_| CheckpointError::Write);
-        write(VERSION)?;
+        write(if self.unknown_addresses.is_empty() {
+            VERSION
+        } else {
+            VERSION_WITH_UNKNOWN_ADDRESSES
+        })?;
         write(&self.exchange.get().to_be_bytes())?;
         write(&count(self.groups.len())?.to_le_bytes())?;
         for group in &self.groups {
@@ -68,6 +85,12 @@ impl Snapshot {
             write(&count(group.entries.len())?.to_le_bytes())?;
             for entry in group.entries.iter() {
                 write(entry)?;
+            }
+        }
+        if !self.unknown_addresses.is_empty() {
+            write(&count(self.unknown_addresses.len())?.to_le_bytes())?;
+            for address in &self.unknown_addresses {
+                write(address)?;
             }
         }
         Ok(())
@@ -81,9 +104,12 @@ impl Snapshot {
             return Err(CheckpointError::Length);
         }
         let mut bounded = reader.by_ref().take(length);
-        if read::<8>(&mut bounded)? != *VERSION {
-            return Err(CheckpointError::Version);
-        }
+        let version = read::<8>(&mut bounded)?;
+        let with_unknown_addresses = match &version {
+            VERSION => false,
+            VERSION_WITH_UNKNOWN_ADDRESSES => true,
+            _ => return Err(CheckpointError::Version),
+        };
         let exchange = NonZeroU128::new(u128::from_be_bytes(read(&mut bounded)?))
             .ok_or(CheckpointError::Exchange)?;
         let group_count = u64::from_le_bytes(read(&mut bounded)?);
@@ -120,6 +146,24 @@ impl Snapshot {
             }
             push(&mut groups, Group::new(key, Arc::new(entries)))?;
         }
+        let mut snapshot = Self::from_groups(exchange, groups);
+        if with_unknown_addresses {
+            let addresses = u64::from_le_bytes(read(&mut bounded)?);
+            if addresses == 0 || addresses.checked_mul(DIGEST_LEN) != Some(bounded.limit()) {
+                return Err(CheckpointError::Length);
+            }
+            for _ in 0..addresses {
+                let address = read(&mut bounded)?;
+                if snapshot
+                    .unknown_addresses
+                    .last()
+                    .is_some_and(|last| *last >= address)
+                {
+                    return Err(CheckpointError::Order);
+                }
+                push(&mut snapshot.unknown_addresses, address)?;
+            }
+        }
         if bounded.limit() != 0 {
             return Err(CheckpointError::TrailingData);
         }
@@ -131,7 +175,7 @@ impl Snapshot {
                 Err(_) => return Err(CheckpointError::Read),
             }
         }
-        Ok(Self::from_groups(exchange, groups))
+        Ok(snapshot)
     }
 }
 
