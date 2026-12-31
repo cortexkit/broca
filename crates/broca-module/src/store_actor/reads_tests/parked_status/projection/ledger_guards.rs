@@ -102,7 +102,7 @@ async fn an_open_send_status_finds_a_sealed_empty_key_in_its_deletion_generation
             runs: vec![],
             history_version: None,
             policy_deleted: None,
-            released_at_ms: None,
+            deleted_at_ms: None,
         },
         keys::Cipher::XChaCha20Poly1305,
         &deployment_key(),

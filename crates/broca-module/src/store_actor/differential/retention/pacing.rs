@@ -59,7 +59,7 @@ async fn forgetting_paces_a_busy_runner_without_delaying_sends_or_sweeps() {
                 runs: vec![],
                 history_version: None,
                 policy_deleted: None,
-                released_at_ms: None,
+                deleted_at_ms: None,
             },
             Cipher::None,
             rig.runtime.deployment(),

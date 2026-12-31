@@ -658,7 +658,7 @@ async fn retained_read_fixture(
                 runs: vec!["r1".into()],
                 history_version: Some(head.history_version),
                 policy_deleted: Some(true),
-                released_at_ms: None,
+                deleted_at_ms: None,
             },
             head.cipher(),
             &deployment(),

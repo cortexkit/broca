@@ -114,11 +114,7 @@ async fn forgetting_twice_preserves_spend_and_changes_the_reused_send_keys_run_i
                 rig.release(Some(owner())).await,
                 released(ReleaseState::deleted())
             );
-            assert!(rig
-                .runtime
-                .expiry_markers(&rig.module.key)
-                .unwrap()
-                .is_empty());
+            rig.forget_deleted().await;
         }
     }
     rig.stop().await;

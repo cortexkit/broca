@@ -252,6 +252,22 @@ impl RetentionService {
         verdict == clock::Verdict::Believed
     }
 
+    /// A reading of the clock taken by a pass at least a day before `now_ms`, for what counts days
+    /// since a deletion (see [`clock`]). `None` while there is none, or while the clock isn't
+    /// believed. A test that moves the clock itself gets its own time.
+    pub(crate) fn clock_a_day_before(&self, now_ms: u64) -> Option<u64> {
+        if self.clock.moved_by_test() {
+            return Some(now_ms);
+        }
+        if !self.clock_believed(now_ms) {
+            return None;
+        }
+        let _one = self.judging.lock().unwrap_or_else(|e| e.into_inner());
+        let root =
+            broca_records::session_storage::StorageClass::Ephemeral.store_root(&self.state_root);
+        clock::a_day_before(&root, now_ms)
+    }
+
     /// How many sessions' records couldn't be read to decide their expiry.
     pub fn unreadable_sessions(&self) -> usize {
         self.unreadable.lock().unwrap().len()

@@ -652,9 +652,26 @@ impl RetentionService {
                 .join(&addr.0),
         )
         .map_err(|error| error.to_string())?;
+        // The session's name is kept from when nothing of it is left, not from when the crash was.
+        // A marker that can't be read is never forgotten, so it doesn't hold the deletion up.
+        if let Err(error) = head::stored_session_id(&stored)
+            .map_err(described)
+            .and_then(|id| {
+                broca_session_store::expired::deleted_at(
+                    &StorageClass::Ephemeral.store_root(runtime.state_root()),
+                    addr,
+                    &id,
+                    Some(self.clock.now_ms()),
+                    runtime.deployment(),
+                )
+                .map_err(described)
+            })
+        {
+            tracing::warn!(target: "retention", session = %addr.0, %error,
+                "a deletion's marker couldn't be dated");
+        }
         if backend.finish_deletion(addr).map_err(described)? {
             broca_provider::transport::cache_evidence_files::remove(runtime.state_root(), &addr.0);
-            self.forget_released(runtime, &key, addr)?;
             tracing::info!(target: "retention", session = %addr.0,
                 "finished a deletion a crash had cut short");
         }
@@ -1258,7 +1275,7 @@ impl RetentionService {
     }
 
     /// Deletes the session `key` at `addr` in the root of `class`, read as `view` and `records`
-    /// at head version `version`, under its lease: the expiry marker dated `deleted_at_ms`, then
+    /// at head version `version`, under its lease: the expiry marker dated `expired_at_ms`, then
     /// any artifacts left by a move, then the session, then what the module caches of it. With
     /// `policy_deleted` the session reads as never there afterwards, not as expired.
     #[allow(clippy::too_many_arguments)]
@@ -1273,7 +1290,7 @@ impl RetentionService {
         view: &broca_session_store::session::SessionView<&LocalBackend>,
         records: &[(u64, Record)],
         version: broca_session_store::backend::Version,
-        deleted_at_ms: u64,
+        expired_at_ms: u64,
         policy_deleted: bool,
     ) -> Result<(), String> {
         let state_root = runtime.state_root();
@@ -1309,7 +1326,7 @@ impl RetentionService {
             broca_session_store::expired::Marker {
                 format: 1,
                 triple: triple.clone(),
-                expired_at_ms: deleted_at_ms,
+                expired_at_ms,
                 seq: 0,
                 next_tag,
                 next_notice_seq,
@@ -1322,7 +1339,7 @@ impl RetentionService {
                     .collect(),
                 history_version: Some(view.head().history_version),
                 policy_deleted: policy_deleted.then_some(true),
-                released_at_ms: view.operations.released_at_ms,
+                deleted_at_ms: Some(self.clock.now_ms()),
             },
             view.head().cipher(),
             deployment,
@@ -1373,13 +1390,10 @@ impl RetentionService {
             .remove(&addr.0);
         // Still under the lease, so no session created at the address afterwards loses its routes.
         if let Some(evict) = self.evict.get() {
-            evict(key, deleted_at_ms);
+            evict(key, expired_at_ms);
         }
         broca_provider::transport::cache_evidence_files::remove(state_root, &addr.0);
         crate::diagnostics::retention_deleted(key);
-        if view.operations.released_at_ms.is_some() {
-            self.forget_released(runtime, key, addr)?;
-        }
         Ok(())
     }
 }

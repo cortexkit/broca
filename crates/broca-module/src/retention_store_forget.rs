@@ -10,6 +10,8 @@ use broca_store::SessionInventory;
 use std::{io, path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+/// How long a deleted session still answers that it is gone, `expired` or `unknown_session`, rather
+/// than like one that was never used: a reader that learns of the deletion late can rely on it.
 const FORGET_AFTER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// A pass starts once an hour and pauses between addresses while runs are active, so a window this
 /// size takes a few minutes of the hour at most. A computer with 270,000 expired addresses gets
@@ -26,7 +28,7 @@ struct Batch {
 
 impl RetentionService {
     /// Picks one window of marker addresses. During runs, leave room for their I/O between
-    /// addresses. A release of a single session doesn't use this cursor or wait for the pass.
+    /// addresses.
     pub(crate) async fn forget_expired(
         &self,
         runtime: &StoreRuntime,
@@ -103,9 +105,9 @@ impl RetentionService {
         let Some(index) = inventory(runtime.state_root())? else {
             return Ok(None);
         };
-        let cutoff = now_ms
-            .checked_sub(FORGET_AFTER_MS)
-            .filter(|_| self.clock_believed(now_ms));
+        let cutoff = self
+            .clock_a_day_before(now_ms)
+            .and_then(|earlier| earlier.checked_sub(FORGET_AFTER_MS));
         let mut batch = Vec::with_capacity(candidates.len());
         let mut highest = 0;
         let mut unreadable = 0;
@@ -165,24 +167,7 @@ impl RetentionService {
             return Ok(());
         };
         let _deleting = Deleting::start(&self.store.deleting, key);
-        forget_under_lease(runtime, key, addr, index, Some((cutoff, floor)))
-    }
-
-    /// Called by the opener, actor or deletion recovery before it gives back the session lease.
-    pub(super) fn forget_released(
-        &self,
-        runtime: &StoreRuntime,
-        key: &BindIdentity,
-        addr: &SessionAddr,
-    ) -> Result<(), String> {
-        let mut result = Ok(());
-        crate::store_open::blocking::section(&mut || {
-            result = inventory(runtime.state_root()).and_then(|index| match index {
-                Some(index) => forget_under_lease(runtime, key, addr, &index, None),
-                None => Ok(()),
-            });
-        });
-        result
+        forget_under_lease(runtime, key, addr, index, (cutoff, floor))
     }
 }
 
@@ -191,12 +176,12 @@ fn forget_under_lease(
     key: &BindIdentity,
     addr: &SessionAddr,
     index: &SessionInventory,
-    batch: Option<(Option<u64>, u64)>,
+    (cutoff, floor): (Option<u64>, u64),
 ) -> Result<(), String> {
     let state_root = runtime.state_root();
     let root = StorageClass::Ephemeral.store_root(state_root);
     let markers = ForgetMarkers::read(&root, addr, runtime.deployment()).map_err(described)?;
-    if !markers.due(batch.and_then(|(cutoff, _)| cutoff)) {
+    if !markers.due(cutoff) {
         return Ok(());
     }
     if markers
@@ -229,15 +214,10 @@ fn forget_under_lease(
     {
         return Ok(());
     }
-    let floor = if let Some((_, floor)) = batch {
-        // A release may have put a newer marker here after the pass picked its batch.
-        if markers.sequence() > floor {
-            return Ok(());
-        }
-        floor
-    } else {
-        expired::raise_forgotten(&root, markers.sequence()).map_err(described)?
-    };
+    // Another deletion may have put a newer marker here after the pass picked its batch.
+    if markers.sequence() > floor {
+        return Ok(());
+    }
     if !index
         .forget_address(&addr.0, key, Some(markers.runs()))
         .map_err(|error| error.to_string())?

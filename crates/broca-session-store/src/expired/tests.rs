@@ -15,7 +15,7 @@ fn marker() -> Marker {
         runs: vec!["deleted-run".into()],
         history_version: None,
         policy_deleted: None,
-        released_at_ms: None,
+        deleted_at_ms: None,
     }
 }
 
@@ -153,31 +153,47 @@ fn forgetting_enumerates_only_a_window_of_addresses_in_name_order() {
 }
 
 #[test]
-fn a_release_upgrades_its_own_marker_without_ending_a_later_chats_grace_period() {
+fn a_name_is_kept_from_when_its_last_chat_was_deleted_not_from_when_its_time_ran_out() {
     let root = root();
     let addr = SessionAddr("ab".repeat(8));
     let keys = DeploymentKey::new(1, &[9; 32]);
     let first = crate::keys::random_id();
-    let before = marker();
+    let mut before = marker();
+    before.expired_at_ms = 1_000;
+    before.deleted_at_ms = Some(2_000);
     write(&root, &addr, &first, before.clone(), Cipher::None, &keys).unwrap();
-    let mut released = before.clone();
-    released.expired_at_ms += 1;
-    released.released_at_ms = Some(2_000);
-    write(&root, &addr, &first, released, Cipher::None, &keys).unwrap();
+    let due = |cutoff| {
+        ForgetMarkers::read(&root, &addr, &keys)
+            .unwrap()
+            .due(cutoff)
+    };
+    assert!(!due(None), "without a believed clock nothing is due");
+    assert!(!due(Some(1_999)));
+    assert!(due(Some(2_000)));
+
+    // A deletion that a crash cut short is repeated later: only then is the chat really gone.
+    let mut repeated = before.clone();
+    repeated.expired_at_ms = 1_500;
+    repeated.deleted_at_ms = Some(9_000);
+    write(&root, &addr, &first, repeated, Cipher::None, &keys).unwrap();
     let stored = read(&root, &addr, &before.triple, &keys).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].seq, 1);
-    assert_eq!(stored[0].expired_at_ms, before.expired_at_ms);
-    assert_eq!(stored[0].released_at_ms, Some(2_000));
-    assert!(ForgetMarkers::read(&root, &addr, &keys).unwrap().due(None));
+    assert_eq!(stored[0].expired_at_ms, 1_000);
+    assert_eq!(stored[0].deleted_at_ms, Some(9_000));
+    assert!(!due(Some(8_999)));
+    deleted_at(&root, &addr, &first, Some(5_000), &keys).unwrap();
+    assert!(!due(Some(8_999)), "the time of a deletion never moves back");
 
+    // A marker from before the deletion's own time was kept.
     let mut later = before;
-    later.expired_at_ms = 3_000;
+    later.expired_at_ms = 30_000;
+    later.deleted_at_ms = None;
     let later_id = crate::keys::random_id();
     write(&root, &addr, &later_id, later, Cipher::None, &keys).unwrap();
     let candidates = ForgetMarkers::read(&root, &addr, &keys).unwrap();
-    assert!(!candidates.due(Some(2_999)));
-    assert!(candidates.due(Some(3_000)));
+    assert!(!candidates.due(Some(29_999)));
+    assert!(candidates.due(Some(30_000)));
     let folder = root.join("expired").join(&addr.0);
     let latest = folder.join(hex(&later_id.0));
     assert_eq!(candidates.last_for_test(), Some(latest.as_path()));

@@ -345,6 +345,13 @@ pub fn stored_triple(bytes: &[u8]) -> Result<SessionTriple, HeadError> {
     Ok(Head::decode(body).map_err(HeadError::Decode)?.triple)
 }
 
+/// The session id a stored head names, read without checking the head. Only for finding the expiry
+/// marker of a deletion that a crash cut short, which is filed under it.
+pub fn stored_session_id(bytes: &[u8]) -> Result<Id128, HeadError> {
+    let body = bytes.get(TAG_LEN..).ok_or(HeadError::Malformed)?;
+    Ok(Head::decode(body).map_err(HeadError::Decode)?.session_id)
+}
+
 /// The earlier parts a stored head lists, read without checking the head. Only for keeping those
 /// parts: a head that turns out damaged may still need them once it is repaired.
 pub fn stored_earlier(bytes: &[u8]) -> Result<Vec<EarlierPart>, HeadError> {

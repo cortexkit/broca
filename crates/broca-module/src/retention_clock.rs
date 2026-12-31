@@ -41,6 +41,12 @@ pub(super) struct BelievedClock {
     /// Whether the clock read an earlier time since the latest reading of `ahead`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     interrupted: bool,
+    /// The two latest readings that [`Self::a_day_before`] took, each at least a day after the one
+    /// before it: the one that it answers with, and the one that will follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    earlier_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    later_ms: Option<u64>,
 }
 
 /// What one look makes of the clock.
@@ -62,6 +68,7 @@ impl BelievedClock {
                 believed_ms: now_ms,
                 ahead,
                 interrupted: ahead.is_some(),
+                ..*self
             };
             return Verdict::Believed;
         }
@@ -79,12 +86,31 @@ impl BelievedClock {
         if now_ms - first >= STEADY_MS {
             *self = Self {
                 believed_ms: now_ms,
-                ..Self::default()
+                ahead: None,
+                interrupted: false,
+                ..*self
             };
             return Verdict::Believed;
         }
         self.ahead = Some((first, now_ms));
         Verdict::Ahead { new: interrupted }
+    }
+
+    /// A reading taken at least a day before `now_ms`, once there is one. A jump of less than
+    /// [`MAX_GAP_MS`] can't be told from a computer that was off. What counts days from such a
+    /// reading instead of from `now_ms` doesn't follow the jump until it has lasted for a day.
+    fn a_day_before(&mut self, now_ms: u64) -> Option<u64> {
+        // Set back since: what the clock read after `now_ms` was wrong.
+        self.earlier_ms = self.earlier_ms.filter(|at| *at <= now_ms);
+        match self.later_ms.filter(|at| *at <= now_ms) {
+            Some(at) if now_ms - at >= STEADY_MS => {
+                self.earlier_ms = Some(at);
+                self.later_ms = Some(now_ms);
+            }
+            Some(_) => {}
+            None => self.later_ms = Some(now_ms),
+        }
+        self.earlier_ms
     }
 
     /// Whether `next` says enough more than what is saved to be written.
@@ -116,9 +142,7 @@ impl BelievedClock {
 /// file is read, changed and written again.
 pub(super) fn judge(root: &Path, now_ms: u64, fallback: impl FnOnce() -> Option<u64>) -> Verdict {
     let path = root.join(FILE);
-    let saved = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<BelievedClock>(&bytes).ok());
+    let saved = saved(&path);
     let mut clock = saved.unwrap_or_else(|| BelievedClock {
         believed_ms: fallback().unwrap_or(now_ms),
         ..Default::default()
@@ -132,6 +156,29 @@ pub(super) fn judge(root: &Path, now_ms: u64, fallback: impl FnOnce() -> Option<
         }
     }
     verdict
+}
+
+/// [`BelievedClock::a_day_before`] for the ephemeral root `root`, kept there across restarts: many
+/// computers are switched off every night. `None` too when it can't be saved, since a reading that
+/// is lost each time would never get a day old. `now_ms` is a reading that [`judge`] believed.
+pub(super) fn a_day_before(root: &Path, now_ms: u64) -> Option<u64> {
+    let path = root.join(FILE);
+    let before = saved(&path)?;
+    let mut clock = before;
+    let earlier = clock.a_day_before(now_ms);
+    if clock != before {
+        if let Err(error) = save(root, &path, &clock) {
+            tracing::warn!(target: "retention", %error, "the time of a retention pass couldn't be saved");
+            return None;
+        }
+    }
+    earlier
+}
+
+fn saved(path: &Path) -> Option<BelievedClock> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
 fn save(root: &Path, path: &Path, clock: &BelievedClock) -> std::io::Result<()> {
@@ -237,6 +284,51 @@ mod tests {
             }
         }
         assert_eq!(believed_on, Some(4));
+    }
+
+    /// Names of deleted chats go 30 days after `a_day_before`, so a clock that jumps by less than
+    /// 30 days, which is believed, doesn't take them early while it is wrong for less than a day.
+    #[test]
+    fn a_jump_is_followed_only_after_it_has_lasted_for_a_day() {
+        const HOUR: u64 = 60 * 60 * 1000;
+        let mut clock = believed(NOW);
+        assert_eq!(clock.a_day_before(NOW), None);
+        assert_eq!(clock.a_day_before(NOW + DAY - 1), None);
+        assert_eq!(clock.a_day_before(NOW + DAY), Some(NOW));
+        assert_eq!(clock.a_day_before(NOW + DAY + HOUR), Some(NOW));
+
+        let wrong = NOW + 29 * DAY;
+        assert_eq!(clock.judge(wrong), Verdict::Believed);
+        assert_eq!(clock.a_day_before(wrong), Some(NOW + DAY));
+        assert_eq!(clock.a_day_before(wrong + DAY - 1), Some(NOW + DAY));
+        // Right again before a day was over: the wrong reading is gone.
+        let right = NOW + 2 * DAY;
+        assert_eq!(clock.judge(right), Verdict::Believed);
+        assert_eq!(clock.a_day_before(right), Some(NOW + DAY));
+        assert_eq!(clock.a_day_before(right + DAY), Some(right));
+
+        // After a day it can't be told from the right time any more, until it is set back.
+        assert_eq!(clock.a_day_before(wrong), Some(right + DAY));
+        assert_eq!(clock.a_day_before(wrong + DAY), Some(wrong));
+        assert_eq!(clock.a_day_before(right + 2 * DAY), None);
+    }
+
+    #[test]
+    fn an_earlier_reading_survives_a_restart_and_a_judgement() {
+        let root = broca_test_support::scratch_root()
+            .join(format!("retention-readings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(a_day_before(&root, NOW), None);
+        assert!(!root.join(FILE).exists(), "nothing was believed yet");
+        for day in [0, 2, 40, 41] {
+            let _ = judge(&root, NOW + day * DAY, || None);
+            let expected = [(2, 0), (40, 2), (41, 40)]
+                .into_iter()
+                .find_map(|(at, earlier)| (at == day).then_some(NOW + earlier * DAY));
+            assert_eq!(a_day_before(&root, NOW + day * DAY), expected, "day {day}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A wrong date that comes back for a moment each day doesn't become the right one by that.

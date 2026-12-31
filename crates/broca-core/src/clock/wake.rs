@@ -181,12 +181,12 @@ pub async fn watch_for_wakes() {
         let looked = Instant::now();
         tokio::time::sleep(LOOK_EVERY).await;
         let slept = slept_so_far();
-        let asleep = if cfg!(windows) {
-            // Its `Instant` went on, so a look that comes much too late is the only sign.
-            looked.elapsed().saturating_sub(LOOK_EVERY * 2)
-        } else {
-            slept.saturating_sub(seen)
-        };
+        let mut asleep = slept.saturating_sub(seen);
+        if cfg!(windows) {
+            // Its `Instant` went on, so a look that comes much too late is the only sign of a real
+            // sleep. One that a test pretends shows in `slept` here, too.
+            asleep = asleep.max(looked.elapsed().saturating_sub(LOOK_EVERY * 2));
+        }
         seen = slept;
         if asleep >= SHORTEST_SLEEP {
             tracing::info!(

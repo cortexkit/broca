@@ -469,7 +469,28 @@ async fn a_bound_wire_channel_reuses_its_address_only_when_no_new_bind_won_it() 
             .await;
         assert_eq!(result(&reply), json!({"state":"deleted"}));
         let index = broca_store::SessionInventory::open(rig.dir.join("run-index.db")).unwrap();
-        assert!(index.identity_at(&address).unwrap().is_none());
+        // The name goes 30 days after the deletion, by the clock as an earlier pass read it: a pass
+        // after the one of day 31 is the first with a reading from after day 30.
+        let deleted = broca_core::clock::epoch_millis().unwrap();
+        let day = |day: u64| deleted + day * 24 * 60 * 60 * 1000;
+        for early in [29, 31] {
+            assert!(index.identity_at(&address).unwrap().is_some(), "{early}");
+            rig.sweep_once(day(early)).await;
+        }
+        let passes = std::cell::Cell::new(32);
+        broca_test_support::wait_until("the deleted session's name to be forgotten", || async {
+            // The names are cleaned up behind the pass, and a pass that finds the one before it
+            // still at that leaves them to the next.
+            passes.set(passes.get() + 1);
+            rig.sweep_once(day(passes.get())).await;
+            index
+                .identity_at(&address)
+                .unwrap()
+                .is_none()
+                .then_some(())
+                .ok_or_else(|| "it is still in the index".to_owned())
+        })
+        .await;
 
         if competing_bind {
             rig.bind_as(8, None).await;

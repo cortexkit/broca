@@ -630,7 +630,7 @@ async fn startup_rechecks_an_encrypted_deletion_after_the_key_loads() {
             runs: Vec::new(),
             history_version: None,
             policy_deleted: Some(true),
-            released_at_ms: None,
+            deleted_at_ms: None,
         },
         Cipher::XChaCha20Poly1305,
         &deployment,

@@ -29,11 +29,20 @@ impl Indexed {
     }
 
     fn marker(&self, key: &BindIdentity, at: u64, release: bool) -> PathBuf {
-        let id = broca_session_store::keys::random_id();
+        self.marker_of(&broca_session_store::keys::random_id(), key, at, release)
+    }
+
+    fn marker_of(
+        &self,
+        id: &broca_session_store::codec::Id128,
+        key: &BindIdentity,
+        at: u64,
+        release: bool,
+    ) -> PathBuf {
         expired::write(
             &self.rig.ephemeral(),
             &addr(key),
-            &id,
+            id,
             Marker {
                 format: 1,
                 triple: triple(key),
@@ -44,7 +53,7 @@ impl Indexed {
                 runs: vec!["r1".into()],
                 history_version: Some(42),
                 policy_deleted: release.then_some(true),
-                released_at_ms: release.then_some(at),
+                deleted_at_ms: Some(at),
             },
             Cipher::None,
             self.rig.runtime.deployment(),
@@ -153,6 +162,35 @@ async fn timed_expiry_keeps_its_name_at_day_29_and_forgets_it_at_day_31() {
         0
     );
     assert!(test.rig.registry.stop_and_seal().await);
+}
+
+/// The runner contract has the head and the reads of a released session refuse `unknown_session`
+/// once it's deleted. Answering like a name that was never used would tell a reader that comes
+/// late, or that asks twice, that nothing had been there.
+#[tokio::test]
+async fn a_released_chat_answers_that_it_is_gone_for_30_days() {
+    use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
+    let test = Indexed::new("forget-released").await;
+    let key = test.rig.key("released chat");
+    test.seed_index(&key);
+    test.marker(&key, NOW, true);
+    for day in [0, 29] {
+        test.pass(NOW + day * DAY).await;
+        test.pass(NOW + day * DAY).await;
+        assert!(test.named(&key), "day {day}");
+        let read = test
+            .rig
+            .registry
+            .read(SessionReadRequest::new(key.clone(), None, None))
+            .await;
+        assert!(matches!(read, Err(ServeError::UnknownSession)), "day {day}");
+        let head = test.rig.registry.head(&key).await;
+        assert!(matches!(head, Err(ServeError::UnknownSession)), "day {day}");
+    }
+    test.pass(NOW + 31 * DAY).await;
+    test.pass(NOW + 31 * DAY).await;
+    assert!(!test.named(&key));
+    assert!(!test.marker_folder(&key).exists());
 }
 
 #[tokio::test]
@@ -289,8 +327,8 @@ async fn forgetting_defers_a_marker_written_after_selecting_the_batch_floor() {
     test.rig
         .service
         .forget_expired(&test.rig.runtime, NOW, &CancellationToken::new(), || {
-            // The pass has published its counter and released the first lease. A release can now
-            // write a marker, but be cut short before it tries to forget the second address itself.
+            // The pass has published its counter and given back the first lease. The second
+            // address can now be deleted again, with a sequence above that counter.
             let _lease = test.rig.service.lease(&second).unwrap();
             let path = test.marker(&second, NOW, true);
             let bytes = std::fs::read(&path).unwrap();
@@ -319,8 +357,8 @@ async fn forgetting_defers_a_marker_written_after_selecting_the_batch_floor() {
         .unwrap();
     let root = test.rig.ephemeral();
     assert!(expired::forgotten(&root).unwrap().unwrap() < sequence);
-    test.pass(NOW).await;
-    test.pass(NOW).await;
+    test.pass(NOW + 31 * DAY).await;
+    test.pass(NOW + 31 * DAY).await;
     assert!(!test.named(&second));
     assert_eq!(aliases(), 0);
     assert!(!test.marker_folder(&second).exists());
@@ -606,7 +644,7 @@ async fn forgetting_waits_for_a_held_call_and_its_unreadable_projection() {
 }
 
 #[tokio::test]
-async fn a_release_retries_after_each_cut_without_a_second_deletion() {
+async fn a_deletion_cut_short_is_finished_at_once_and_its_name_forgotten_30_days_later() {
     let test = Indexed::new("forget-release-cuts").await;
     let mid_files = test.rig.key("head already moved");
     let after_files = test.rig.key("files gone");
@@ -635,23 +673,62 @@ async fn a_release_retries_after_each_cut_without_a_second_deletion() {
     for key in [&mid_files, &after_files, &after_rows] {
         assert!(test.marker_folder(key).exists());
     }
+    test.pass(NOW).await;
     test.rig.registry.sweep_once(NOW).await.unwrap();
-    broca_test_support::wait_until(
-        "the marker pass finishes the interrupted deletions",
-        || async {
-            [&mid_files, &after_files, &after_rows]
-                .into_iter()
-                .all(|key| !test.marker_folder(key).exists())
-                .then_some(())
-                .ok_or_else(|| "markers still exist".to_owned())
-        },
+    assert!(!head_dir.exists(), "the pass finishes the deletion itself");
+    for key in [&mid_files, &after_files, &after_rows] {
+        assert!(test.marker_folder(key).exists());
+    }
+    assert!(test.named(&mid_files) && test.named(&after_files));
+    std::fs::write(
+        test.rig.root.join("test-clock"),
+        format!("{{\"now_ms\":{}}}", NOW + 31 * DAY),
     )
+    .unwrap();
+    test.rig.registry.sweep_once(NOW + 31 * DAY).await.unwrap();
+    broca_test_support::wait_until("the marker pass forgets the three names", || async {
+        [&mid_files, &after_files, &after_rows]
+            .into_iter()
+            .all(|key| !test.marker_folder(key).exists())
+            .then_some(())
+            .ok_or_else(|| "markers still exist".to_owned())
+    })
     .await;
-    assert!(!head_dir.exists());
     for key in [&mid_files, &after_files, &after_rows] {
         assert!(!test.named(key));
         assert!(!test.marker_folder(key).exists());
     }
+}
+
+/// The 30 days are for whoever asks after the chat is gone. A computer that was cut off in the
+/// middle of a deletion and stayed off for longer only finishes it now.
+#[tokio::test]
+async fn a_deletion_finished_after_weeks_keeps_its_name_for_30_days_from_then() {
+    let test = Indexed::new("forget-late-finish").await;
+    let key = test.rig.key("cut short long ago");
+    test.seed_index(&key);
+    test.rig.seed(&key, &[], false).await;
+    let view = test.rig.runtime.current_view(&key).await.unwrap().unwrap();
+    let id = view.head().session_id;
+    drop(view);
+    test.marker_of(&id, &key, NOW - 40 * DAY, true);
+    let head_dir = test.rig.ephemeral().join("heads").join(addr(&key).0);
+    std::fs::rename(head_dir.join("head"), head_dir.join("head.deleting")).unwrap();
+    test.rig.registry.sweep_once(NOW).await.unwrap();
+    assert!(!head_dir.exists());
+    for day in [0, 29] {
+        test.pass(NOW + day * DAY).await;
+        test.pass(NOW + day * DAY).await;
+        assert!(test.named(&key), "day {day}");
+        let markers = test.rig.runtime.expiry_markers(&key).unwrap();
+        assert_eq!(markers.len(), 1, "day {day}");
+        assert_eq!(markers[0].expired_at_ms, NOW - 40 * DAY);
+        assert_eq!(markers[0].deleted_at_ms, Some(NOW));
+    }
+    test.pass(NOW + 31 * DAY).await;
+    test.pass(NOW + 31 * DAY).await;
+    assert!(!test.named(&key));
+    assert!(!test.marker_folder(&key).exists());
 }
 
 #[tokio::test]

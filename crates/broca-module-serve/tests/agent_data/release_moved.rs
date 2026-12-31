@@ -811,7 +811,7 @@ async fn a_deletion_cut_at_any_step_leaves_the_name_held_and_is_finished_by_a_re
                                 runs: vec!["r1".into()],
                                 history_version: Some(0),
                                 policy_deleted: Some(true),
-                                released_at_ms: None,
+                                deleted_at_ms: None,
                             },
                             head.cipher(),
                             &deployment_key(),

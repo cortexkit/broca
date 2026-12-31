@@ -108,10 +108,13 @@ whether the database is damaged. It keeps the files that remain after SQLite rec
 Retention publishes an expiry marker at
 `session-store-ephemeral/expired/<addr>/<session_id>` before deleting a session's head, logs
 and objects, under the same session lease. A send that reuses the address while the marker
-remains starts above the part, notice and history counters saved in the marker. A release
-forgets the address as part of deleting it; timed expiry keeps the address for another 30 days.
-Once forgotten, `session.head` reports no head and `session.read` returns the empty transcript
-of an unwritten session rather than `expired`. A fresh session starts its counters over with
+remains starts above the part, notice and history counters saved in the marker. The address is
+kept for at least 30 days after the deletion, whether the session's time ran out or its owner
+released it; until then `session.head` and `session.read` refuse `expired` or `unknown_session`.
+The days are counted from the end of the deletion to a time that a pass read at least a day ago,
+so a clock that jumps ahead for a few hours doesn't shorten them. Once
+forgotten, `session.head` reports no head and `session.read` returns the empty transcript of an
+unwritten session. A fresh session starts its counters over with
 a new `g<16 hex digits>` message ID prefix from its first message.
 An already-bound route can create that new session at its old address only if the name is
 still reserved there or has no reservation. If a later bind reserved a different address,

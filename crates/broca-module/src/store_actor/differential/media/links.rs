@@ -488,7 +488,7 @@ async fn upload_links_reauthorize_after_replacement(cipher: Cipher) {
                             runs: vec!["seed".into()],
                             history_version: None,
                             policy_deleted,
-                            released_at_ms: None,
+                            deleted_at_ms: None,
                         },
                         cipher,
                         runtime.deployment(),

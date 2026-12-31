@@ -1056,7 +1056,8 @@ async fn a_variant_send_renders_its_mapped_parameters_and_an_undefined_one_is_re
     // `capability.reasoning_options` is copied from what fusiform serves for claude-opus-4-6
     // (its served-payloads fixture, anyapi row): an on/off toggle, the effort levels low,
     // medium and high, and a thinking-token budget. That derives the variants
-    // [none, low, medium, high].
+    // [none, low, medium, high]. The catalog says itself that this model takes adaptive thinking:
+    // models from before it take a token budget, too.
     let catalog = serde_json::json!({
         "source": "captured-replay",
         "resolved_at_ms": 1,
@@ -1064,6 +1065,7 @@ async fn a_variant_send_renders_its_mapped_parameters_and_an_undefined_one_is_re
         "models": {
             "anthropic/claude-opus-5": {
                 "existence": "present",
+                "capability.adaptive_thinking": true,
                 "capability.attachment": false,
                 "capability.reasoning": true,
                 "capability.reasoning_options": [

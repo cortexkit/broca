@@ -1128,6 +1128,12 @@ impl Rig {
         rig
     }
 
+    /// One full retention pass at `now_ms`.
+    #[allow(dead_code)]
+    pub async fn sweep_once(&self, now_ms: u64) {
+        self.registry.sweep_once(now_ms).await.unwrap();
+    }
+
     #[allow(dead_code)]
     pub fn enable_retention(&self) {
         self.registry.set_retention_service(Arc::new(

@@ -46,9 +46,10 @@ crate::message! {
         /// older retention seconds deleted, and on every marker written before it was kept; an
         /// older build skips it and reads such a session as expired.
         9 opt policy_deleted: bool,
-        /// A release is an explicit request to forget the chat, not a timed expiry. Keep this
-        /// distinction after the head and its release record are gone.
-        10 opt released_at_ms: u64,
+        /// When the session was deleted, which can be long after `expired_at_ms`: a computer that
+        /// was off, or spend that wasn't exported yet, delays it. Its name is kept for 30 days
+        /// from here. Absent on markers written before it was kept, whose `expired_at_ms` counts.
+        10 opt deleted_at_ms: u64,
     }
 }
 
@@ -134,7 +135,7 @@ fn read_markers(
         if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(Error::Damaged("expiry name is not a session id".into()));
         }
-        let marker = read_marker(&entry.path(), addr, name, deployment)?;
+        let (marker, _) = read_marker(&entry.path(), addr, name, deployment)?;
         let expected = triple.or_else(|| markers.first().map(|first| &first.triple));
         if expected.is_some_and(|expected| &marker.triple != expected) {
             return Err(Error::Damaged("expiry session identity".into()));
@@ -149,7 +150,7 @@ fn read_marker(
     addr: &SessionAddr,
     name: &str,
     deployment: &DeploymentKey,
-) -> Result<Marker, Error> {
+) -> Result<(Marker, Cipher), Error> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(MAX_BYTES + 1)
@@ -189,11 +190,12 @@ fn read_marker(
     if marker.runs.len() > MAX_RUNS {
         return Err(Error::TooLarge);
     }
-    Ok(marker)
+    Ok((marker, cipher))
 }
 
 /// Writes and syncs a marker before its session is deleted. The caller holds the lease.
-/// Repeating a deletion keeps its original sequence and expiry time.
+/// Repeating a deletion that was cut short keeps what its marker says and only moves the time of
+/// the deletion to this one.
 pub fn write(
     root: &Path,
     addr: &SessionAddr,
@@ -208,27 +210,16 @@ pub fn write(
     marker.format = FORMAT;
     let path = dir.join(&name);
     if path.try_exists()? {
-        if marker.released_at_ms.is_none() {
-            return Ok(());
-        }
-        let stored = read_marker(&path, addr, &name, deployment)?;
-        if stored.released_at_ms.is_some() {
-            return Ok(());
-        }
-        // A release can arrive after timed expiry published its marker but before the head
-        // was removed. Persist the owner's new intent without starting a second deletion.
-        marker.seq = stored.seq;
-        marker.expired_at_ms = stored.expired_at_ms;
-    } else {
-        marker.seq = previous
-            .iter()
-            .map(|marker| marker.seq)
-            .max()
-            .unwrap_or(0)
-            .max(forgotten(root)?.unwrap_or(0))
-            .checked_add(1)
-            .ok_or(Error::TooLarge)?;
+        return deleted_at(root, addr, session_id, marker.deleted_at_ms, deployment);
     }
+    marker.seq = previous
+        .iter()
+        .map(|marker| marker.seq)
+        .max()
+        .unwrap_or(0)
+        .max(forgotten(root)?.unwrap_or(0))
+        .checked_add(1)
+        .ok_or(Error::TooLarge)?;
     marker.next_tag = marker
         .next_tag
         .max(previous.iter().map(|m| m.next_tag).max().unwrap_or(1));
@@ -239,6 +230,39 @@ pub fn write(
             .max()
             .unwrap_or(1),
     );
+    store(root, addr, &name, &marker, cipher, deployment)
+}
+
+/// Moves the time of a deletion on to `deleted_at_ms`, when a crash cut it short before and only
+/// now it is finished. Nothing when the session has no marker. The caller holds the lease.
+pub fn deleted_at(
+    root: &Path,
+    addr: &SessionAddr,
+    session_id: &Id128,
+    deleted_at_ms: Option<u64>,
+    deployment: &DeploymentKey,
+) -> Result<(), Error> {
+    let name = hex(&session_id.0);
+    let path = folder(root, addr)?.join(&name);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let (mut marker, cipher) = read_marker(&path, addr, &name, deployment)?;
+    if marker.deleted_at_ms >= deleted_at_ms {
+        return Ok(());
+    }
+    marker.deleted_at_ms = deleted_at_ms;
+    store(root, addr, &name, &marker, cipher, deployment)
+}
+
+fn store(
+    root: &Path,
+    addr: &SessionAddr,
+    name: &str,
+    marker: &Marker,
+    cipher: Cipher,
+    deployment: &DeploymentKey,
+) -> Result<(), Error> {
     if marker.runs.len() > MAX_RUNS {
         return Err(Error::TooLarge);
     }
@@ -249,8 +273,9 @@ pub fn write(
     let (key_id, key) = deployment.expiry_key(cipher).ok_or(Error::KeyUnavailable)?;
     let mut bytes = vec![u8::from(cipher != Cipher::None)];
     bytes.extend_from_slice(&key_id.to_le_bytes());
-    let sealed = key.seal_unit(&aad(addr, &name, &bytes), &body);
+    let sealed = key.seal_unit(&aad(addr, name, &bytes), &body);
     bytes.extend_from_slice(&sealed);
+    let dir = folder(root, addr)?;
     broca_owner_only::create_dir_all(&dir)?;
     // Sync each newly introduced parent as well as the marker's own directory.
     sync_dir(root)?;
@@ -264,7 +289,7 @@ pub fn write(
     file.write_all(&bytes)?;
     crate::durable::sync(&file)?;
     drop(file);
-    std::fs::rename(temp, path)?;
+    std::fs::rename(temp, dir.join(name))?;
     sync_dir(&dir)?;
     Ok(())
 }

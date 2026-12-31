@@ -703,7 +703,7 @@ fn whole_answer() -> Vec<Vec<NormalizedEvent>> {
 }
 
 #[tokio::test]
-async fn a_pending_release_forgets_the_name_after_the_resumed_run_ends() {
+async fn a_pending_release_deletes_the_session_after_the_resumed_run_ends() {
     use broca_core::SessionRefIndex;
     use cortexkit_role_llm_runner::session_retention::ReleaseState;
     async fn install(rig: &Rig) {
@@ -741,17 +741,18 @@ async fn a_pending_release_forgets_the_name_after_the_resumed_run_ends() {
     assert!(index.identity_at(&address).unwrap().is_some());
     restarted.recover().await;
     let runtime = restarted.registry.store_runtime().unwrap();
-    broca_test_support::wait_until("the resumed release forgets the address", || async {
-        if runtime.holds(&restarted.key).unwrap()
-            || index.identity_at(&address).unwrap().is_some()
-            || !runtime.expiry_markers(&restarted.key).unwrap().is_empty()
-        {
-            Err("the chat's head, identity or marker remains".into())
+    broca_test_support::wait_until("the resumed release deletes the session", || async {
+        if runtime.holds(&restarted.key).unwrap() {
+            Err("the chat's head remains".into())
         } else {
             Ok(())
         }
     })
     .await;
+    let markers = runtime.expiry_markers(&restarted.key).unwrap();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].policy_deleted, Some(true));
+    assert!(index.identity_at(&address).unwrap().is_some());
     assert_eq!(
         restarted.provider.sent().len(),
         1,

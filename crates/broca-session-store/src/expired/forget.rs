@@ -56,7 +56,6 @@ pub struct ForgetMarkers {
 struct Witness {
     path: PathBuf,
     sequence: u64,
-    release: bool,
 }
 
 impl ForgetMarkers {
@@ -113,7 +112,7 @@ impl ForgetMarkers {
         }
         // The format requires both sequence and time. A file's modification time can't
         // replace a missing sequence: forgetting it could reuse a run ID and lose its spend.
-        let marker = read_marker(&path, addr, name, keys)?;
+        let (marker, _) = read_marker(&path, addr, name, keys)?;
         if self
             .triple
             .as_ref()
@@ -123,19 +122,17 @@ impl ForgetMarkers {
         }
         self.triple = Some(marker.triple);
         self.runs.extend(marker.runs);
-        self.newest_ms = self.newest_ms.max(marker.expired_at_ms);
+        self.newest_ms = self
+            .newest_ms
+            .max(marker.expired_at_ms)
+            .max(marker.deleted_at_ms.unwrap_or(0));
         let sequence = marker.seq;
-        let release = marker.released_at_ms.is_some();
         if self
             .last
             .as_ref()
             .is_none_or(|before| sequence > before.sequence)
         {
-            if let Some(before) = self.last.replace(Witness {
-                path,
-                sequence,
-                release,
-            }) {
+            if let Some(before) = self.last.replace(Witness { path, sequence }) {
                 self.files.push(before.path);
             }
         } else {
@@ -144,12 +141,10 @@ impl ForgetMarkers {
         Ok(())
     }
 
-    /// Lack of a readable time is not evidence that the grace period passed. A release only
-    /// retires older incarnations; a later chat can have its own timed grace period.
+    /// Whether every deletion at the address happened at or before `cutoff_ms`. Lack of a readable
+    /// time is not evidence that the grace period passed.
     pub fn due(&self, cutoff_ms: Option<u64>) -> bool {
-        self.last.as_ref().is_some_and(|last| {
-            last.release || cutoff_ms.is_some_and(|cutoff| self.newest_ms <= cutoff)
-        })
+        self.last.is_some() && cutoff_ms.is_some_and(|cutoff| self.newest_ms <= cutoff)
     }
 
     pub fn sequence(&self) -> u64 {

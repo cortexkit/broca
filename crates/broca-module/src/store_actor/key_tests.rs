@@ -729,7 +729,7 @@ async fn sessions_setup_parts_and_expiry_markers_open_under_both_deployment_keys
                 runs: vec![],
                 history_version: None,
                 policy_deleted: None,
-                released_at_ms: None,
+                deleted_at_ms: None,
             },
             Cipher::XChaCha20Poly1305,
             key,

@@ -691,7 +691,31 @@ impl Retained {
     /// Moves the retention clock past the wall clock the run loop stamps its records with, as
     /// the two agree outside tests: the session's last activity is then behind it.
     fn caught_up(&self) {
-        self.advance(broca_core::clock::epoch_millis().unwrap() + 1_000);
+        self.advance(self.newest_time() + 1_000);
+    }
+
+    /// The wall clock's time, or the retention clock's when the test has moved it further on. A
+    /// clock that went back would put what the session just did after the present.
+    fn newest_time(&self) -> u64 {
+        let wall = broca_core::clock::epoch_millis().unwrap();
+        wall.max(self.service.clock.now_ms())
+    }
+
+    /// Runs the retention pass of 31 days from now, which forgets the name of a session deleted
+    /// before.
+    async fn forget_deleted(&self) {
+        let key = &self.module.key;
+        assert!(!self.runtime.expiry_markers(key).unwrap().is_empty());
+        let later = self.newest_time() + 31 * 24 * 60 * 60 * 1000;
+        self.advance(later);
+        broca_test_support::wait_until("the deleted session's name to be forgotten", || async {
+            // A pass that finds the session's actor still closing leaves the name to the next one.
+            self.module.registry.sweep_once(later).await.unwrap();
+            (self.runtime.expiry_markers(key).unwrap().is_empty())
+                .then_some(())
+                .ok_or_else(|| "its marker is still there".to_owned())
+        })
+        .await;
     }
 
     async fn release(
@@ -793,14 +817,22 @@ async fn forgetting_a_release_restarts_counts_with_a_fresh_first_message_id(ciph
     rig.send_kept("r1", Keep::forever(), Some(owner())).await;
     rig.idle().await;
     let before = first(&rig).await;
+    // What a caller can still name of the session after it is gone.
+    let old = rig.module.registry.head(key).await.unwrap();
+    let resume = || crate::fanout::FromCursor::Resume {
+        cursor: broca_core::Cursor::new(1, 0),
+        proof: crate::fanout::ResumeCursorProof::new(&old.incarnation, &"0".repeat(16)).unwrap(),
+    };
     rig.caught_up();
     assert_eq!(
         rig.release(Some(owner())).await,
         released(ReleaseState::deleted())
     );
+    rig.never_there().await;
     let index = broca_store::SessionInventory::open(&db).unwrap();
+    assert!(index.identity_at(&address).unwrap().is_some());
+    rig.forget_deleted().await;
     assert!(index.identity_at(&address).unwrap().is_none());
-    assert!(rig.runtime.expiry_markers(key).unwrap().is_empty());
     let read = rig
         .module
         .registry
@@ -809,6 +841,17 @@ async fn forgetting_a_release_restarts_counts_with_a_fresh_first_message_id(ciph
         .unwrap();
     assert_eq!(read.incarnation, "unwritten");
     assert!(read.messages.is_empty());
+    // Forgetting the name doesn't let a request through that names the old session.
+    let (sink, _deliveries) = tokio::sync::mpsc::channel(8);
+    let resumed = rig
+        .module
+        .registry
+        .route_subscribe_ordered(key, resume(), false, false, sink)
+        .await;
+    assert!(
+        matches!(resumed, Err(crate::registry::OpenError::UnknownSession)),
+        "a cursor of the forgotten session"
+    );
     rig.send_kept("r2", Keep::forever(), Some(owner())).await;
     rig.idle().await;
     let after = first(&rig).await;
@@ -825,6 +868,24 @@ async fn forgetting_a_release_restarts_counts_with_a_fresh_first_message_id(ciph
         prefix.to_owned()
     };
     assert_ne!(prefix(&before.2), prefix(&after.2));
+    let new = rig.module.registry.head(key).await.unwrap();
+    assert_ne!(new.incarnation, old.incarnation);
+    // Only the incarnation differs from what the release would have to name.
+    let expect = cortexkit_role_llm_runner::session_retention::ReleaseExpect::new(
+        old.incarnation.clone(),
+        new.history_version,
+    )
+    .with_last_ordinal(new.last_ordinal.unwrap());
+    let stale = rig
+        .module
+        .registry
+        .route_session_release(key, Some(owner()), &Default::default(), Some(expect))
+        .await
+        .unwrap();
+    assert!(
+        matches!(stale, crate::actor::ReleaseOutcome::RevisionChanged(_)),
+        "{stale:?}"
+    );
     rig.stop().await;
 }
 
@@ -856,6 +917,7 @@ async fn a_still_bound_creating_send_after_forgetting_uses_only_the_current_rese
             rig.release(Some(owner())).await,
             released(ReleaseState::deleted())
         );
+        rig.forget_deleted().await;
         let index = broca_store::SessionInventory::open(&db).unwrap();
         let address = broca_core::session_addr(&bound);
         assert!(index.identity_at(&address).unwrap().is_none());
