@@ -136,6 +136,7 @@ impl Fixture {
             .route_submission(
                 bind,
                 broca_module::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention,
