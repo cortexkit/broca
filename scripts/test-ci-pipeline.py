@@ -1242,6 +1242,10 @@ class WorkflowGraph(unittest.TestCase):
             'integration-build': int(jobs['integration-build']['timeout-minutes']),
             'fixtures': int(self.workflow('fixtures.yml')['jobs']['fixtures']['timeout-minutes']),
         }
+        steps = [step.get('uses', '') + step.get('run', '') for step in jobs['integration-build']['steps']]
+        position = lambda part: next(index for index, step in enumerate(steps) if part in step)
+        self.assertLess(position('actions/upload-artifact@'), position('test-portable-test-selection.py'),
+                        'the shards wait for the archive, not for what is checked after it')
         wait_step = next(step for step in jobs['integration']['steps']
                          if 'wait-ci-artifacts.py' in step.get('run', ''))
         words = shlex.split(wait_step['run'])

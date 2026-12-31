@@ -1250,20 +1250,21 @@ async fn consent_card_content_uses_only_the_daemon_stamped_project() {
     else {
         return;
     };
-    for (run, fixture, expected_project) in [
+    for (index, (run, fixture)) in [
         (
             "run",
             include_str!("../../broca-subc/tests/fixtures/consent/broca/private-content-card.json"),
-            None,
         ),
         (
             "project-a-first",
             include_str!(
                 "../../broca-subc/tests/fixtures/consent/broca/private-content-card-project.json"
             ),
-            Some("project-a"),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let route = rig.open_with_held("broca", run, false, true).await;
         broca_test_support::wait_until("Cingulate's consent capability", || async {
             let ready = route
@@ -1289,30 +1290,23 @@ async fn consent_card_content_uses_only_the_daemon_stamped_project() {
         .await;
         let reply = admitted_with_retry(&rig, &route, run).await;
         assert_eq!(reply["held"]["reason"], "consent");
-        let identity = broca_store::grants::ScopeIdentity {
-            owner: "reserved:owner".into(),
-            scope_ref: run.into(),
-            scope_epoch: 1,
-        };
-        let conn = rusqlite::Connection::open_with_flags(
-            rig.state.join("grants.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        let mut stmt = conn.prepare("SELECT body FROM cards").unwrap();
-        let cards = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
-        let card = cards
-            .map(|body| serde_json::from_str::<broca_store::grants::Card>(&body.unwrap()).unwrap())
-            .find(|card| card.scope == identity)
-            .unwrap();
-        assert_eq!(card.project_id.as_deref(), expected_project);
+        // The stand-in files a card, but knows no operation that reads its answer. A card whose
+        // answer can't be read goes from the store at any moment, so the filed request is compared.
+        let filed = broca_test_support::wait_until("the filed card", || async {
+            let requests =
+                std::fs::read_to_string(rig.root.join("cingulate.requests")).unwrap_or_default();
+            requests
+                .lines()
+                .filter_map(|line| line.strip_prefix("consent.request "))
+                .map(|params| serde_json::from_str::<Value>(params).unwrap())
+                .nth(index)
+                .ok_or_else(|| "not filed yet".to_owned())
+        })
+        .await;
         let mut expected: Value = serde_json::from_str(fixture).unwrap();
-        expected["dedup_key"] = json!(card.dedup_key);
+        expected["dedup_key"] = filed["dedup_key"].clone();
         expected["requester_ref"] = expected["dedup_key"].clone();
-        assert_eq!(
-            serde_json::from_str::<Value>(&card.content).unwrap(),
-            expected
-        );
+        assert_eq!(filed, expected);
     }
     assert_eq!(rig.calls(), 0);
 }

@@ -165,7 +165,7 @@ jobs:
     if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: Archive (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       # GitHub's Windows disks take long to confirm a write. What the tests check doesn't depend on
       # SQLite waiting for them; only a power cut would.
@@ -201,11 +201,6 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
         run: bash scripts/ci-integration.sh build "$RUNNER_TEMP/integration.tar.zst"
-      # Asks nextest which tests the Linux preflight selects, so it runs here where nextest and
-      # the freshly built test binaries already exist, not in the operator scripts job.
-      - name: Linux preflight excludes every rig-dependent test
-        if: matrix.os == 'ubuntu'
-        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-portable-test-selection.py
       - name: Cargo cache telemetry
         run: echo "Archive cache exact hit = ${{ steps.cargo-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -214,6 +209,12 @@ jobs:
           path: ${{ runner.temp }}/integration.tar.zst
           compression-level: 0
           retention-days: 3
+      # Asks nextest which tests the Linux preflight selects, so it runs here where nextest and
+      # most built crates already exist, not in the operator scripts job. The preflight has other
+      # features, so this compiles for 20 minutes more: only after the shards have their archive.
+      - name: Linux preflight excludes every rig-dependent test
+        if: matrix.os == 'ubuntu'
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-portable-test-selection.py
       - name: Verify clean worktree
         run: test -z "$(git status --porcelain)" || { git status --short; git diff; exit 1; }
 
@@ -225,9 +226,9 @@ jobs:
     # waits only for its own platform's artifacts, not the other platform's matrix
     # jobs or cache saves.
     runs-on: ${{ matrix.runner }}
-    # Allow 45 minutes for publication, 30 for downloads and 15 for setup and
+    # Allow 60 minutes for publication, 30 for downloads and 15 for setup and
     # replay. scripts/test-ci-pipeline.py checks the total against the wait below.
-    timeout-minutes: 90
+    timeout-minutes: 105
     strategy:
       fail-fast: false
       matrix:
@@ -279,7 +280,7 @@ jobs:
       - name: Wait for this platform's fixtures and test archive
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/wait-ci-artifacts.py --timeout 2700 "fixtures-${{ runner.os }}" "integration-${{ matrix.os }}"
+        run: python3 -B scripts/wait-ci-artifacts.py --timeout 3600 "fixtures-${{ runner.os }}" "integration-${{ matrix.os }}"
       # Both downloads read the public artifacts API the wait above polled. The default download
       # action used an internal list that lagged: on two runs, a Windows archive it couldn't find
       # had already been listed by the public API.

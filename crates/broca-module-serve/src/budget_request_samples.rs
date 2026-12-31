@@ -3257,7 +3257,8 @@ async fn budget_socket_with_replies(
     let exchanges = Exchanges::default();
     let seen = exchanges.clone();
     let task = tokio::spawn(async move {
-        use subc_transport::{read_frame, write_frame};
+        use std::io::ErrorKind;
+        use subc_transport::{read_frame, write_frame, FrameIoError};
         // On a busy computer the client can give up its first try before this side has answered.
         let mut socket = loop {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -3276,7 +3277,21 @@ async fn budget_socket_with_replies(
         let mut channel = 10;
         let mut route_open = false;
         let mut refuse_open = replies.refuse_open;
-        while let Some(frame) = read_frame(&mut socket).await.unwrap() {
+        loop {
+            let frame = match read_frame(&mut socket).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                // Windows reports a connection whose client was dropped as aborted or reset.
+                Err(FrameIoError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    break
+                }
+                Err(error) => panic!("the stand-in couldn't read a frame: {error:?}"),
+            };
             let (ty, response, done) = match (frame.header.channel, frame.header.ty) {
                 (0, FrameType::Ping) => (FrameType::Pong, Vec::new(), false),
                 (0, FrameType::Request) => {

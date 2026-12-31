@@ -219,10 +219,12 @@ impl subc_client_rs::ModuleHandler for RoutingModule {
         self.scope_capture.request(ctx.route_handle(), &request);
         self.requests.lock().unwrap().push(request.clone());
         if request["method"] == "role.describe" {
-            let description = self
+            let mut description = self
                 .continuations
                 .describe()
                 .with_capability(ACCOUNT_RELEASE);
+            // A description that names a group without its operation is refused as a whole.
+            description.ops.push(ROUTE_ACCOUNT_RELEASE.into());
             return subc_client_rs::HandlerOutcome::Response(
                 serde_json::to_vec(&json!({"result": description})).unwrap(),
             );

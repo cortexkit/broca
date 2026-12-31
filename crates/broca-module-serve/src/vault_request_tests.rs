@@ -850,9 +850,13 @@ async fn admission_reads_every_credential_kind_by_grant_and_never_sends_credenti
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A folder of its own for each call: `cargo test` runs tests that share a helper, and so a
+/// label, at the same time in one process.
 fn fresh_vault_root(label: &str) -> std::path::PathBuf {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = broca_test_support::scratch_root()
-        .join(format!("broca-vault-{label}-{}", std::process::id()));
+        .join(format!("broca-vault-{label}-{}-{call}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
