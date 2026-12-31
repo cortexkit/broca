@@ -1,6 +1,7 @@
 use super::*;
 use broca_protocol::spend_budget::{Kind, BUDGET_UNPRICED_CAPABILITY};
 use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, RecheckGuard, RecheckRequest};
+use broca_test_support::EVENT_HANG_GUARD;
 use tokio::time::{timeout, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -37,7 +38,9 @@ async fn delayed_grant(step: BudgetSocketStep, unpriced: bool, known: bool, stop
     } else {
         RecheckRequest::Priced(VerdictRequest::new(RUN, Kind::Model, 0))
     };
-    let deadline = Instant::now() + client.bound();
+    // Longer than the client's own 300 ms, in which a busy computer may not even reach `step`,
+    // and shorter than the 10 seconds a late grant is waited for.
+    let deadline = Instant::now() + Duration::from_secs(3);
     let waiting = tokio::spawn(async move {
         let guard = RecheckGuard {
             confirm_removal: false,
@@ -48,17 +51,11 @@ async fn delayed_grant(step: BudgetSocketStep, unpriced: bool, known: bool, stop
             .recheck_verdict(&bind, None, request, guard, deadline)
             .await
     });
-    let answer = timeout(Duration::from_secs(5), wait)
-        .await
-        .unwrap()
-        .unwrap();
+    let answer = timeout(EVENT_HANG_GUARD, wait).await.unwrap().unwrap();
     if stop {
         cancel.cancel();
     }
-    let reply = timeout(Duration::from_secs(2), waiting)
-        .await
-        .unwrap()
-        .unwrap();
+    let reply = timeout(EVENT_HANG_GUARD, waiting).await.unwrap().unwrap();
     assert!(matches!(reply, Some(BudgetReply::Unavailable)));
     // Let the original dispatch deadline pass. Only cleanup may consume the reply now.
     tokio::time::sleep_until(deadline + Duration::from_millis(125)).await;
@@ -66,13 +63,13 @@ async fn delayed_grant(step: BudgetSocketStep, unpriced: bool, known: bool, stop
     let sent = step == BudgetSocketStep::Verdict;
     let expect_release = stop && sent && !known;
     if expect_release {
-        timeout(Duration::from_secs(3), service)
+        timeout(EVENT_HANG_GUARD, service)
             .await
             .expect("late grant was not returned")
             .unwrap();
     } else {
         // The socket closes once the outstanding reply and the client have been dropped.
-        timeout(Duration::from_secs(3), service)
+        timeout(EVENT_HANG_GUARD, service)
             .await
             .expect("owner connection remained open")
             .unwrap();

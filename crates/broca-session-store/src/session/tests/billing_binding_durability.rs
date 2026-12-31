@@ -140,6 +140,9 @@ fn billing_binding_marker_survives_a_stopped_log_write(cipher: Cipher) {
             }
             drop(session);
             drop(store);
+            drop(file);
+            // Windows lets a handle that was opened for appending write only at the end.
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             file.set_len(end).unwrap();
             drop(file);
 

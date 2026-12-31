@@ -164,7 +164,11 @@ fn acquire_on_any_drive(root: &Path) -> Result<StateRootLock, StateRootLockError
             path: path.clone(),
             error,
         })?;
-    match file.try_lock() {
+    #[cfg(not(test))]
+    let locked = file.try_lock();
+    #[cfg(test)]
+    let locked = tests::lock_past_forks(&file);
+    match locked {
         Ok(()) => Ok(StateRootLock { _file: file, path }),
         Err(TryLockError::WouldBlock) => Err(StateRootLockError::Held {
             root: root.to_path_buf(),
@@ -284,6 +288,21 @@ mod tests {
             // Longer than the shared hang guard the parent waits under, so the child outlives
             // that whole wait.
             std::thread::sleep(std::time::Duration::from_secs(120));
+        }
+    }
+
+    /// Take the lock, waiting for a moment while it is held. All unit tests share this process,
+    /// and a program that another of them starts keeps a copy of every open descriptor until its
+    /// exec, so a root that this test has just released can still read as held.
+    pub(super) fn lock_past_forks(file: &std::fs::File) -> Result<(), TryLockError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match file.try_lock() {
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                locked => return locked,
+            }
         }
     }
 

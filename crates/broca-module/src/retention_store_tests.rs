@@ -2,6 +2,7 @@
 // deleting an expired session with everything it owns, under its lease.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -103,20 +104,26 @@ impl Rig {
 
     /// [`Rig::new`], with sessions opened over `executor`.
     async fn with_executor(name: &str, idle_ttl: Duration, executor: Arc<dyn RunExecutor>) -> Self {
-        let root = broca_test_support::scratch_root()
-            .join(format!("retention-store-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        Self::at(root, idle_ttl, executor).await
+        Self::at(Self::folder(name), idle_ttl, executor).await
     }
 
     /// [`Rig::new`], without an export of what its sessions' runs spend.
     async fn without_billing(name: &str) -> Self {
-        let root = broca_test_support::scratch_root()
-            .join(format!("retention-store-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = Self::folder(name);
         Self::exporting(root, Duration::from_secs(600), Arc::new(NoRuns), false).await
+    }
+
+    /// A state root no other rig has: `cargo test` runs all tests in one process, and two of them
+    /// may give their rigs one name.
+    fn folder(name: &str) -> PathBuf {
+        static RIGS: AtomicUsize = AtomicUsize::new(0);
+        let rig = RIGS.fetch_add(1, Ordering::Relaxed);
+        let root = broca_test_support::scratch_root().join(format!(
+            "retention-store-{name}-{}-{rig}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
     }
 
     /// The module started over the state root `root` as it is.
@@ -1370,14 +1377,12 @@ impl RunExecutor for RetiresTransports {
 /// eviction then would close the new session's transport and stop its warming timer.
 #[tokio::test]
 async fn a_sweep_retires_a_deleted_sessions_transport_only_under_its_lease() {
-    let name = "evicts-under-lease";
-    let root = broca_test_support::scratch_root()
-        .join(format!("retention-store-{name}-{}", std::process::id()));
+    let root = Rig::folder("evicts-under-lease");
     let executor = Arc::new(RetiresTransports {
         leases: FileLeaseStore::new(root.join("leases")),
         under_lease: std::sync::Mutex::default(),
     });
-    let rig = Rig::with_executor(name, Duration::from_secs(600), executor.clone()).await;
+    let rig = Rig::at(root, Duration::from_secs(600), executor.clone()).await;
     let key = rig.key("expired");
     rig.seed(
         &key,

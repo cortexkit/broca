@@ -28,6 +28,12 @@ cipher_tests!(
     answer_check_refuses_other_finish_buckets_without_writing,
 );
 
+/// A folder of the test's own: it removes it at its end, while other tests of the same process
+/// still use theirs.
+fn folder(test: &str) -> std::path::PathBuf {
+    broca_test_support::scratch_root().join(format!("answer-check-{test}"))
+}
+
 fn address() -> SessionAddr {
     SessionAddr("0123456789abcdef".into())
 }
@@ -280,7 +286,7 @@ fn answer_check_refuses_other_finish_buckets_without_writing(cipher: Cipher) {
 
 fn answer_check_crash_at_record_boundaries(cipher: Cipher) {
     block_on(async {
-        let scratch = broca_test_support::scratch_root();
+        let scratch = folder(&format!("cuts-{cipher:?}"));
         for raised in [false, true] {
             // Only a writer that first required a reminder-aware reader can leave a
             // complete three-record batch on disk. A crash can also leave any prefix.
@@ -354,7 +360,7 @@ fn answer_check_crash_at_record_boundaries(cipher: Cipher) {
 
 fn answer_check_barrier_reopens_for_unmarked_retry(cipher: Cipher) {
     block_on(async {
-        let root = broca_test_support::scratch_root();
+        let root = folder(&format!("retry-{cipher:?}"));
         let backend = LocalBackend::new(&root);
         let mut session = create(&backend, cipher).await;
         prior_natural_end(&mut session).await;
@@ -442,7 +448,7 @@ fn answer_check_move_preserves_the_in_progress_step(cipher: Cipher) {
     use super::moves::Export;
 
     block_on(async {
-        let root = broca_test_support::scratch_root();
+        let root = folder(&format!("move-{cipher:?}"));
         let source = root.join("source");
         let backend = LocalBackend::new(&source);
         let mut session = create(&backend, cipher).await;
@@ -501,7 +507,7 @@ fn answer_check_move_preserves_the_in_progress_step(cipher: Cipher) {
 #[test]
 fn answer_check_undo_follows_run_inputs_not_reminder_placement() {
     block_on(async {
-        let scratch = broca_test_support::scratch_root();
+        let scratch = folder("undo");
         for target in ["earlier", RUN, "later"] {
             let root = scratch.join(target);
             let backend = LocalBackend::new(&root);

@@ -30,6 +30,9 @@ use broca_session_store::record::Record;
 #[path = "../common/account_continue.rs"]
 mod account_continue;
 use account_continue::{Continuations, ContinuePlan};
+use cortexkit_role_routing::account_release::AccountReleaseAnswer;
+use cortexkit_role_routing::capabilities::ACCOUNT_RELEASE;
+use cortexkit_role_routing::ops::ROUTE_ACCOUNT_RELEASE;
 #[path = "account_selection_scopes.rs"]
 mod account_selection_scopes;
 #[path = "../common/broca_catalog_readiness.rs"]
@@ -216,8 +219,19 @@ impl subc_client_rs::ModuleHandler for RoutingModule {
         self.scope_capture.request(ctx.route_handle(), &request);
         self.requests.lock().unwrap().push(request.clone());
         if request["method"] == "role.describe" {
+            let description = self
+                .continuations
+                .describe()
+                .with_capability(ACCOUNT_RELEASE);
             return subc_client_rs::HandlerOutcome::Response(
-                serde_json::to_vec(&json!({"result": self.continuations.describe()})).unwrap(),
+                serde_json::to_vec(&json!({"result": description})).unwrap(),
+            );
+        }
+        if request["method"] == ROUTE_ACCOUNT_RELEASE {
+            let admission = request["params"]["admission_id"].as_str().unwrap();
+            let answer = AccountReleaseAnswer::new(admission).with_released();
+            return subc_client_rs::HandlerOutcome::Response(
+                serde_json::to_vec(&json!({"result": answer})).unwrap(),
             );
         }
         if request["method"] == "route.report" || request["method"] == "route.account_observe" {
@@ -3194,7 +3208,22 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
             broca_records::admission_id::is_of_run(&admission, &run_id),
             "{admission}"
         );
-        rig.reports(&run_id, &["run_finished"]).await;
+        // The run never started under the first id, so routing takes that account back by its
+        // release. `run_finished` belongs to the second id alone.
+        broca_test_support::wait_until("the unused account is released", || async {
+            let seen = rig.routing.for_admission(&run_id);
+            seen.iter()
+                .any(|(method, ..)| method == ROUTE_ACCOUNT_RELEASE)
+                .then_some(())
+                .ok_or_else(|| format!("{seen:?}"))
+        })
+        .await;
+        rig.reports(&admission, &["run_finished"]).await;
+        let first = rig.routing.for_admission(&run_id);
+        assert!(
+            first.iter().all(|(_, kind, _)| kind != "run_finished"),
+            "{first:?}"
+        );
         admissions.push(admission.clone());
     } else {
         assert_eq!(admission, run_id, "the retry is the same admission");

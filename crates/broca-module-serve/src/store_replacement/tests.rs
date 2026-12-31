@@ -84,6 +84,20 @@ impl Drop for Rig {
     }
 }
 
+/// What a file holds. While somebody holds the lock of a state root, Windows lets nobody else
+/// read that file, not even this process, so a lock file is only checked to be empty as it must be.
+fn contents(path: &Path) -> Vec<u8> {
+    if path
+        .file_name()
+        .is_some_and(|name| name == crate::state_root_lock::LOCK_FILE)
+    {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        assert!(metadata.is_file() && metadata.len() == 0, "{path:?}");
+        return Vec::new();
+    }
+    fs::read(path).unwrap()
+}
+
 fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn visit(root: &Path, dir: &Path, entries: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -93,7 +107,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
                 entries.insert(relative, None);
                 visit(root, &path, entries);
             } else {
-                entries.insert(relative, Some(fs::read(path).unwrap()));
+                entries.insert(relative, Some(contents(&path)));
             }
         }
     }

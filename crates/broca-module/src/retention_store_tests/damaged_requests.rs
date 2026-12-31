@@ -1419,10 +1419,7 @@ impl Told {
 
 /// A module whose chats tell `told`, without an export of what they spend.
 async fn telling(name: &str, told: &Arc<Told>) -> Rig {
-    let root = broca_test_support::scratch_root()
-        .join(format!("retention-store-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = Rig::folder(name);
     let told = Arc::clone(told);
     let idle = Duration::from_secs(600);
     Rig::with_runtime(root, idle, Arc::new(NoRuns), |runtime| {

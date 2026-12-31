@@ -103,7 +103,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
                 visit(root, &path, entries);
                 Entry::Dir
             } else {
-                Entry::File(fs::read(&path).unwrap())
+                Entry::File(contents(&path))
             };
             entries.insert(path.strip_prefix(root).unwrap().to_owned(), value);
         }

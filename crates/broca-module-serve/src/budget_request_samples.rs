@@ -3258,16 +3258,21 @@ async fn budget_socket_with_replies(
     let seen = exchanges.clone();
     let task = tokio::spawn(async move {
         use subc_transport::{read_frame, write_frame};
-        let (mut socket, _) = listener.accept().await.unwrap();
-        subc_transport::authenticate_server(
-            &mut socket,
-            &key,
-            &daemon_id,
-            "budget-sample-stand-in",
-            broca_test_support::STAND_IN_AUTH_DEADLINE,
-        )
-        .await
-        .unwrap();
+        // On a busy computer the client can give up its first try before this side has answered.
+        let mut socket = loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let entered = subc_transport::authenticate_server(
+                &mut socket,
+                &key,
+                &daemon_id,
+                "budget-sample-stand-in",
+                broca_test_support::STAND_IN_AUTH_DEADLINE,
+            )
+            .await;
+            if entered.is_ok() {
+                break socket;
+            }
+        };
         let mut channel = 10;
         let mut route_open = false;
         let mut refuse_open = replies.refuse_open;
@@ -3421,9 +3426,12 @@ async fn budget_socket_with_replies(
             }
         }
     });
-    let conn = SubcConnection::connect_with_consumer_identity(&path, supervised_broca_identity())
-        .await
-        .unwrap();
+    let conn = broca_test_support::wait_until("the stand-in takes the connection", || async {
+        SubcConnection::connect_with_consumer_identity(&path, supervised_broca_identity())
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await;
     (Arc::new(conn), exchanges, task)
 }
 

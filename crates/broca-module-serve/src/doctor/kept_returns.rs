@@ -105,5 +105,6 @@ fn doctor_lists_the_date_and_size_or_the_unjudged_folder_and_size() {
     let EvidenceValue::Path { path, .. } = unjudged.evidence()[1].value() else {
         panic!("folder evidence missing")
     };
-    assert_eq!(path, &unknown.display().to_string());
+    // Compared as paths: Windows takes both separators, and the two were put together differently.
+    assert_eq!(std::path::Path::new(path), unknown);
 }

@@ -168,7 +168,10 @@ fn publication_matches_restore(cipher: Cipher) {
                 head.next_seq += 400;
                 head.history_version += 40;
             });
-            fs::File::open(kept_head(&class_root(&root), at + 2))
+            // Windows changes a file's times only through a handle that may write.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(kept_head(&class_root(&root), at + 2))
                 .unwrap()
                 .set_modified(SystemTime::UNIX_EPOCH)
                 .unwrap();

@@ -309,7 +309,8 @@ jobs:
     needs: [already_tested, fixtures]
     if: ${{ !cancelled() && needs.fixtures.result == 'success' && needs.already_tested.outputs.already_tested != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Without a cache the release build alone takes about 18 minutes.
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: broca
