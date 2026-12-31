@@ -116,7 +116,7 @@ def jobs_reply(jobs, total=None):
 
 def runs_path(workflow_file, sha=SHA):
     return (f"repos/{REPO}/actions/workflows/{workflow_file}/runs"
-            f"?head_sha={sha}&event=push&status=success&per_page=100")
+            f"?head_sha={sha}&event=push&per_page=100")
 
 
 def jobs_path(run_id):
@@ -207,6 +207,18 @@ class PrecheckStepEndToEnd(unittest.TestCase):
         calls = self.assert_skips(self.run_step(table))
         # Two GET calls (runs + jobs), each fast: the other jobs never wait on retries.
         self.assertEqual(calls, [["api", runs_path("ci.yml")], ["api", jobs_path(501)]])
+
+    def test_a_run_that_passed_in_its_second_attempt_counts_beside_this_one(self):
+        # GitHub leaves such a run out of a list filtered by status for a while, so the check
+        # asks for all runs of the commit and finds itself, still going, among them.
+        this_one = run_record(999, status="in_progress", conclusion=None)
+        repeated = dict(run_record(504), run_attempt=2)
+        table = {
+            runs_path("ci.yml"): runs_reply([this_one, repeated]),
+            jobs_path(504): jobs_reply(ci_jobs()),
+        }
+        calls = self.assert_skips(self.run_step(table))
+        self.assertEqual(calls, [["api", runs_path("ci.yml")], ["api", jobs_path(504)]])
 
     def test_each_workflow_checks_its_own_workflow_file_and_jobs(self):
         for workflow_file, jobs in (

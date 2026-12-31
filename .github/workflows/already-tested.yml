@@ -127,8 +127,10 @@ jobs:
               expected_path = f".github/workflows/{workflow_file}"
               required_jobs = OLDEST_MACOS_JOBS if workflow_file == "oldest-macos.yml" else set()
               deadline = clock() + BUDGET_SECONDS
+              # No `status` filter: GitHub's index behind it lags for a run that passed only when
+              # its failed jobs were repeated. Each run's own state is checked below.
               runs_path = (f"repos/{repo}/actions/workflows/{workflow_file}/runs"
-                           f"?head_sha={sha}&event=push&status=success&per_page=100")
+                           f"?head_sha={sha}&event=push&per_page=100")
               data = api(runs_path)
               if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
                   raise ValueError("runs response is not an object with a workflow_runs list")

@@ -519,8 +519,8 @@ jobs:
         shell: bash
 
       - name: Lib/bin tests and doctests (live and test-clock)
-        # GitHub's Windows machines differ: the same tests took between 28 and 47 minutes.
-        timeout-minutes: 70
+        # GitHub's Windows machines differ: the same tests took between 28 and more than 70 minutes.
+        timeout-minutes: 120
         env:
           BROCA_REQUIRE_SUBC: "1"
           BROCA_REQUIRE_AIMOCK: "1"
