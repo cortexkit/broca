@@ -1041,7 +1041,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }));
             }
         }
-        if let Err(outcome) = self.recheck_send_list(start_prepared.list_wait.as_ref()) {
+        if let Err(outcome) = self
+            .recheck_send_list(start_prepared.list_wait.as_ref())
+            .await
+        {
             return outcome;
         }
         let spending = if let QueueDelivery::Spending(_, refused, since) = delivery_mode {

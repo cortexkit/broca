@@ -31,6 +31,87 @@ impl SendListCheck for List {
     }
 }
 
+/// A list whose check has run out by the time a send is to be written, and what another one says.
+struct RunsOut {
+    list: List,
+    again: bool,
+    asked: AtomicUsize,
+}
+
+#[async_trait]
+impl SendListCheck for RunsOut {
+    fn permitted_for(&self) -> Option<Duration> {
+        self.list.permitted_for()
+    }
+
+    fn list_id(&self) -> Option<String> {
+        self.list.list_id()
+    }
+
+    async fn may_admit(&self, left: Duration) -> Result<(), broca_core::RunError> {
+        self.list.may_admit(left).await
+    }
+
+    async fn still_permits(&self, id: Option<&str>) -> bool {
+        assert_eq!(id, Some("a"), "the list that the send was decided under");
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.again
+    }
+}
+
+/// The work on a message takes longer than one check of the list counts. The list is checked again
+/// and the message is written in the same round. Started over, it would outlast the next check, too,
+/// and never go out.
+#[tokio::test]
+async fn a_send_that_outlasts_its_check_is_written_after_another_one() {
+    for (delivery, order) in [
+        (Delivery::Interrupt, None),
+        (Delivery::Queue, None),
+        (Delivery::Queue, Some(&["idle_start"][..])),
+    ] {
+        for again in [true, false] {
+            let list = Arc::new(RunsOut {
+                list: List(Mutex::new((true, "a"))),
+                again,
+                asked: AtomicUsize::new(0),
+            });
+            let noter = Arc::new(SlowNoter::default());
+            let planes = Planes {
+                hooks: Some(noter.clone()),
+                send_list: Some(list.clone()),
+                ..Planes::default()
+            };
+            let pair = Pair::new(super::super::hello(), true, planes).await;
+            let plan = noting_plan("pass");
+            let first = pair.send("r1", untooled("first"), Some(&plan), Delivery::Queue);
+            assert!(matches!(first.await, SendOutcome::Active { .. }));
+            let asked = list.asked.load(Ordering::SeqCst);
+
+            noter.slow.store(true, Ordering::SeqCst);
+            let wait = SendListWait::default();
+            let answer = send(&pair, &wait, delivery, order);
+            noter.asked.notified().await;
+            list.list.becomes(false, "a");
+            noter.answer.notify_one();
+            let answer = answer.await.unwrap();
+            let label = format!("{delivery:?}, {order:?}, {again}: {answer:?}");
+            assert_eq!(list.asked.load(Ordering::SeqCst), asked + 1, "{label}");
+            if again {
+                assert!(matches!(answer, SendOutcome::Pending { .. }), "{label}");
+                assert!(written(&pair).await > 0, "{label}");
+            } else {
+                assert_eq!(answer, SendOutcome::WaitsForList, "{label}");
+                assert_eq!(written(&pair).await, 0, "{label}");
+            }
+            list.list.becomes(true, "a");
+            drop(wait);
+            pair.release();
+            pair.release();
+            pair.idle().await;
+        }
+    }
+}
+
 /// A [`Noter`] that answers once the test lets it, with `answers` instead of its note if that is
 /// given.
 #[derive(Default)]

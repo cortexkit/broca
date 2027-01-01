@@ -77,6 +77,15 @@ pub trait SendListCheck: Send + Sync {
     /// refused, and answers within `left` either way. With no time left, the answer is what is
     /// known now.
     async fn may_admit(&self, left: std::time::Duration) -> Result<(), RunError>;
+
+    /// Whether a send that was decided under the list `id` may go on with it. When the last check
+    /// has run out, this checks again instead of saying no, and never waits for a new list: the
+    /// work on a message of a long chat takes longer than one check counts.
+    async fn still_permits(&self, id: Option<&str>) -> bool {
+        // The id is read last: a list installed in between is then not taken for the one that
+        // was permitted.
+        self.permitted_for().is_some() && self.list_id().as_deref() == id
+    }
 }
 
 /// Drives ONE agentic run to a terminal under an already-held lease, emitting its

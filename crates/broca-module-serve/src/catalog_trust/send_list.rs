@@ -139,6 +139,10 @@ impl SendListCheck for SendList {
         self.lists.installed().flatten()
     }
 
+    async fn still_permits(&self, id: Option<&str>) -> bool {
+        self.permits(id, CHECK_WINDOW).await && self.list_id().as_deref() == id
+    }
+
     async fn may_admit(&self, left: Duration) -> Result<(), RunError> {
         let deadline = self.trust.now() + left;
         let mut changes = self.trust.changes();

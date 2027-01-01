@@ -1275,7 +1275,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 unsaved(&SessionError::Backend(error.into()))
             })?;
         }
-        self.recheck_send_list(run_prepared.list_wait.as_ref().filter(|_| !expired))?;
+        self.recheck_send_list(run_prepared.list_wait.as_ref().filter(|_| !expired))
+            .await?;
         let before_write = self.session.position();
         let appended = send_phase!(
             phases,

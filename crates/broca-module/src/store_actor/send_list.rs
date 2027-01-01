@@ -50,11 +50,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    /// Asked right before a send's queued record is written: its input hooks can have outlasted
-    /// the check above. A send that has to be decided again is given back with nothing written.
-    pub(super) fn recheck_send_list(&self, wait: Option<&SendListWait>) -> Result<(), SendOutcome> {
+    /// Asked right before a send's queued record is written: the work on it can have outlasted
+    /// the check above, and then the list is checked again. That takes a moment, and a second at
+    /// the most, when nobody can say anything about the list. A send that has to be decided again
+    /// is given back with nothing written.
+    pub(super) async fn recheck_send_list(
+        &self,
+        wait: Option<&SendListWait>,
+    ) -> Result<(), SendOutcome> {
         match (self.executor.send_list_check(), wait) {
-            (Some(check), Some(wait)) if !wait.is_still_permitted(&*check) => {
+            (Some(check), Some(wait)) if !wait.is_still_permitted(&*check).await => {
                 Err(SendOutcome::WaitsForList)
             }
             _ => Ok(()),

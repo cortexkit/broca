@@ -7,10 +7,10 @@
 //! ([`crate::actor::SendOutcome::WaitsForList`]) and gets it again after the wait. A send that would
 //! create its session is asked about before that, since opening an actor creates the session.
 //!
-//! What a send does after that can outlast the check: its input hooks, routing and the vault. So
-//! the list is checked again right before the send is written down. When it may no longer be used,
-//! or is another one, the send goes back to the front of the line and is decided again from the
-//! start.
+//! What a send does after that can outlast the check: the work on a long chat's request, its input
+//! hooks, routing and the vault. So the list is checked again right before the send is written down.
+//! When it may no longer be used, or is another one, the send goes back to the front of the line and
+//! is decided again from the start.
 //!
 //! A queued send whose turn has come asks in the same way (`store_actor::due_turn`), but on its
 //! own and with more time.
@@ -34,8 +34,8 @@ use crate::serve::{ServeError, ServeHandler as _, StoppingAt, RUN_ADMISSION_RETR
 /// those of the sends before it in line.
 pub const SEND_LIST_LIMIT: Duration = Duration::from_secs(3);
 
-/// How often a send may be decided again. A list replaced at the wrong moment, or hooks that
-/// outlast a check, take one or two rounds. Each round is short and hardly counts toward the time
+/// How often a send may be decided again. A list replaced at the wrong moment takes one or two
+/// rounds. Each round is short and hardly counts toward the time
 /// limit, so two checks that disagree for good would send it round without end.
 const MAX_ROUNDS: u32 = 10;
 
@@ -284,12 +284,11 @@ impl SendListWait {
     }
 
     /// Whether a send that was decided may be written down now, asked right before that. If not,
-    /// it has to be decided again.
-    pub(crate) fn is_still_permitted(&self, check: &dyn SendListCheck) -> bool {
-        // The id is read last: a list installed in between is then not taken for the one that
-        // was permitted.
-        let permitted =
-            check.permitted_for().is_some() && self.was_decided_under(check.list_id().as_deref());
+    /// it has to be decided again. A check that only ran out meanwhile is no reason for that: in a
+    /// long chat every round would outlast its check, and the send would go round without end.
+    pub(crate) async fn is_still_permitted(&self, check: &dyn SendListCheck) -> bool {
+        let list = self.0.state.lock().unwrap().list.clone();
+        let permitted = check.still_permits(list.as_deref()).await;
         if !permitted {
             self.decide_again();
         }

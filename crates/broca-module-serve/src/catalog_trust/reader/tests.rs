@@ -534,6 +534,55 @@ async fn a_withdrawal_that_cannot_be_saved_answers_a_due_turn_after_three_second
     release.send(()).unwrap();
 }
 
+/// The work on a message of a long chat takes longer than a check counts. Asked again, the same list
+/// still permits the message, with one more look at the record. Another list doesn't.
+#[tokio::test]
+async fn a_check_that_ran_out_is_repeated_for_a_send_that_was_decided() {
+    use broca_module::executor::SendListCheck as _;
+
+    struct Installed;
+
+    #[async_trait::async_trait]
+    impl send_list::ListSource for Installed {
+        fn installed(&self) -> Option<Option<String>> {
+            Some(Some(ID_A.into()))
+        }
+
+        async fn refresh(&self) -> Result<(), crate::catalog_refresh::PollError> {
+            panic!("the list was read again")
+        }
+    }
+
+    let state = Arc::new(Mutex::new(CatalogTrustState::Verified));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let clock = Clock::new();
+    let r = reader(DiskStore::new(root("trust-decided-send")), &clock, {
+        let (state, reads) = (state.clone(), reads.clone());
+        move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            ready(TrustObservation::Record(record(
+                *state.lock().unwrap(),
+                ID_A,
+            )))
+        }
+    });
+    let list = SendList::new(r, Installed);
+    list.may_admit(SAVE_BUDGET).await.unwrap();
+    assert!(list.permitted_for().is_some());
+    let before = reads.load(Ordering::SeqCst);
+
+    clock.advance(1_500);
+    assert!(list.permitted_for().is_none(), "the check has run out");
+    assert!(list.still_permits(Some(ID_A)).await);
+    assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+
+    clock.advance(1_500);
+    assert!(!list.still_permits(Some(ID_B)).await, "another list");
+    clock.advance(1_500);
+    *state.lock().unwrap() = CatalogTrustState::Withdrawn;
+    assert!(!list.still_permits(Some(ID_A)).await, "withdrawn meanwhile");
+}
+
 #[tokio::test]
 async fn delayed_verified_write_cannot_replace_a_newer_saved_withdrawal() {
     let disk_root = root("trust-old-write-refusal");
