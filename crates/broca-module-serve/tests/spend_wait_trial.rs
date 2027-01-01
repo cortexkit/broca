@@ -1,6 +1,12 @@
 //! Opt-in Linux trial of the runner's waiting policy against the real Spending Tracker.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64", debug_assertions))]
+#![cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    debug_assertions,
+    feature = "test-hooks",
+    feature = "test-loopback-credentials"
+))]
 
 #[path = "spend_wait_trial/books.rs"]
 mod books;

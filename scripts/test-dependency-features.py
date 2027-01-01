@@ -46,6 +46,23 @@ def tree(*args):
 
 
 class DependencyGraphProof(unittest.TestCase):
+    def test_the_gate_enables_every_feature_that_a_test_target_requires(self):
+        # `cargo test --test '*'`, which scripts/mac-service-tests.sh runs, stops before it builds
+        # anything when one target's required-features are missing. Such a target names them in a
+        # `#![cfg(...)]` of its own instead, unless the gate enables them.
+        gate = (ROOT / 'scripts/rust-test-gate.sh').read_text()
+        enabled = set(re.findall(r'^ {2}-F (\S+)$', gate, re.M))
+        self.assertIn('broca-provider/live', enabled)
+        packages = json.loads(cargo_output(
+            'metadata', '--locked', '--no-deps', '--format-version', '1'))['packages']
+        missing = [
+            f"{package['name']}/{feature} for {target['name']}"
+            for package in packages for target in package['targets'] if 'test' in target['kind']
+            for feature in target.get('required-features', [])
+            if f"{package['name']}/{feature}" not in enabled
+        ]
+        self.assertEqual(missing, [])
+
     def test_standalone_locks_follow_workspace_packages(self):
         # Cargo's root update does not visit excluded workspaces. Build servers
         # still load their lockfiles before a job, even for an unrelated crate.

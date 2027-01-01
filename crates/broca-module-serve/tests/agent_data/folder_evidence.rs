@@ -44,7 +44,8 @@ pub(super) fn plant_with_identity(
                 stamp: Some(FolderStamp {
                     epoch: 17,
                     head: true,
-                    workdir: Some("/synthetic-folder-evidence".into()),
+                    // The index takes only an absolute path, and a leading slash alone isn't one on Windows.
+                    workdir: Some(std::env::temp_dir().join("synthetic-folder-evidence")),
                     usable: true,
                 }),
                 heard_folder: true,

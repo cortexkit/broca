@@ -19,11 +19,6 @@ path = "src/main.rs"
 name = "broca-session"
 path = "src/bin/broca-session.rs"
 
-[[test]]
-name = "spend_wait_trial"
-path = "tests/spend_wait_trial.rs"
-required-features = ["test-hooks", "test-loopback-credentials"]
-
 [build-dependencies]
 cortexkit-windows-program-info.workspace = true
 
