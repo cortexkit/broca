@@ -35,6 +35,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|run| self.terminal_spending.outcome(&run.run_id).is_some())
     }
 
+    /// The latest run's end was refused before any of it reached the log, and waits for its next
+    /// try. What the session holds in memory is then what the log says, so it can be read.
+    pub(super) fn terminal_unwritten(&self) -> bool {
+        let run = self.session.operations().run.as_ref();
+        run.and_then(|run| self.terminal_spending.outcome(&run.run_id))
+            .is_some_and(|outcome| outcome != Outcome::Uncertain)
+    }
+
     pub(super) fn terminal_quarantined(&self, run: &str) -> bool {
         self.terminal_spending.outcome(run) == Some(Outcome::Uncertain)
     }

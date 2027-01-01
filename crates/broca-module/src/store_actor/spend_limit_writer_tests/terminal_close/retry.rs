@@ -18,6 +18,20 @@ async fn stop(fixture: &mut Fixture) {
     assert_eq!(result.await.unwrap(), CancelOutcome::Ack);
 }
 
+/// The run's result as an app reads it. While the end of a stopped run waits for its next try,
+/// the answer is the run as the log has it, not a refusal.
+async fn read_result(fixture: &mut Fixture) -> broca_wire::RunResultResponse {
+    use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
+    let request = StoreReadRequest::RunResult(RunId(RUN.into()));
+    let StoreReadOutcome::Served(reply) = fixture.actor.store_read(&request).await else {
+        panic!("a run whose end waits for its next try can be read")
+    };
+    let StoreReadReply::RunResult(Ok(result)) = *reply else {
+        panic!("expected a run result")
+    };
+    result
+}
+
 pub(super) fn saved_end(records: &[(u64, Record)]) -> (u64, &RunEnd) {
     let mut ends = records.iter().filter_map(|(seq, record)| match record {
         Record::RunEnd(end) if end.run_id == RUN => Some((*seq, end)),
@@ -127,6 +141,8 @@ async fn spending_terminal_retry_recovers_a_real_stop_after_database_contention(
     );
     assert!(fixture.executor.budget.released.lock().unwrap().is_empty());
     assert_eq!(billing.high_water(), 0);
+    assert_eq!(read_result(&mut fixture).await.state, "paused");
+    assert_eq!(fixture.actor.session.next_seq(), before + 1);
     contender.execute_batch("ROLLBACK").unwrap();
     drop(contender);
 

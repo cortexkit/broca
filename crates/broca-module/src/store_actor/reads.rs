@@ -30,6 +30,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         if !request.is_authorization()
             && self.run.is_none()
+            && !self.terminal_unwritten()
             && self.session.operations().run.as_ref().is_some_and(|run| {
                 run.finished.is_none()
                     && recovery_mode(self.session.operations()).is_some()
