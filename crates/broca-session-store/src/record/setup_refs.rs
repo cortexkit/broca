@@ -136,7 +136,8 @@ impl Record {
             | Record::QueuedAdmission(_)
             | Record::QueuedSpendRetry(_)
             | Record::BillingBinding(_)
-            | Record::StepSpendQuestion(_) => kept(&[]),
+            | Record::StepSpendQuestion(_)
+            | Record::KeySearch(_) => kept(&[]),
         }
     }
 }

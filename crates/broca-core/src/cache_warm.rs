@@ -55,11 +55,29 @@ impl RequestContentDigests {
     }
 }
 
-/// The request diagnostics attached to a transport send, not to the current step or view.
+/// Facts attached to a transport send, not to the current step or view.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SentRequestFacts {
     pub content: RequestContentDigests,
     pub view_version: u64,
+    /// Only a run that warms its requests needs to keep their original account.
+    pub warm_source: Option<Box<WarmSource>>,
+}
+
+/// A fallback round can change the account and renderer while the last accepted
+/// request is still the one to refresh. Keep both with those exact bytes.
+#[derive(PartialEq, Eq)]
+pub struct WarmSource {
+    pub auth_selection: Option<broca_records::record::AuthSelection>,
+    pub render_config: Arc<serde_json::Value>,
+    pub renderer_version: u32,
+}
+
+impl std::fmt::Debug for WarmSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The account and render config are not diagnostic content.
+        f.debug_struct("WarmSource").finish_non_exhaustive()
+    }
 }
 
 /// The exact bytes of one rendered model request, as the transport sent them.
@@ -77,7 +95,7 @@ pub struct SentRequest {
     /// model while a refusal round routes steps there. A warm of these bytes must be shaped and
     /// addressed for the same model, or it would refresh a cache the run is not using.
     pub route: crate::refusal_fallback::StepRoute,
-    /// Attached by the run when it supplies diagnostics to the transport's seal.
+    /// Attached by the run when it supplies request facts to the transport.
     pub facts: Option<Arc<SentRequestFacts>>,
 }
 
@@ -232,6 +250,8 @@ pub struct WarmSent {
     pub sent_at_ms: u64,
     /// The usage the provider reported, each count absent when it reported none.
     pub usage: Usage,
+    /// The provider's statement for the sends whose usage this result reports, if they agree.
+    pub provider_paid_credits: Option<bool>,
     /// The account the credential that sent the warm belongs to, when known.
     pub served_account_ref: Option<String>,
     /// The provider's rate-limit headers on the response, verbatim (lowercase names).

@@ -203,7 +203,7 @@ async fn runtime_override_preserves_auth_billing_and_cache_predicates() {
     assert_eq!(auth.method, Some(AuthMethod::ApiKey));
     let _catalog = install_test_catalog();
     let mut req = broca_core::RunRequest { route_decision_id: None, account_route: None,
-    input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, title: None, on_restart: None, keep_warm: None, send_id: None, request_identity_digest: None,
+    input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, title: None, on_restart: None, refuse_spend_limit: false, keep_warm: None, send_id: None, request_identity_digest: None,
         scope: None,
         project_id: None,
         principal: None,
@@ -434,7 +434,7 @@ async fn signature_form_follows_the_family_of_the_models_requests() {
 
 fn drift_request(root: &std::path::Path) -> broca_core::RunRequest {
     broca_core::RunRequest { route_decision_id: None, account_route: None,
-    input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, title: None, on_restart: None, keep_warm: None, send_id: None, request_identity_digest: None,
+    input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, title: None, on_restart: None, refuse_spend_limit: false, keep_warm: None, send_id: None, request_identity_digest: None,
         scope: None,
         project_id: None,
         principal: None,

@@ -229,6 +229,8 @@ pub const ANSWER_CHECK_FEATURE: &str = "record-fields/v35";
 /// A turn may change models after its first request. Older readers cannot resume it
 /// with the right settings or render the messages on either side of the change.
 pub const MODEL_CHANGE_FEATURE: &str = "record-fields/v39";
+/// A ledger or checkpoint can retain an in-run search for a different key.
+pub const KEY_SEARCH_FEATURE: &str = "record-fields/v40";
 
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
@@ -276,6 +278,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     REPLACED_HISTORY_FEATURE,
     OPENING_AGENT_ID_FEATURE,
     MODEL_CHANGE_FEATURE,
+    KEY_SEARCH_FEATURE,
 ];
 
 /// State-root-only floor for usage facts that omit the charge basis group.
@@ -355,6 +358,7 @@ pub const FORMAT_FEATURES: &[&str] = &[
     OPENING_AGENT_ID_FEATURE,
     RESTORE_SENDS_FEATURE,
     MODEL_CHANGE_FEATURE,
+    KEY_SEARCH_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.

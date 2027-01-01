@@ -103,9 +103,9 @@ async fn harness_freeze_drains_startable_orders_and_keeps_unexpired_passive_inpu
         ),
         ("owner", core(), None),
     ] {
-        let outcome = pair
-            .send(run, from_route(who, run), order, None, None)
-            .await;
+        let mut request = from_route(who, run);
+        request.refuse_spend_limit = matches!(run, "stale" | "passive" | "ordered");
+        let outcome = pair.send(run, request, order, None, None).await;
         assert!(
             matches!(outcome, SendOutcome::Pending { .. }),
             "{outcome:?}"
@@ -146,6 +146,9 @@ async fn harness_freeze_drains_startable_orders_and_keeps_unexpired_passive_inpu
     );
     assert!(records.iter().any(|(_, record)| matches!(record,
         Record::SendEnded(end) if end.submission_id == "sub-stale" && end.reason == Some(json!({"kind": "expired"}))
+    )));
+    assert!(records.iter().any(|(_, record)| matches!(record,
+        Record::RunStart(start) if start.run_id == "ordered" && start.refuse_spend_limit == Some(true)
     )));
     assert!(!records.iter().any(|(_, record)| matches!(record,
         Record::Delivery(delivered) if delivered.submission_id == "sub-stale"

@@ -341,10 +341,12 @@ impl Writer<'_> {
             }
             if end.error.as_ref().is_some_and(|error| {
                 let error = error.parse();
-                error["provider_code"] == broca_wire::ACCOUNT_SELECTION_FINAL
-                    && error["cause"] == broca_protocol::error::SPENDING_PLACEMENT_CHANGED
+                broca_protocol::SpendDeclined::detail_from_error(&error).is_some()
+                    || (error["provider_code"] == broca_wire::ACCOUNT_SELECTION_FINAL
+                        && error["cause"] == broca_protocol::error::SPENDING_PLACEMENT_CHANGED)
             }) {
-                // This terminal says nothing about whether the old question is still in use.
+                // A decline answers the card. A changed spending placement cannot identify
+                // the owner of the previous question.
                 continue;
             }
             let previous = old.map(|d| &d.attempt).or(self

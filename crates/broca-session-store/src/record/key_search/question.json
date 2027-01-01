@@ -1,0 +1,26 @@
+{
+  "auth_method": "apikey",
+  "conversation_key_source": "session",
+  "params": {
+    "admission_id": "new-admission",
+    "affinity_model": "test-model",
+    "candidates": {
+      "accounts": [],
+      "view_digest": "test-view"
+    },
+    "card": "never",
+    "conversation_key": "test-conversation",
+    "hold_wait_max_s": 0,
+    "initial_input_bytes": 1,
+    "initial_input_estimated": true,
+    "mode": "admit",
+    "model": "test-model",
+    "other_key": {
+      "admission_id": "present-admission",
+      "limited_keys": [
+        "fixture-private-key"
+      ]
+    },
+    "provider": "test-provider"
+  }
+}

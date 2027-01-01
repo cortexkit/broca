@@ -513,6 +513,7 @@ fn the_admitted_target_follows_the_choice_that_asked_routing() {
         admission_id: Some(RUN.into()),
         decision_id: None,
         routed_ref: None,
+        paid_credits: None,
     };
     let routed = AccountChoice::Routed {
         account_id: "acct".into(),

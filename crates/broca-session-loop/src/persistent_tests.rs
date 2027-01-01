@@ -27,6 +27,7 @@ use crate::parts::MemoryParts;
 use crate::run::Seams;
 use crate::writer::Writer;
 
+mod cancelled_reopen;
 mod held;
 mod inert_resume;
 mod keep_warm;

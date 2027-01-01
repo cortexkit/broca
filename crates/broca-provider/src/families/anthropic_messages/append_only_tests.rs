@@ -153,6 +153,7 @@ fn request(dir: &std::path::Path, run: &str, model: &str, user: Message) -> RunR
         retention_policy: None,
         title: None,
         on_restart: None,
+        refuse_spend_limit: false,
         keep_warm: None,
         scope: None,
         send_id: None,

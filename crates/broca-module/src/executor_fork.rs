@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use broca_protocol::{BindIdentity, SessionScope};
+use broca_records::{PaidCreditDetails, PaidCredits};
 use cortexkit_role_llm_runner::usage::RunUsage;
 use sha2::Digest as _;
 
@@ -111,6 +112,20 @@ pub struct ForkStepSpend {
     /// How the provider said the reply ended, when it said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<broca_protocol::content::FinishReason>,
+    /// Routing's estimate for the side question's own admission.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "PaidCreditDetails::deserialize_member"
+    )]
+    pub paid_credits: Option<PaidCredits>,
+    /// The provider's statement about the sends measured in this spend.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "PaidCreditDetails::deserialize_member"
+    )]
+    pub provider_paid_credits: Option<bool>,
 }
 
 /// How an attempt ended.

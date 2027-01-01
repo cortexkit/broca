@@ -57,7 +57,7 @@ async fn marked_warming_refuses_idle_and_manual_warms_and_arms_no_timer() {
         let before = session.next_seq();
         session.close().await.unwrap();
         crate::store_open::recovery::register_candidate(&class.store_root(&dir), &addr).unwrap();
-        keys.push((key, addr, before));
+        keys.push((key, addr, before, finished));
     }
 
     let sweep = reboot.recover_store_crash_orphans().await.unwrap();
@@ -69,8 +69,10 @@ async fn marked_warming_refuses_idle_and_manual_warms_and_arms_no_timer() {
     assert_eq!(reboot.handle().idle_warm_due_ms(&ordinary), Some(due));
 
     let expected = crate::store_actor::unserved("session.warm");
-    for (key, _, _) in &keys {
-        assert!(reboot.slot_state(key).is_none());
+    for (key, _, _, finished) in &keys {
+        if *finished {
+            assert!(reboot.slot_state(key).is_none());
+        }
         assert!(!reboot.handle().has_idle_warm(key));
         open_actor(&reboot, key).await;
         assert!(!reboot.handle().has_idle_warm(key));
@@ -96,7 +98,7 @@ async fn marked_warming_refuses_idle_and_manual_warms_and_arms_no_timer() {
     }
     assert!(sent.lock().unwrap().is_empty());
     assert!(reboot.stop_and_seal().await);
-    for (key, addr, before) in keys {
+    for (key, addr, before, finished) in keys {
         let view = Session::view(
             runtime.backend(class),
             addr,
@@ -105,12 +107,21 @@ async fn marked_warming_refuses_idle_and_manual_warms_and_arms_no_timer() {
         )
         .await
         .unwrap();
-        assert!(view
+        let tail = view
             .ledger_tail_until(|record| matches!(record, Record::RunStart(_)))
             .await
-            .unwrap()
-            .iter()
-            .all(|(seq, record)| *seq < before || matches!(record, Record::WriterOpened(_))));
+            .unwrap();
+        if finished {
+            assert!(tail
+                .iter()
+                .all(|(seq, record)| *seq < before || matches!(record, Record::WriterOpened(_))));
+        } else {
+            // Opening can append the missing RunEnd without sending a cache-warm request.
+            assert_eq!(
+                view.operations.run.as_ref().unwrap().finished,
+                Some(broca_protocol::RunFinishReason::Completed)
+            );
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

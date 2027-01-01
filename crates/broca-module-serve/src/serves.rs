@@ -83,6 +83,12 @@ pub(crate) async fn describe(
             .push(cortexkit_role_llm_runner::capabilities::CARD_WITHDRAWAL.into());
     }
     crate::billing_owner::describe(&mut describe);
+    if broca_session_loop::spend_refuse::ends_at_spend_limit() {
+        describe
+            .role
+            .capabilities
+            .push(cortexkit_role_llm_runner::capabilities::ON_SPEND_LIMIT.into());
+    }
     if broca_module::model_change::changes_model_in_a_run() {
         describe
             .role

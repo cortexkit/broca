@@ -656,10 +656,10 @@ async fn a_cancel_at_a_sign_in_pause_closes_the_held_calls_whatever_became_of_th
     let end = run_end_of(&closed);
     assert_eq!(end.reason, RunFinishReason::Cancelled);
     assert!(end.error.is_none(), "{end:?}");
-    // The run went past the point where its list is asked about: it took the new account.
-    assert!(closed.records[before..]
+    // It ends where it stands: it takes no account and goes on with nothing.
+    assert!(!closed.records[before..]
         .iter()
-        .any(|record| matches!(record, Record::AuthRefrozen(_))));
+        .any(|record| matches!(record, Record::AuthRefrozen(_) | Record::Resumed(_))));
     assert_eq!(
         outcome_of(&closed.records, "c1"),
         Some(CallOutcome::Interrupted)

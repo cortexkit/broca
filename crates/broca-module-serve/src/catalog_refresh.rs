@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use broca_catalog::runtime::CreditPriceInput;
 use broca_catalog::{
     CatalogCache, CatalogSnapshot, InstallStep, PackedCatalogResponse, FUSIFORM_FACT_PREFIXES,
 };
@@ -21,6 +22,7 @@ use tokio::time::{sleep_until, timeout_at, Instant};
 use crate::catalog_trust::{CatalogTrustReader, TrustCheck, TrustDecision};
 
 mod chatgpt;
+mod credit_prices;
 mod list_thread;
 
 use list_thread::ListThread;
@@ -149,6 +151,7 @@ pub struct CatalogPoller {
     handle: Mutex<Option<PollRouteHandle>>,
     first_refresh: Mutex<Option<FirstRefreshHook>>,
     chatgpt_plane_failed: AtomicBool,
+    read_credit_prices: bool,
     trust: Option<Arc<CatalogTrustReader>>,
     flight: Mutex<Option<(RefreshKey, RefreshReceiver)>>,
     /// Started by the first page read.
@@ -210,6 +213,7 @@ impl RefreshKey {
 struct FinishedPass {
     response: PackedCatalogResponse,
     overlays: broca_catalog::runtime::AuthMethodContextLimits,
+    credit_prices: Option<CreditPriceInput>,
     page_count: usize,
     /// The key checked against every reply. The pass may replace disk and memory only while the
     /// newest usable trust result still gives this key.
@@ -266,6 +270,7 @@ impl CatalogPoller {
             handle: Mutex::new(None),
             first_refresh: Mutex::new(None),
             chatgpt_plane_failed: AtomicBool::new(false),
+            read_credit_prices: false,
             trust,
             flight: Mutex::new(None),
             list_thread: Arc::default(),
@@ -305,6 +310,13 @@ impl CatalogPoller {
     /// Run `hook` once, with the cache's catalog, after the first poll that succeeds.
     pub fn on_first_refresh(self, hook: impl FnOnce(&CatalogSnapshot) + Send + 'static) -> Self {
         *self.first_refresh.lock().unwrap() = Some(Box::new(hook));
+        self
+    }
+
+    /// Fetch memory-only credit prices alongside a verified catalog for subscription tests.
+    #[doc(hidden)]
+    pub fn with_credit_prices(mut self) -> Self {
+        self.read_credit_prices = true;
         self
     }
 
@@ -506,6 +518,7 @@ impl CatalogPoller {
         let FinishedPass {
             response,
             overlays,
+            credit_prices,
             page_count,
             key,
         } = pass;
@@ -546,7 +559,14 @@ impl CatalogPoller {
         let span = tracing::Span::current();
         let mut install = std::pin::pin!(self.on_list_thread(JobKind::StoreWrite, move || {
             span.in_scope(|| {
-                cache.refresh_polled(response, overlays, page_count, poll_started, may_install)
+                cache.refresh_polled_with_credit_prices(
+                    response,
+                    overlays,
+                    credit_prices,
+                    page_count,
+                    poll_started,
+                    may_install,
+                )
             })
         }));
         // Once the last step is allowed, the pass may already be replacing the old list. Wait for
@@ -627,7 +647,7 @@ impl CatalogPoller {
         mut key: Option<RefreshKey>,
         budget: &mut ReadBudget,
     ) -> Result<FinishedPass, PollError> {
-        let filters = serde_json::json!({
+        let mut filters = serde_json::json!({
             "fact_prefixes": FUSIFORM_FACT_PREFIXES,
             // Preserve the known-negative state. With the default false, an upstream withdrawal
             // is indistinguishable from a model id that never existed.
@@ -646,6 +666,12 @@ impl CatalogPoller {
             //
             // The refresh path needs the producer's CURRENT view, and this is the only caller.
         });
+        if self.read_credit_prices {
+            filters["fact_prefixes"]
+                .as_array_mut()
+                .expect("fact prefixes are a list")
+                .push("rate.reasoning".into());
+        }
         let mut handle = self.handle.lock().unwrap().clone();
         if handle.is_none() {
             handle = Some(
@@ -663,14 +689,7 @@ impl CatalogPoller {
                 .read_pass(&mut handle, filters.clone(), key.as_ref(), budget)
                 .await;
             match result {
-                Ok((response, overlays, page_count)) => {
-                    return Ok(FinishedPass {
-                        response,
-                        overlays,
-                        page_count,
-                        key,
-                    });
-                }
+                Ok(pass) => return Ok(pass),
                 Err(ReadError::Changed(reason)) => key = self.restart_key(budget, reason).await?,
                 Err(ReadError::Failed(error)) => {
                     if error == PollError::Withdrawn {
@@ -688,14 +707,7 @@ impl CatalogPoller {
         mut arguments: serde_json::Value,
         key: Option<&RefreshKey>,
         budget: &mut ReadBudget,
-    ) -> Result<
-        (
-            PackedCatalogResponse,
-            broca_catalog::runtime::AuthMethodContextLimits,
-            usize,
-        ),
-        ReadError,
-    > {
+    ) -> Result<FinishedPass, ReadError> {
         let mut tokens = BTreeSet::new();
         let mut assembled: Option<PackedCatalogResponse> = None;
         let mut page_count = 0;
@@ -765,7 +777,20 @@ impl CatalogPoller {
                 Default::default()
             }
         };
-        Ok((response, overlays, page_count))
+        let credit_prices = match key {
+            Some(RefreshKey::Verified(trust_id)) if self.read_credit_prices => {
+                self.read_plan_credit_prices(handle, trust_id, budget.deadline)
+                    .await?
+            }
+            _ => None,
+        };
+        Ok(FinishedPass {
+            response,
+            overlays,
+            credit_prices,
+            page_count,
+            key: key.cloned(),
+        })
     }
 
     async fn call_page(
@@ -1066,7 +1091,7 @@ fn take_page(
     over_limit: bool,
     key: Option<&RefreshKey>,
 ) -> Result<(PackedCatalogResponse, Option<String>), ReadError> {
-    let page = read_reply(reply, |body| body.into_page());
+    let page = read_reply(reply, FUSIFORM_CATALOG_TOOL, |body| body.into_page());
     if over_limit && !matches!(page, Err(ReadError::Failed(PollError::Withdrawn))) {
         return Err(PollError::Refused {
             code: None,
@@ -1154,22 +1179,23 @@ struct ReplyBody<'a> {
 /// Opens a reply, routed in a tool-result envelope or direct, for `read`.
 fn read_reply<T>(
     reply: &[u8],
+    tool: &str,
     read: impl FnOnce(ReplyBody<'_>) -> Result<T, ReadError>,
 ) -> Result<T, ReadError> {
+    let decode_error = |error| PollError::Protocol(format!("decode {tool} response: {error}"));
     let members: BTreeMap<String, &RawValue> =
-        serde_json::from_slice(reply).map_err(undecodable)?;
+        serde_json::from_slice(reply).map_err(decode_error)?;
     if !members.contains_key("content") {
         return read(ReplyBody {
             members,
             is_error: false,
         });
     }
-    let (text, is_error) = tool_text(serde_json::from_slice(reply), FUSIFORM_CATALOG_TOOL)?;
-    serde_json::from_str::<&RawValue>(&text).map_err(|error| {
-        PollError::Protocol(format!("decode {FUSIFORM_CATALOG_TOOL} text: {error}"))
-    })?;
+    let (text, is_error) = tool_text(serde_json::from_slice(reply), tool)?;
+    serde_json::from_str::<&RawValue>(&text)
+        .map_err(|error| PollError::Protocol(format!("decode {tool} text: {error}")))?;
     read(ReplyBody {
-        members: serde_json::from_str(&text).map_err(undecodable)?,
+        members: serde_json::from_str(&text).map_err(decode_error)?,
         is_error,
     })
 }
@@ -1293,6 +1319,7 @@ mod tests {
     include!("catalog_refresh_pass_tests.rs");
 
     mod abandoned;
+    mod credit_prices;
     mod memory;
     mod send_list;
 
@@ -1332,6 +1359,8 @@ mod tests {
         delay: Mutex<Option<Duration>>,
         last_arguments: Mutex<Option<serde_json::Value>>,
         arguments: Mutex<Vec<serde_json::Value>>,
+        operations: Mutex<Vec<String>>,
+        stall_plan_prices: AtomicBool,
         responses: Mutex<VecDeque<Result<serde_json::Value, ConnError>>>,
         next_call_gate: Mutex<Option<Arc<CallGate>>>,
     }
@@ -1356,12 +1385,18 @@ mod tests {
         fn call<'a>(
             &'a self,
             _route: &'a PollRouteHandle,
-            _name: &'a str,
+            name: &'a str,
             arguments: &'a serde_json::Value,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ConnError>> + Send + 'a>> {
             Box::pin(async move {
                 *self.last_arguments.lock().unwrap() = Some(arguments.clone());
                 self.arguments.lock().unwrap().push(arguments.clone());
+                self.operations.lock().unwrap().push(name.to_owned());
+                if name == fusiform_protocol::TOOL_PLAN_PRICES
+                    && self.stall_plan_prices.load(Ordering::Relaxed)
+                {
+                    return std::future::pending().await;
+                }
                 let gate = self.next_call_gate.lock().unwrap().take();
                 let held_reply = gate
                     .as_ref()

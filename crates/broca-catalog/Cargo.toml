@@ -29,6 +29,7 @@ broca-provider = { path = "../broca-provider", features = ["live"] }
 broca-core = { path = "../broca-core" }
 # Resolves the codex account-id header from the vault or the ChatGPT token.
 cortexkit-chatgpt-policy.workspace = true
+fusiform-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

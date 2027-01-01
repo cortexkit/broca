@@ -100,6 +100,7 @@ pub fn admission<P: Provider>(
             None => Some(crate::run::MARKER_ORDER_VERSION),
         },
         send: SendFacts {
+            refuse_spend_limit: req.refuse_spend_limit,
             submission_id: req.submission_id.as_ref().map(|id| id.0.clone()),
             send_id: req.send_id.clone(),
             request_identity_digest: req.request_identity_digest.clone(),

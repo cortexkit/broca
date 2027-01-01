@@ -177,6 +177,7 @@ pub struct SharedProviderError {
     inner: Box<ProviderError>,
     wire_class: Option<OpenErrorClass>,
     admission_detail: Option<Box<serde_json::Value>>,
+    nothing_ran: bool,
 }
 
 /// The one code that is served as the error's class too.
@@ -193,6 +194,7 @@ impl SharedProviderError {
             inner: Box::new(error),
             wire_class,
             admission_detail: None,
+            nothing_ran: false,
         };
         if shared.inner.provider_code.is_none() {
             // Served errors require a code even when older stored records have none: the class
@@ -215,6 +217,12 @@ impl SharedProviderError {
     /// Attach detail from a queued admission refusal or a typed terminal run error.
     pub fn with_admission_detail(mut self, detail: Option<Box<serde_json::Value>>) -> Self {
         self.admission_detail = detail;
+        self
+    }
+
+    /// State that the terminal run sent no model request, when its ledger proves it.
+    pub fn with_nothing_ran(mut self, nothing_ran: bool) -> Self {
+        self.nothing_ran = nothing_ran;
         self
     }
 
@@ -265,6 +273,10 @@ impl<'de> Deserialize<'de> for SharedProviderError {
             .as_object_mut()
             .and_then(|error| error.remove("detail"))
             .map(Box::new);
+        let nothing_ran = value
+            .as_object_mut()
+            .and_then(|error| error.remove("nothing_ran"))
+            .is_some_and(|value| value == serde_json::Value::Bool(true));
         let raw_class = value
             .get("class")
             .and_then(serde_json::Value::as_str)
@@ -276,7 +288,9 @@ impl<'de> Deserialize<'de> for SharedProviderError {
         .is_ok();
         if known {
             let inner = serde_json::from_value(value).map_err(D::Error::custom)?;
-            return Ok(Self::from_stored(inner, None).with_admission_detail(admission_detail));
+            return Ok(Self::from_stored(inner, None)
+                .with_admission_detail(admission_detail)
+                .with_nothing_ran(nothing_ran));
         }
 
         let Some(object) = value.as_object_mut() else {
@@ -291,7 +305,8 @@ impl<'de> Deserialize<'de> for SharedProviderError {
         let inner = serde_json::from_value(value).map_err(D::Error::custom)?;
         Ok(
             Self::from_stored(inner, Some(OpenErrorClass::from_wire(raw_class)))
-                .with_admission_detail(admission_detail),
+                .with_admission_detail(admission_detail)
+                .with_nothing_ran(nothing_ran),
         )
     }
 }
@@ -321,7 +336,7 @@ impl Serialize for SharedProviderError {
     where
         S: Serializer,
     {
-        if self.wire_class.is_some() || self.admission_detail.is_some() {
+        if self.wire_class.is_some() || self.admission_detail.is_some() || self.nothing_ran {
             let mut value = serde_json::to_value(&self.inner).map_err(serde::ser::Error::custom)?;
             let Some(object) = value.as_object_mut() else {
                 return Err(serde::ser::Error::custom(
@@ -334,6 +349,9 @@ impl Serialize for SharedProviderError {
             );
             if let Some(detail) = &self.admission_detail {
                 object.insert("detail".into(), (**detail).clone());
+            }
+            if self.nothing_ran {
+                object.insert("nothing_ran".into(), true.into());
             }
             value.serialize(serializer)
         } else {
@@ -594,6 +612,26 @@ mod tests {
         error.provider_code = Some(crate::error::ACCOUNT_LIMIT_EXHAUSTED.into());
         let shared = serde_json::to_value(SharedProviderError::from(error)).unwrap();
         assert_eq!(shared["limit_window"], "five_hour");
+    }
+
+    #[test]
+    fn shared_nothing_ran_renders_only_true() {
+        let absent = r#"{"class":"transient","message":"provider stream disconnected","provider_code":"transient"}"#;
+        let error = SharedProviderError::from(unavailable_error());
+        assert_eq!(serde_json::to_string(&error).unwrap(), absent);
+        let proven = serde_json::to_value(error.with_nothing_ran(true)).unwrap();
+        assert_eq!(proven["nothing_ran"], true);
+        assert_eq!(
+            serde_json::to_value(
+                serde_json::from_value::<SharedProviderError>(proven.clone()).unwrap()
+            )
+            .unwrap(),
+            proven
+        );
+        let mut unproven = proven;
+        unproven["nothing_ran"] = false.into();
+        let unproven = serde_json::from_value::<SharedProviderError>(unproven).unwrap();
+        assert_eq!(serde_json::to_string(&unproven).unwrap(), absent);
     }
 
     #[test]

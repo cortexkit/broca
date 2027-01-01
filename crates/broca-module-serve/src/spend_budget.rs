@@ -18,7 +18,8 @@ use broca_provider::spec::CostSchedule;
 use broca_session_loop::payer_confirmation::{ConfirmationGuard, PayerConfirmation, PayerPermit};
 use broca_session_loop::spend_limit::{
     BudgetOwner, BudgetReply, CheckedNonpayment, CheckedQuestion, CheckedUnpricedReply,
-    PayerObservationSource, PricedPermit, Question, RecheckGuard, RecheckRequest, CHECK_BOUND,
+    HoldRelease, ModelDispatch, PayerObservationSource, PricedPermit, Question, RecheckGuard,
+    RecheckRequest, ReleaseMode, CHECK_BOUND,
 };
 use broca_subc::{
     CatalogEntry, ConnError, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection,
@@ -29,6 +30,7 @@ use subc_protocol::scope::ScopeStatus;
 
 mod learned;
 mod run_approval;
+use run_approval::release_request;
 
 static OUTAGE: Mutex<bool> = Mutex::new(false);
 
@@ -80,6 +82,7 @@ struct Owner {
     /// A zero estimate with `card: never` looks up a hold without replacing a pending card.
     replays_placement: bool,
     approves_runs: bool,
+    releases_unused: bool,
 }
 
 impl Owner {
@@ -538,6 +541,10 @@ fn owner(entries: &[CatalogEntry]) -> Result<Owner, Unanswered> {
             owner,
             wire::BUDGET_RUN_APPROVAL_CAPABILITY,
         ),
+        releases_unused: broca_subc::catalog_entry_provides(
+            owner,
+            wire::BUDGET_RELEASE_UNUSED_CAPABILITY,
+        ),
     })
 }
 
@@ -734,13 +741,16 @@ impl PayerObservationSource for Client {
     async fn observe(&self, scope: &SessionScope, deadline: Instant) -> PayerObservation {
         #[cfg(test)]
         self.note_checked_event(|| CheckedEvent::Observation(Box::new(scope.clone()), deadline));
-        broca_subc::subc_plane::describe_payer(
+        let observation = broca_subc::subc_plane::describe_payer(
             self.scope.as_ref(),
             scope,
             self.billing_fields_declared,
             deadline,
         )
-        .await
+        .await;
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        let observation = broca_session_loop::billing_evidence::observe_service_answer(observation);
+        observation
     }
 }
 
@@ -800,6 +810,7 @@ impl BudgetOwner for Client {
             cancel,
             known_hold: None,
             confirm_removal: true,
+            dispatch: ModelDispatch::NothingSent,
         };
         self.exact_verdict(owner, params, guard, deadline, Some((late, unpriced)), None)
             .await
@@ -1020,13 +1031,22 @@ impl BudgetOwner for Client {
         outage(&OUTAGE, false, "no budget answer within 300 ms");
     }
 
-    async fn release(&self, run_id: &str, hold_id: String) -> bool {
+    async fn release(&self, release: HoldRelease<'_>) -> bool {
+        match release.mode {
+            ReleaseMode::LinkedRun { .. } => return self.submit_linked_release(release).await,
+            ReleaseMode::EndedRun => return self.release_after_run(release).await,
+            ReleaseMode::Ordinary => {}
+        }
+        if let Some(issuer) = release.issuer {
+            return self.release_to_issuer(release, issuer).await;
+        }
+        let run_id = release.run_id;
         let result = tokio::time::timeout(self.bound, async {
             let owner = self.owner().await?;
             self.call(
                 &owner.module,
                 wire::RELEASE,
-                ReleaseRequest::new(hold_id),
+                release_request(release, false, owner.releases_unused),
                 decode_release_reply,
             )
             .await
@@ -1051,8 +1071,10 @@ impl BudgetOwner for Client {
             }
         }
     }
+}
 
-    async fn release_at(&self, _run_id: &str, hold_id: String, issuer: &str) -> bool {
+impl Client {
+    async fn release_to_issuer(&self, hold: HoldRelease<'_>, issuer: &str) -> bool {
         let release = async {
             let owner = self
                 .exact_owner()
@@ -1062,7 +1084,7 @@ impl BudgetOwner for Client {
             self.call(
                 &owner.issuer,
                 wire::RELEASE,
-                ReleaseRequest::new(hold_id),
+                release_request(hold, false, owner.releases_unused),
                 decode_release_reply,
             )
             .await
@@ -1073,16 +1095,6 @@ impl BudgetOwner for Client {
             .unwrap_or(false)
     }
 
-    async fn release_linked_at(&self, run_id: &str, hold_id: &str, issuer: &str) -> bool {
-        self.submit_linked_release(hold_id, issuer, run_id).await
-    }
-
-    async fn release_ended_run(&self, run_id: &str, hold_id: String, issuer: Option<&str>) -> bool {
-        self.release_after_run(run_id, hold_id, issuer).await
-    }
-}
-
-impl Client {
     async fn submit_checked(
         &self,
         call: CheckedCall<'_>,

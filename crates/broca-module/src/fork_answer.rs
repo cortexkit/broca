@@ -1928,3 +1928,52 @@ impl ForkManager {
         fork.append(vec![billed]).await
     }
 }
+
+#[cfg(test)]
+mod credit_replay_tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_credit_member_does_not_discard_a_newer_fork_spend() {
+        use broca_records::PaidCredits;
+
+        let fork_record = |event, at_ms, detail| {
+            let mut fact = record("synthetic-fork", event, at_ms);
+            fact.ask_id = Some("synthetic-ask".into());
+            fact.attempt = Some(1);
+            fact.detail = detail;
+            let record = Record::Fork(fact);
+            Record::decode(record.kind(), &record.encode_body()).unwrap()
+        };
+        for (estimate, provider, expected) in [
+            (json!(false), json!(false), (None, Some(false))),
+            (json!(true), json!({"bad": true}), (Some(PaidCredits), None)),
+        ] {
+            let records = [
+                fork_record(ForkEvent::AskStarted, 1, None),
+                fork_record(
+                    ForkEvent::AskUsage,
+                    2,
+                    Some(json!({"spend": {"usage": {"input_tokens": 9}}})),
+                ),
+                fork_record(
+                    ForkEvent::AskUsage,
+                    3,
+                    Some(json!({"spend": {
+                        "usage": {"input_tokens": 17, "output_tokens": 4},
+                        "paid_credits": estimate,
+                        "provider_paid_credits": provider,
+                    }})),
+                ),
+                fork_record(ForkEvent::AskFinished, 4, None),
+            ];
+            let spend = attempt_facts(&records, "synthetic-ask", 1)
+                .unwrap()
+                .spend
+                .unwrap();
+            assert_eq!(spend.usage.input_tokens, Some(17));
+            assert_eq!(spend.usage.output_tokens, Some(4));
+            assert_eq!((spend.paid_credits, spend.provider_paid_credits), expected);
+        }
+    }
+}

@@ -1,4 +1,3 @@
-use broca_protocol::json::Json;
 use broca_protocol::provider::AccountLimitDisposition;
 use broca_protocol::request::ModelHandle;
 use broca_protocol::{LogicalServiceTier, ModelAttempt};
@@ -55,10 +54,10 @@ pub(super) fn record(
     tier: Option<&TierContext>,
     disposition: Option<AccountLimitDisposition>,
     telemetry: &mut Map<String, Value>,
-) -> Result<Option<Json>, serde_json::Error> {
+    billing: &mut Map<String, Value>,
+) -> Result<(), serde_json::Error> {
     // This key is runner-owned even when the attempt didn't dispatch or has a legacy render.
     telemetry.remove(AttemptServiceTiers::TELEMETRY_KEY);
-    let mut billing = Map::new();
     if let Some(disposition) = disposition {
         billing.insert(
             "account_limit_disposition".into(),
@@ -100,7 +99,7 @@ pub(super) fn record(
             billing.insert("envelope".into(), Value::Object(envelope));
         }
     }
-    Ok((!billing.is_empty()).then(|| Value::Object(billing).into()))
+    Ok(())
 }
 
 #[cfg(test)]

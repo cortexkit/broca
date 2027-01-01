@@ -24,6 +24,7 @@ use crate::registry::LineageRegistry;
 
 cipher_tests!(
     a_keep_warm_resends_the_last_request_and_records_it_alike,
+    in_turn_warm_records_the_live_requests_credit_estimate,
     keep_warm_step_events_match
 );
 
@@ -121,6 +122,7 @@ impl RunExecutor for Loops {
                 cached_input_tokens: Some(1_000),
                 ..Default::default()
             },
+            provider_paid_credits: None,
             served_account_ref: None,
             ratelimit_headers: Vec::new(),
             http_status: 200,
@@ -171,7 +173,7 @@ async fn side(cipher: Cipher) -> Side {
 }
 
 async fn side_events(cipher: Cipher, events: Option<Arc<crate::step_events::StepEvents>>) -> Side {
-    side_with(cipher, events, false).await
+    side_with(cipher, events, false, None).await
 }
 
 /// [`side_events`], whose warms hang in flight when `hangs`.
@@ -179,6 +181,7 @@ async fn side_with(
     cipher: Cipher,
     events: Option<Arc<crate::step_events::StepEvents>>,
     hangs: bool,
+    selection: Option<broca_records::record::AuthSelection>,
 ) -> Side {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -205,6 +208,7 @@ async fn side_with(
     store_loop.provider.render_config = render_config;
     store_loop.provider.notes_sends = true;
     store_loop.planes = planes;
+    store_loop.auth_selection = selection;
     let sent = Arc::default();
     let quote_after_send = Arc::new(Notify::new());
     let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
@@ -408,6 +412,38 @@ async fn a_keep_warm_resends_the_last_request_and_records_it_alike(cipher: Ciphe
     assert!(store.registry.stop_and_seal().await);
 }
 
+async fn in_turn_warm_records_the_live_requests_credit_estimate(cipher: Cipher) {
+    let selection = serde_json::from_value(serde_json::json!({
+        "credential_id": "oauth:anthropic:synthetic",
+        "account_ref": "synthetic",
+        "account_decision": {"path": "routed", "admission_id": "r1", "paid_credits": true},
+    }))
+    .unwrap();
+    let side = side_with(cipher, None, false, Some(selection)).await;
+    side.keep_warm_once().await;
+    let view = side.runtime.current_view(&side.key).await.unwrap().unwrap();
+    let warm = view
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, record)| match record {
+            Record::Warmed(warm) => Some(warm),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(warm.trigger.as_deref(), Some("keep_warm"));
+    assert_eq!(warm.step_id, 1);
+    assert_eq!(
+        broca_records::PaidCreditDetails::from_billing(warm.billing.as_ref()),
+        broca_records::PaidCreditDetails {
+            paid_credits: Some(broca_records::PaidCredits),
+            provider_paid_credits: None
+        }
+    );
+    assert!(side.registry.stop_and_seal().await);
+}
+
 async fn keep_warm_step_events_match(cipher: Cipher) {
     use super::step_events::{normalized, sample, Capture};
     use crate::step_events::StepEvents;
@@ -509,7 +545,7 @@ async fn keep_warm_step_events_match(cipher: Cipher) {
 /// flight leaves no record and so is not billed.
 #[tokio::test]
 async fn a_graceful_stop_during_a_warm_records_no_attempt_for_the_step() {
-    let side = side_with(Cipher::None, None, true).await;
+    let side = side_with(Cipher::None, None, true, None).await;
     side.send_auto().await;
     broca_test_support::wait_until("a warm is in flight while the tool call runs", || async {
         match side.sent.lock().unwrap().len() {

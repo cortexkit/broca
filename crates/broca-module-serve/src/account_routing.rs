@@ -72,6 +72,7 @@ use broca_provider::GOOGLE_TOS_VIOLATION;
 use broca_records::record::{
     ConversationKeySource, ACCOUNT_DECISION_ROUTED, ACCOUNT_DECISION_UNREACHABLE,
 };
+use broca_records::PaidCredits;
 use broca_session_store::fold::operations::Run;
 use broca_subc::vault::{ScopedCredential, ScopedList};
 use cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN;
@@ -99,6 +100,8 @@ pub use account_routing_saved::replay_saved_admission;
 mod account_routing_refused;
 pub use account_routing_refused::RefusedAdmission;
 mod reply_refusal;
+mod spend_refuse;
+pub(crate) use spend_refuse::direct_spending_refusal;
 #[path = "account_routing_tier.rs"]
 mod tier;
 pub use tier::TierRefusal;
@@ -870,6 +873,8 @@ pub enum AccountForOutcome {
         decision_id: Option<String>,
         service_tier_chosen: Option<String>,
         budget_hold: Option<BudgetHold>,
+        /// Routing's estimate for this choice only, independent of any reservation.
+        paid_credits: bool,
         limits: Option<Box<cortexkit_role_routing::limits::ResolvedLimits>>,
     },
     /// `auth_required`: every remaining candidate needs a fresh login.
@@ -1112,6 +1117,15 @@ fn classify_reply(
                         credential_id: credential_id.to_string(),
                         method: result["account"]["method"].as_str().map(str::to_owned),
                         decision_id: result["reason"]["decision_id"].as_str().map(str::to_string),
+                        paid_credits: match result.get("paid_credits") {
+                            Some(Value::Bool(paid)) => *paid,
+                            None => false,
+                            Some(_) => {
+                                return AccountForOutcome::Unreachable(
+                                    "routing returned an invalid paid_credits flag".into(),
+                                )
+                            }
+                        },
                         service_tier_chosen: match &result["service_tier_chosen"] {
                             Value::Null => None,
                             Value::String(level) => Some(level.clone()),
@@ -1623,6 +1637,7 @@ pub struct RoutingClient {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AccountCall {
     Turn,
+    TurnRefusingSpendLimit,
     Completion,
     Fork,
 }
@@ -1632,6 +1647,7 @@ enum AdmissionCardPolicy {
     Unchanged,
     PreferNever,
     RequireNever,
+    NeverWhenDeclared,
 }
 
 enum AdmissionOptionsError {
@@ -1991,10 +2007,10 @@ impl RoutingClient {
                 };
             }
         }
-        let card = if call == AccountCall::Turn {
-            AdmissionCardPolicy::Unchanged
-        } else {
-            AdmissionCardPolicy::PreferNever
+        let card = match call {
+            AccountCall::Turn => AdmissionCardPolicy::Unchanged,
+            AccountCall::TurnRefusingSpendLimit => AdmissionCardPolicy::NeverWhenDeclared,
+            _ => AdmissionCardPolicy::PreferNever,
         };
         if let Some(negotiate) = self.negotiate_admission_options(&mut params, card, deadline) {
             if negotiate.await.is_err() {
@@ -2011,55 +2027,6 @@ impl RoutingClient {
             refused_params: refused_at_spend_limit.then(|| Box::new(params)),
             ..outcome.into()
         }
-    }
-
-    /// An unhinted turn has no capability checks to await. Level checking belongs to the caller.
-    fn negotiate_admission_options<'a>(
-        &'a self,
-        params: &'a mut Value,
-        card: AdmissionCardPolicy,
-        deadline: tokio::time::Instant,
-    ) -> Option<impl std::future::Future<Output = Result<(), AdmissionOptionsError>> + 'a> {
-        use cortexkit_role_routing::capabilities::{
-            ACCOUNT_FOR_CARD, ACCOUNT_HEAD_TURN, ACCOUNT_WARM_CREDENTIAL,
-        };
-
-        let head = params.get("head_turn").is_some();
-        let warm = params.get("warm_credential").is_some();
-        if !head && !warm && card == AdmissionCardPolicy::Unchanged {
-            return None;
-        }
-        Some(async move {
-            // Undeclared hints would be refused. Without them the run loses only queue priority
-            // or prompt cache affinity, so an unreadable description also drops the hints.
-            for (present, field, capability) in [
-                (head, "head_turn", ACCOUNT_HEAD_TURN),
-                (warm, "warm_credential", ACCOUNT_WARM_CREDENTIAL),
-            ] {
-                if present {
-                    let support = tokio::time::timeout_at(deadline, self.capability(capability))
-                        .await
-                        .map_err(|_| AdmissionOptionsError::Deadline)?;
-                    if support != CapabilitySupport::Declared {
-                        params
-                            .as_object_mut()
-                            .expect("account_for params are an object")
-                            .remove(field);
-                    }
-                }
-            }
-            if card != AdmissionCardPolicy::Unchanged {
-                let support = tokio::time::timeout_at(deadline, self.capability(ACCOUNT_FOR_CARD))
-                    .await
-                    .map_err(|_| AdmissionOptionsError::Deadline)?;
-                if support == CapabilitySupport::Declared {
-                    params["card"] = json!(cortexkit_role_routing::account::AccountCard::Never);
-                } else if card == AdmissionCardPolicy::RequireNever {
-                    return Err(AdmissionOptionsError::CardSupportUnconfirmed(support));
-                }
-            }
-            Ok(())
-        })
     }
 
     /// Sends `params` exactly as given, after any negotiation, and reads the answer: the same
@@ -2836,7 +2803,7 @@ impl AccountReuse<'_> {
                             error.credential_id.as_deref(),
                         )
                 } else {
-                    (is_credential_refusal(&error, Some(method.as_token()))
+                    (payment_refusal::stored_refusal(&error, method)
                         || error.provider_code.as_deref() == Some("credential_refused"))
                         && error
                             .credential_id
@@ -2975,6 +2942,7 @@ fn decision(
         admission_id,
         decision_id,
         routed_ref: None,
+        paid_credits: None,
     }
 }
 
@@ -3103,7 +3071,16 @@ pub async fn choose_account_keeping_refused<L>(
 where
     L: std::future::Future<Output = Option<Arc<ScopedList>>>,
 {
-    choose_account_with_first_step(client, inputs, listing, deadline, reuse, refused, None).await
+    choose_account_with_first_step(
+        client,
+        inputs,
+        listing,
+        deadline,
+        reuse,
+        refused,
+        (None, false),
+    )
+    .await
 }
 
 /// Like [`choose_account_keeping_refused`], with the estimated size of a new turn's first request.
@@ -3114,7 +3091,7 @@ pub async fn choose_account_with_first_step<L>(
     deadline: tokio::time::Instant,
     reuse: Option<AccountReuse<'_>>,
     refused: &mut Option<Box<RefusedAdmission>>,
-    first_step: Option<FirstStepEstimate>,
+    (first_step, refuses_spend_limit): (Option<FirstStepEstimate>, bool),
 ) -> Result<AccountChoice, ChoiceRefusal>
 where
     L: std::future::Future<Output = Option<Arc<ScopedList>>>,
@@ -3181,6 +3158,8 @@ where
     }
     let call = if broca_module::completion_session::is_completion_session(inputs.session) {
         AccountCall::Completion
+    } else if refuses_spend_limit {
+        AccountCall::TurnRefusingSpendLimit
     } else {
         AccountCall::Turn
     };
@@ -3211,7 +3190,13 @@ where
             %reason,
             "routing gave no account; reusing the session's previous account"
         );
-        selection.account_decision = Some(decision(ACCOUNT_DECISION_UNREACHABLE, None, None));
+        selection.account_decision = Some(AccountDecision {
+            paid_credits: selection
+                .account_decision
+                .as_ref()
+                .and_then(|previous| previous.paid_credits),
+            ..decision(ACCOUNT_DECISION_UNREACHABLE, None, None)
+        });
         Ok(AccountChoice::Reused(Box::new(selection), method))
     };
     // A spending pause can only keep a request made under the run id. A refusal under a rotated
@@ -3232,6 +3217,7 @@ where
             decision_id,
             service_tier_chosen,
             budget_hold,
+            paid_credits,
             limits,
         } => {
             // Every answer must name an offered account/credential pair. Answers for a key
@@ -3273,11 +3259,10 @@ where
                 account_id,
                 credential_id,
                 method,
-                decision: decision(
-                    broca_records::record::ACCOUNT_DECISION_ROUTED,
-                    Some(admission),
-                    decision_id,
-                ),
+                decision: AccountDecision {
+                    paid_credits: paid_credits.then_some(PaidCredits),
+                    ..decision(ACCOUNT_DECISION_ROUTED, Some(admission), decision_id)
+                },
                 view_digest: candidates.view_digest,
                 service_tier_chosen,
                 budget_hold,
@@ -3673,6 +3658,10 @@ pub fn scoped_not_found_body(
     Value::Object(body)
 }
 
+mod paid_continuation;
+mod payment_refusal;
+pub use paid_continuation::paid_continue_request;
+
 enum ReportEvent {
     Started {
         wal_seq: u64,
@@ -3700,8 +3689,7 @@ enum ReportEvent {
     },
     CredentialRefused {
         wal_seq: u64,
-        credential_id: Option<String>,
-        provider_code: Option<String>,
+        terminal: payment_refusal::Terminal,
     },
     Moved {
         wal_seq: u64,
@@ -3791,6 +3779,7 @@ impl RunReporter {
             let mut admitted_target: Option<AdmittedTarget> = None;
             let mut latest_headers: Option<BTreeMap<String, String>> = None;
             let mut last_failed_attempt_at_ms: Option<u64> = None;
+            let mut proof = None;
             // Since when routing has taken no report of this run.
             let mut refused_since: Option<tokio::time::Instant> = None;
             while let Some(event) = rx.recv().await {
@@ -3799,6 +3788,7 @@ impl RunReporter {
                         account_id,
                         credential_id,
                     } => {
+                        proof = None;
                         routed = Some(ServedOn {
                             credential_id,
                             account: Some(account_id),
@@ -3852,11 +3842,10 @@ impl RunReporter {
                                 .await;
                         }
                     }
-                    ReportEvent::CredentialRefused {
-                        wal_seq,
-                        credential_id,
-                        provider_code,
-                    } => {
+                    ReportEvent::CredentialRefused { wal_seq, terminal } => {
+                        if !terminal.refuses(proof.take(), routed.as_ref()) {
+                            continue;
+                        }
                         if let Some(id) =
                             event_id_or_count(&client, store_session.as_deref(), wal_seq)
                         {
@@ -3865,8 +3854,8 @@ impl RunReporter {
                                     credential_refused_body(
                                         &format!("{id}:credential_refused"),
                                         &admission_id,
-                                        credential_id.as_deref(),
-                                        provider_code.as_deref(),
+                                        terminal.credential_id.as_deref(),
+                                        terminal.code.as_deref(),
                                     ),
                                     &mut refused_since,
                                 )
@@ -3879,6 +3868,7 @@ impl RunReporter {
                         served,
                     } => {
                         last_failed_attempt_at_ms = None;
+                        proof = None;
                         if !attempt.account_observation.ratelimit_headers.is_empty() {
                             latest_headers =
                                 Some(attempt.account_observation.ratelimit_headers.clone());
@@ -3898,6 +3888,8 @@ impl RunReporter {
                         else {
                             continue;
                         };
+                        proof =
+                            payment_refusal::Proof::from_durable_attempt(&attempt, served.as_ref());
                         // Only a failed final attempt can block its account. A successful or
                         // cancelled attempt clears older failures before an internal error can
                         // reuse their receipt time. Attempt records do not link terminal causes:
@@ -3971,6 +3963,7 @@ impl RunReporter {
                         // attempts on the new account name no listing digest, since its
                         // credential was offered by routing, not chosen from a listing here.
                         latest_headers = None;
+                        proof = None;
                         view_digest = None;
                         routed = Some(ServedOn {
                             credential_id: credential_id.clone(),
@@ -4030,7 +4023,11 @@ impl RunReporter {
         let _ = self.tx.send(ReportEvent::Moved {
             wal_seq,
             credential_id: selection.credential_id.clone(),
-            account: selection.account_ref.clone(),
+            account: if broca_session_loop::account_move::paid::continues_on_another_paid_key() {
+                payment_refusal::account_for_report(selection)
+            } else {
+                selection.account_ref.clone()
+            },
         });
     }
 
@@ -4043,6 +4040,7 @@ impl RunReporter {
         if error.class.shared_class() == ErrorClass::Transient
             && !error.is_account_limit_exhausted()
             && error.provider_code.as_deref() != Some(CATALOG_WITHDRAWN)
+            && !payment_refusal::payment(error.status, error.provider_code.as_deref())
         {
             let _ = self.tx.send(ReportEvent::Backoff {
                 wal_seq,
@@ -4063,35 +4061,11 @@ impl RunReporter {
         auth_method: Option<&str>,
         credential_id: Option<&str>,
     ) {
-        if is_credential_refusal(error, auth_method) {
-            let _ = self.tx.send(ReportEvent::CredentialRefused {
-                wal_seq,
-                credential_id: credential_id
-                    .or(error.credential_id.as_deref())
-                    .map(str::to_owned),
-                provider_code: error.provider_code.clone(),
-            });
-        }
+        let _ = self.tx.send(ReportEvent::CredentialRefused {
+            wal_seq,
+            terminal: payment_refusal::Terminal::new(error, auth_method, credential_id),
+        });
     }
-}
-
-fn is_credential_refusal(error: &ProviderError, auth_method: Option<&str>) -> bool {
-    matches!(
-        error.provider_code.as_deref(),
-        Some(
-            "billing_exhausted"
-                | "credit_insufficient"
-                | "account_not_entitled"
-                | "usage_not_included"
-                | OAUTH_NOT_ALLOWED_FOR_ORGANIZATION
-                | GOOGLE_TOS_VIOLATION
-        )
-    ) || (auth_method
-        .and_then(AuthMethod::from_token)
-        // Nothing renews a key, so one that is refused stays refused until somebody enters another.
-        .is_some_and(|method| !method.is_subscription())
-        && error.class == ErrorClass::Auth
-        && matches!(error.status, Some(401 | 403)))
 }
 
 impl broca_core::AccountReporter for RunReporter {
@@ -4497,6 +4471,20 @@ impl RoutingClient {
         request: &cortexkit_role_routing::account_continue::ContinueRequest,
         deadline: tokio::time::Instant,
     ) -> ContinueOutcome {
+        self.account_continue_for_turn(request, deadline, None)
+            .await
+    }
+
+    pub async fn account_continue_for_turn(
+        &self,
+        request: &cortexkit_role_routing::account_continue::ContinueRequest,
+        deadline: tokio::time::Instant,
+        refuse_spend_limit: Option<bool>,
+    ) -> ContinueOutcome {
+        let card = match self.continuation_card(refuse_spend_limit, deadline).await {
+            Ok(card) => card,
+            Err(outcome) => return outcome,
+        };
         let serves = tokio::time::timeout_at(deadline, async {
             self.answers_moved_runs_with_current_account().await
                 && (request.exhausted.limit_window != "signed_out"
@@ -4509,7 +4497,8 @@ impl RoutingClient {
         })
         .await
         .unwrap_or(false);
-        self.account_continue(serves, request, deadline).await
+        self.send_continuation(serves, request, deadline, card)
+            .await
     }
 
     /// Asks routing for another account after a usage wall or sign-in loss, by
@@ -4523,6 +4512,17 @@ impl RoutingClient {
         request: &cortexkit_role_routing::account_continue::ContinueRequest,
         deadline: tokio::time::Instant,
     ) -> ContinueOutcome {
+        self.send_continuation(routing_serves_continuation, request, deadline, false)
+            .await
+    }
+
+    async fn send_continuation(
+        &self,
+        routing_serves_continuation: bool,
+        request: &cortexkit_role_routing::account_continue::ContinueRequest,
+        deadline: tokio::time::Instant,
+        card_never: bool,
+    ) -> ContinueOutcome {
         if !routing_serves_continuation {
             self.counters.bump("continue_not_declared");
             return ContinueOutcome::NotDeclared;
@@ -4530,7 +4530,8 @@ impl RoutingClient {
         // A router that doesn't declare `account_head_turn` refuses the member, so a head's turn
         // asks it as any other run; a description that can't be read counts as not declared.
         let unmarked;
-        let request = if request.head_turn
+        let request = if !paid_continuation::is_paid(request)
+            && request.head_turn
             && tokio::time::timeout_at(
                 deadline,
                 self.capability(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
@@ -4543,8 +4544,11 @@ impl RoutingClient {
         } else {
             request
         };
-        let body = match serde_json::to_vec(&json!({ "method": ACCOUNT_FOR_OP, "params": request }))
-        {
+        let mut rpc = json!({ "method": ACCOUNT_FOR_OP, "params": request });
+        if card_never {
+            rpc["params"]["card"] = json!(cortexkit_role_routing::account::AccountCard::Never);
+        }
+        let body = match serde_json::to_vec(&rpc) {
             Ok(body) => body,
             Err(error) => return ContinueOutcome::Unreachable(format!("encode request: {error}")),
         };
@@ -4556,6 +4560,7 @@ impl RoutingClient {
         if request.exhausted.limit_window == "signed_out" {
             declarations.push(cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE_SIGNED_OUT);
         }
+        paid_continuation::require(request, card_never, &mut declarations);
         let started = std::sync::atomic::AtomicBool::new(false);
         let sent = self
             .transport

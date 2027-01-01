@@ -29,6 +29,8 @@ use broca_protocol::{
     BindIdentity, MessageId, NormalizedEvent, ProviderControl, RunId, SubmissionRequest, Usage,
 };
 use broca_provider::wire::FrozenRenderConfig;
+use broca_records::{PaidCreditDetails, PaidCredits};
+use broca_session_store::record::{Fork, ForkEvent, Record};
 use cortexkit_role_llm_runner::fork_answer::{ForkAskReply, ForkAskRequest};
 use cortexkit_role_llm_runner::usage::RunUsage;
 use serde_json::{json, Value};
@@ -95,6 +97,7 @@ impl Hold {
 }
 
 type UsageCallback = Arc<dyn Fn(RunUsage) + Send + Sync>;
+type SpendCallback = Arc<dyn Fn(broca_module::executor::ForkStepSpend) + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallBoundary {
@@ -119,8 +122,10 @@ struct ForkScript {
     hold_poll: Mutex<Option<PollHold>>,
     /// Usage each call reports before it answers.
     report: Mutex<Option<RunUsage>>,
+    credit_details: Mutex<PaidCreditDetails>,
     /// Keeps an idle usage writer waiting after the call answers.
     capture_usage: Mutex<Option<oneshot::Sender<UsageCallback>>>,
+    capture_spend: Mutex<Option<oneshot::Sender<SpendCallback>>>,
     released: Mutex<Vec<String>>,
     /// The next call's own release didn't reach routing (`fork_release_failed`).
     release_fails: std::sync::atomic::AtomicBool,
@@ -178,7 +183,7 @@ fn usage(input: u64, cached: u64, output: u64) -> RunUsage {
 }
 
 /// The provider's account of a call that spent `usage`.
-fn spend_of(usage: &RunUsage) -> broca_module::executor::ForkStepSpend {
+fn spend_of(usage: &RunUsage, credits: PaidCreditDetails) -> broca_module::executor::ForkStepSpend {
     broca_module::executor::ForkStepSpend {
         usage: Usage {
             input_tokens: usage.input_tokens,
@@ -188,6 +193,8 @@ fn spend_of(usage: &RunUsage) -> broca_module::executor::ForkStepSpend {
         },
         service_tier_used: None,
         finish_reason: Some(FinishReason::Stop),
+        paid_credits: credits.paid_credits,
+        provider_paid_credits: credits.provider_paid_credits,
     }
 }
 
@@ -416,10 +423,14 @@ impl RunExecutor for StoreLoop {
         if let Some(capture) = self.forks.capture_usage.lock().unwrap().take() {
             let _ = capture.send(job.on_usage.clone().unwrap());
         }
+        if let Some(capture) = self.forks.capture_spend.lock().unwrap().take() {
+            let _ = capture.send(job.on_step.clone().unwrap());
+        }
+        let credits = *self.forks.credit_details.lock().unwrap();
         let report = self.forks.report.lock().unwrap().clone();
         if let Some(report) = report {
             if let Some(on_step) = &job.on_step {
-                on_step(spend_of(&report));
+                on_step(spend_of(&report, credits));
             }
             if let Some(on_usage) = &job.on_usage {
                 on_usage(report);
@@ -452,7 +463,7 @@ impl RunExecutor for StoreLoop {
             Some(on_step),
         ) = (&outcome, &job.on_step)
         {
-            on_step(spend_of(usage));
+            on_step(spend_of(usage, credits));
         }
         self.forks.at_boundary(CallBoundary::Returning);
         outcome
@@ -1028,6 +1039,47 @@ impl Rig {
         image
     }
 
+    async fn fork_records(&self, fork: &str) -> Result<Vec<Fork>, String> {
+        let runtime = self.registry.store_runtime().unwrap();
+        let key = broca_module::fork_answer::fork_session(&self.key, fork);
+        let view = runtime
+            .current_view(&key)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("no fork session")?;
+        let records = view
+            .records_from(0)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(records
+            .into_iter()
+            .filter_map(|(_, record)| match record {
+                Record::Fork(record) => Some(record),
+                _ => None,
+            })
+            .collect())
+    }
+
+    async fn wait_for_spends(
+        &self,
+        fork: &str,
+        count: usize,
+    ) -> Vec<broca_module::executor::ForkStepSpend> {
+        broca_test_support::wait_until("the fork's usage updates are durable", || async {
+            let spends: Vec<_> = self
+                .fork_records(fork)
+                .await?
+                .iter()
+                .filter(|record| record.event == ForkEvent::AskUsage)
+                .map(saved_spend)
+                .collect();
+            (spends.len() == count)
+                .then_some(spends)
+                .ok_or_else(|| format!("expected {count} usage updates"))
+        })
+        .await
+    }
+
     fn acquire_fork_lease(
         &self,
         fork: &str,
@@ -1048,6 +1100,11 @@ impl Rig {
             .filter(|segment| segment.session.session.contains(":fork:"))
             .collect()
     }
+}
+
+fn saved_spend(record: &Fork) -> broca_module::executor::ForkStepSpend {
+    let detail = record.detail.as_ref().unwrap();
+    serde_json::from_value(detail["spend"].clone()).unwrap()
 }
 
 fn code(error: &Value) -> &str {
@@ -1561,6 +1618,43 @@ async fn stop_all_omits_a_settled_question_before_its_answer_is_stored() {
     assert_eq!(stopped["runner"]["items"], json!([]));
     assert!(rig.forks.released.lock().unwrap().is_empty());
     assert_eq!(rig.ask(1, &fork, "ask", "question").await.unwrap(), answer);
+}
+
+#[tokio::test]
+async fn a_paid_fork_stopped_before_reporting_usage_stores_no_spend() {
+    let mut rig = Rig::head("fork-paid-no-usage", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    rig.forks.credit_details.lock().unwrap().paid_credits = Some(PaidCredits);
+    let (arrived, _release) = rig.forks.hold_next().await;
+    let held = rig
+        .send_request(1, ask_params(&fork, "one", "side question"))
+        .await;
+    broca_test_support::wait_for("the side question is held", arrived, String::new)
+        .await
+        .unwrap();
+    rig.call(3, "session.stop_all", json!({"request_id": "stop"}))
+        .await
+        .unwrap();
+    let reply = outcome(&rig.reply_to(held).await).unwrap();
+    assert_eq!(
+        reply,
+        json!({"answer":"", "finish":"model_error", "usage":RunUsage::default()})
+    );
+    let records = rig.fork_records(&fork).await.unwrap();
+    assert!(records
+        .iter()
+        .all(|record| record.event != ForkEvent::AskUsage));
+    let terminal = records
+        .iter()
+        .find(|record| record.event == ForkEvent::AskFinished)
+        .unwrap();
+    assert!(terminal
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("spend"))
+        .is_none());
+    assert!(rig.fork_facts().is_empty());
+    assert_eq!(rig.forks.calls().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2171,6 +2265,101 @@ async fn a_disconnected_fork_ask_is_recovered_on_the_next_ask_without_restart() 
 }
 
 #[tokio::test]
+async fn a_paid_fork_exports_its_last_usage_report_and_explicit_provider_false() {
+    let mut rig = Rig::head("fork-paid-reports", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    let credits = PaidCreditDetails {
+        paid_credits: Some(PaidCredits),
+        provider_paid_credits: Some(false),
+    };
+    *rig.forks.credit_details.lock().unwrap() = credits;
+    let first = usage(4, 1, 2);
+    let last = answered("side reply");
+    let ForkCallOutcome::Answered {
+        usage: last_usage, ..
+    } = &last
+    else {
+        unreachable!()
+    };
+    let last_usage = last_usage.clone();
+    *rig.forks.report.lock().unwrap() = Some(first.clone());
+    let (capture_spend, send_spend) = oneshot::channel();
+    let (capture_usage, send_usage) = oneshot::channel();
+    *rig.forks.capture_spend.lock().unwrap() = Some(capture_spend);
+    *rig.forks.capture_usage.lock().unwrap() = Some(capture_usage);
+    let (arrived, release) = rig.forks.hold_next().await;
+    rig.forks.answer(last);
+    let held = rig
+        .send_request(1, ask_params(&fork, "one", "side question"))
+        .await;
+    broca_test_support::wait_for("the side question is held", arrived, String::new)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.wait_for_spends(&fork, 1).await,
+        [spend_of(&first, credits)]
+    );
+    send_spend.await.unwrap()(spend_of(&last_usage, credits));
+    send_usage.await.unwrap()(last_usage.clone());
+    assert_eq!(
+        rig.wait_for_spends(&fork, 2).await,
+        [spend_of(&first, credits), spend_of(&last_usage, credits)]
+    );
+    assert!(
+        rig.fork_facts().is_empty(),
+        "the index waits for the terminal record"
+    );
+
+    release.send(()).unwrap();
+    let frame = rig.reply_to(held).await;
+    let reply = outcome(&frame).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&frame.body).unwrap(),
+        json!({"result":{"answer":"side reply", "finish":"end_turn", "usage":last_usage}})
+    );
+    let records = rig.fork_records(&fork).await.unwrap();
+    let terminal = records
+        .iter()
+        .find(|record| record.event == ForkEvent::AskFinished)
+        .unwrap();
+    assert_eq!(saved_spend(terminal), spend_of(&last_usage, credits));
+
+    let facts = rig.fork_facts();
+    let [fact] = facts.as_slice() else {
+        panic!("{facts:?}")
+    };
+    let admission = broca_module::executor::fork_admission_id(&fork, "one", 1);
+    assert_eq!(fact.run_id.0, admission);
+    assert_eq!(fact.admission_id, None);
+    assert!(!fact.usage_in_attempts);
+    assert_eq!(
+        (fact.usage.input_tokens, fact.usage.output_tokens),
+        (Some(17), Some(11))
+    );
+    assert_eq!(
+        (fact.paid_credits, fact.provider_paid_credits),
+        (Some(PaidCredits), Some(false))
+    );
+
+    let dir = rig.dir.clone();
+    rig.owns_dir = false;
+    rig.serve.abort();
+    assert!((&mut rig.serve).await.unwrap_err().is_cancelled());
+    drop(rig);
+    let mut restarted = Rig::open(dir, vec![], Arc::default(), true).await;
+    restarted.bind(1, asker()).await;
+    assert_eq!(
+        restarted
+            .ask(1, &fork, "one", "side question")
+            .await
+            .unwrap(),
+        reply
+    );
+    assert_eq!(restarted.fork_facts(), facts);
+    assert!(restarted.forks.calls().is_empty());
+}
+
+#[tokio::test]
 async fn an_ask_cut_by_a_crash_is_stored_as_a_model_error_with_its_usage_and_released() {
     let mut rig = Rig::head("crash", vec![text_step("a", "head reply")]).await;
     let fork = rig.prepare(1).await.unwrap();
@@ -2180,7 +2369,30 @@ async fn an_ask_cut_by_a_crash_is_stored_as_a_model_error_with_its_usage_and_rel
         .await
         .unwrap();
     *rig.forks.report.lock().unwrap() = Some(usage(9, 1, 0));
+    let credits = PaidCreditDetails {
+        paid_credits: Some(PaidCredits),
+        provider_paid_credits: Some(false),
+    };
+    *rig.forks.credit_details.lock().unwrap() = credits;
     let image = rig.cut_ask(&fork, "crash-image").await;
+    let cut = broca_module::executor::fork_admission_id(&fork, "cut", 1);
+    let records = rig.fork_records(&fork).await.unwrap();
+    let cut_records: Vec<_> = records
+        .iter()
+        .filter(|record| record.ask_id.as_deref() == Some("cut"))
+        .collect();
+    assert_eq!(
+        cut_records
+            .iter()
+            .map(|record| &record.event)
+            .collect::<Vec<_>>(),
+        [&ForkEvent::AskStarted, &ForkEvent::AskUsage]
+    );
+    assert_eq!(
+        saved_spend(cut_records[1]),
+        spend_of(&usage(9, 1, 0), credits)
+    );
+    assert!(rig.fork_facts().iter().all(|fact| fact.run_id.0 != cut));
 
     let forks = Arc::new(ForkScript::default());
     let mut restarted = Rig::open(image, vec![], Arc::clone(&forks), true).await;
@@ -2212,6 +2424,10 @@ async fn an_ask_cut_by_a_crash_is_stored_as_a_model_error_with_its_usage_and_rel
             .unwrap(),
         recovered
     );
+    assert!(
+        forks.calls().is_empty(),
+        "recovery must not make another send"
+    );
     forks.answer(answered("after recovery"));
     restarted
         .ask(1, &fork, "after", "after restart")
@@ -2225,7 +2441,6 @@ async fn an_ask_cut_by_a_crash_is_stored_as_a_model_error_with_its_usage_and_rel
     assert_eq!(forks.released.lock().unwrap().len(), 1, "released once");
     // The cut attempt's spend reached the usage export on recovery, with the usage it had
     // reported, once.
-    let cut = broca_module::executor::fork_admission_id(&fork, "cut", 1);
     let facts: Vec<_> = restarted
         .fork_facts()
         .into_iter()
@@ -2233,6 +2448,10 @@ async fn an_ask_cut_by_a_crash_is_stored_as_a_model_error_with_its_usage_and_rel
         .collect();
     assert_eq!(facts.len(), 1, "{facts:?}");
     assert_eq!(facts[0].usage.input_tokens, Some(9));
+    assert_eq!(facts[0].usage.output_tokens, Some(0));
+    assert_eq!(facts[0].paid_credits, Some(PaidCredits));
+    assert_eq!(facts[0].provider_paid_credits, Some(false));
+    assert_eq!(facts[0].admission_id, None);
 }
 
 /// A caller rarely uses a fork again after a restart cut its question off. The next retention pass

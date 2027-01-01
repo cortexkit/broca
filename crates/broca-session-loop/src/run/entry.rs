@@ -145,7 +145,7 @@ pub(super) async fn admit<W: Writer>(
         imported_ids: None,
         render_identity,
         model_follow: model_follow(writer, admission).map(Box::new),
-        refuse_spend_limit: None,
+        refuse_spend_limit: admission.send.refuse_spend_limit.then_some(true),
         named_speaker: broca_session_store::record::marks_name_speaker(message_marks.as_ref()),
         kept_notice: broca_session_store::record::marks_kept_notice(message_marks.as_ref()),
         message_marks,
@@ -291,6 +291,7 @@ pub(super) struct StartFacts<'a> {
     pub(super) checkpoint: u64,
     pub(super) abandoned_routing_admission: Option<&'a str>,
     pub(super) spend_budget: Option<&'a crate::spend_limit::RunBudget>,
+    pub(super) prepaid_continue: bool,
 }
 
 impl StartFacts<'_> {
@@ -307,6 +308,9 @@ impl StartFacts<'_> {
         }
         if let Some(id) = self.abandoned_routing_admission {
             record.insert("abandoned_routing_admission".into(), json!(id));
+        }
+        if self.prepaid_continue {
+            record.insert("prepaid_continue".into(), Value::Bool(true));
         }
         Ok(record)
     }
@@ -358,7 +362,7 @@ where
     refuse_first_protocol_compaction(writer)?;
     refuse_unbuilt(&admission)?;
     // A session on the current compaction contract stays on it, and a new run on it freezes the
-    // plan version broca records (`conditions::RECORDED_PLAN_VERSION`). A session that ran outside
+    // plan version broca records today. A session that ran outside
     // it moves onto it at the first run whose plan names a compaction provider: that run enrolls
     // it (see `crate::enroll`).
     let mut admission = admission;
@@ -510,6 +514,16 @@ where
             spend_budget: seams
                 .account_continue
                 .and_then(|accounts| accounts.spend_budget()),
+            prepaid_continue: starts_at.is_none()
+                && seams.account_continue.is_some_and(|accounts| {
+                    accounts.paid_key_enabled()
+                        && attempt::prepaid::initial_permission(
+                            accounts.initial_auth(),
+                            run_selection(seams, &admission),
+                            &admission.run_id,
+                            admission.route_decision_id.as_deref(),
+                        )
+                }),
         },
         enrolled,
         starting,

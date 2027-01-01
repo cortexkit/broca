@@ -1050,6 +1050,7 @@ struct EpisodeJob<'a> {
     send_disabled_tools: bool,
     /// The queued send's model is a checked choice, not a fallback candidate.
     selected_turn: bool,
+    queued: bool,
 }
 
 /// What a run's admission reads from the session's history.
@@ -1090,6 +1091,7 @@ struct EpisodeAdmission {
     /// Routing refused the caller's decision; the run pauses on it without a model call.
     routing_decision_error: Option<ProviderError>,
     spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
+    spend_declined_at_admission: Option<broca_protocol::SpendDeclined>,
     /// The request routing refused at that spending limit, for the pause to keep.
     routing_admission: Option<Box<broca_session_store::record::RoutingAdmission>>,
     resolved: broca_catalog::live::ProviderResolution,
@@ -1348,563 +1350,23 @@ impl broca_session_loop::AccountReports for StoreAccountReports {
             reporter.moved(seq, selection);
         }
     }
-}
 
-/// What a run that moved reports at its end in place of what it was admitted with: the
-/// credential it sends on now and the token version and refresher the vault served for it.
-struct MovedCredential {
-    selection: broca_core::AuthSelection,
-    record_version: Option<u64>,
-    in_run_refresh: Option<InRunRefresh>,
-}
-
-/// A store run's moves to another account at a quota wall (see
-/// `broca_session_loop::account_move`). It asks routing with `mode: "continue"`, and admits
-/// the offered account the way a resume of the run on that account would be admitted: the
-/// offered credential read from the vault and checked to belong to the offered account, and
-/// a provider built from the run's recorded render config, with the Claude Code persona, when
-/// the config has one, refrozen for the new account.
-struct AccountMoves<'a> {
-    payer: payer_client::RunPayer,
-    executor: &'a LiveLoopExecutor,
-    req: &'a broca_core::RunRequest,
-    clock: Option<&'a broca_core::Clock>,
-    /// The media renderer the run's provider was given, which the new provider needs too.
-    media: Option<Arc<broca_module::store_media::LazyRenderer>>,
-    /// The end of each question's budget, by the refused attempt's seq and how often the step
-    /// waited for a saved reset there. A question repeated because its offer lapsed shares the
-    /// first one's budget; one asked after a wait has its own.
-    deadlines: std::sync::Mutex<HashMap<(u64, u32), tokio::time::Instant>>,
-    /// The credentials of moves prepared but not yet durable, and of the newest durable one.
-    prepared: std::sync::Mutex<Vec<MovedCredential>>,
-    adopted: std::sync::Mutex<Option<MovedCredential>>,
-    recheck_sign_in: bool,
-    probe_only: bool,
-    probe_goes_on: bool,
-    spend_budget: Option<&'a broca_session_loop::spend_limit::RunBudget>,
-    spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
-    routing_admission: Option<Box<broca_session_store::record::RoutingAdmission>>,
-    recheck_spend_limit: bool,
-    lowered_output_on_resume: bool,
-    lowered_window_on_resume: Option<u64>,
-    sent: Option<Arc<std::sync::Mutex<SentCredentials>>>,
-}
-
-impl<'a> AccountMoves<'a> {
-    fn new(
-        executor: &'a LiveLoopExecutor,
-        req: &'a broca_core::RunRequest,
-        clock: Option<&'a broca_core::Clock>,
-        media: Option<Arc<broca_module::store_media::LazyRenderer>>,
-    ) -> Self {
-        Self {
-            executor,
-            payer: Default::default(),
-            req,
-            clock,
-            media,
-            deadlines: Default::default(),
-            prepared: Default::default(),
-            adopted: Default::default(),
-            recheck_sign_in: true,
-            probe_only: false,
-            probe_goes_on: false,
-            spend_budget: None,
-            spend_at_admission: None,
-            routing_admission: None,
-            recheck_spend_limit: false,
-            lowered_output_on_resume: false,
-            lowered_window_on_resume: None,
-            sent: None,
-        }
-    }
-
-    /// The credential of the run's newest durable move, if it moved.
-    fn moved(&self) -> Option<MovedCredential> {
-        self.adopted.lock().unwrap().take()
-    }
-
-    /// Routing's answer at `wall`, read as the loop acts on it, and the offer if there is
-    /// one to admit.
-    async fn offer(
+    fn prepaid_attempt_recorded(
         &self,
-        wall: &broca_session_loop::account_move::Wall<'_>,
-    ) -> Result<
-        cortexkit_role_routing::account_continue::ContinueOffer,
-        broca_session_loop::account_move::Answer<Box<dyn broca_core::provider::Provider>>,
-    > {
-        use broca_module_serve::account_routing::{ContinueOutcome, CONTINUE_BUDGET};
-        use broca_session_loop::account_move::Answer;
-        use cortexkit_role_routing::account_continue::ContinueAnswer;
-        let Some(routing) = self.executor.routing.as_ref() else {
-            return Err(Answer::Ignored);
-        };
-        let Some(mut request) = broca_module_serve::account_routing::continue_request(wall) else {
-            tracing::warn!(
-                target: "accounts",
-                run_id = wall.run_id,
-                "the run's selection lacks the admission, conversation key or decision \
-                 routing knows it by, or no fresh selection id could be made; continuation was not sent"
-            );
-            return Err(Answer::Ignored);
-        };
-        if self.recheck_spend_limit {
-            // Routing replays an answer for an existing selection id. Each timer tick is a
-            // new question; the routing client's transport retries still use this same id.
-            let Ok(id) = broca_core::attempt_id::mint_attempt_id() else {
-                return Err(Answer::Ignored);
-            };
-            request.selection_id = id.as_str().to_owned();
-        }
-        if let Some(error) = self.executor.frozen_list_refusal(wall.run_config).await {
-            // Looking whether a sign-in is back sends nothing, so it leaves the run paused. An
-            // approval that a run waits for can't bring its list back.
-            let waits_on = self.recheck_sign_in
-                || (self.recheck_spend_limit && list_check::is_momentary(&error));
-            return Err(match waits_on {
-                true => Answer::Ignored,
-                false => Answer::End(Box::new(error)),
-            });
-        }
-        let deadline = *self
-            .deadlines
-            .lock()
-            .unwrap()
-            .entry((wall.attempt_seq, wall.waited))
-            .or_insert_with(|| tokio::time::Instant::now() + CONTINUE_BUDGET);
-        let routing = routing.for_session(
-            &self.executor.plane,
-            &self.req.session,
-            self.req.scope.as_ref(),
-        );
-        let outcome = routing.account_continue_if_served(&request, deadline).await;
-        if wall.limit_window == "signed_out"
-            && !matches!(
-                &outcome,
-                ContinueOutcome::NotAsked | ContinueOutcome::NotDeclared
-            )
-        {
-            tracing::info!(target: "accounts", run_id = wall.run_id, "routing sign-in continuation exchange completed");
-        }
-        let answer = match outcome {
-            ContinueOutcome::Answered(answer) => answer,
-            ContinueOutcome::NotDeclared | ContinueOutcome::NotAsked => {
-                return Err(Answer::Ignored)
-            }
-            ContinueOutcome::CatalogWithdrawn => {
-                return Err(Answer::End(Box::new(next_request_withdrawn(None))))
-            }
-            outcome => {
-                tracing::warn!(
-                    target: "accounts",
-                    run_id = wall.run_id,
-                    session = %self.req.session.session,
-                    credential_id = wall.credential_id,
-                    head_turn = wall.head_turn,
-                    ?outcome,
-                    limit_window = wall.limit_window,
-                    "routing gave no answer to the run's account-continuation request"
-                );
-                return Err(Answer::Stay(None));
-            }
-        };
-        // Routing's answer travels on the run's error, which only the caller reads; the log
-        // keeps it beside the run for an operator.
-        match answer {
-            ContinueAnswer::Offer(offer) => Ok(offer),
-            ContinueAnswer::Hold(hold) => {
-                let ask_again = saved_reset::hold_asks_again_at(&hold);
-                let spend_limit = if hold.routing_code == SPEND_LIMIT_REACHED {
-                    match serde_json::from_value::<Box<broca_protocol::SpendLimitReached>>(
-                        hold.detail,
-                    ) {
-                        Ok(mut detail) => {
-                            // This answer also goes into the provider error, outside the pause.
-                            detail.causes = None;
-                            Some(detail)
-                        }
-                        Err(error) => {
-                            tracing::warn!(target: "accounts", %error, "routing returned invalid spend-limit evidence for a continuation hold");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                tracing::info!(
-                    target: "accounts",
-                    run_id = wall.run_id,
-                    session = %self.req.session.session,
-                    credential_id = wall.credential_id,
-                    head_turn = wall.head_turn,
-                    routing_code = %hold.routing_code,
-                    until_ms = ?hold.until_ms,
-                    spend_limit = spend_limit.is_some(),
-                    limit_window = wall.limit_window,
-                    "routing held the run's account-continuation request"
-                );
-                let answer = broca_protocol::error::AccountContinueAnswer {
-                    routing_code: hold.routing_code,
-                    until_ms: hold.until_ms,
-                    reason: None,
-                    spend_limit,
-                };
-                Err(saved_reset::hold(answer, ask_again))
-            }
-            ContinueAnswer::Refuse(refusal) => {
-                tracing::warn!(
-                    target: "accounts",
-                    run_id = wall.run_id,
-                    session = %self.req.session.session,
-                    credential_id = wall.credential_id,
-                    head_turn = wall.head_turn,
-                    routing_code = %refusal.routing_code,
-                    limit_window = wall.limit_window,
-                    "routing refused the run's account-continuation request"
-                );
-                Err(saved_reset::refusal(refusal, self.spend_budget))
-            }
-            other => {
-                tracing::warn!(
-                    target: "accounts",
-                    run_id = wall.run_id,
-                    answer = ?other,
-                    "routing answered the run's account-continuation request with nothing \
-                     broca can act on"
-                );
-                Err(Answer::Ignored)
-            }
-        }
-    }
-
-    /// The run's recorded config with the offered account in place of the walled one: the
-    /// selection names the offered credential and account under the offer's decision, and a
-    /// Claude Code persona, which the request body carries, is refrozen for that account.
-    /// The persona keeps its version, session id, pinned `cc_version` suffix and prompt
-    /// ordinal; its device id and account id are the new account's, and its prompt id is
-    /// new, as a fresh run on that account would freeze them.
-    fn moved_config(
-        &self,
-        wall: &broca_session_loop::account_move::Wall<'_>,
-        offer: &cortexkit_role_routing::account_continue::ContinueOffer,
-        decision: &broca_core::AccountDecision,
-    ) -> Result<broca_records::record::RunConfig, String> {
-        let mut config = wall.run_config.clone();
-        if wall.routed_limits {
-            routed_limits::bound_moved(&mut config, offer.limits.as_deref())?;
-        }
-        config.auth_selection = Some(broca_core::AuthSelection {
-            credential_id: offer.credential_id.clone(),
-            account_ref: Some(offer.account.clone()),
-            resolved_credential_id: Some(offer.credential_id.clone()),
-            vault_request: None,
-            account_decision: Some(decision.clone()),
-            auth_method: wall.selection.auth_method.clone(),
-            billing_vault_facts: None,
-        });
-        let recorded = config
-            .frozen_render_config
-            .get("claude_code_persona")
-            .filter(|persona| !persona.is_null())
-            .cloned();
-        if let Some(recorded) = recorded {
-            let persona: broca_provider::wire::ClaudeCodePersona = serde_json::from_value(recorded)
-                .map_err(|error| format!("the recorded persona doesn't decode: {error}"))?;
-            let install_id = self
-                .executor
-                .claude_code_install_id
-                .as_deref()
-                .ok_or("no installation id to derive the new account's persona from")?;
-            let persona = broca_module_serve::claude_code_identity::moved_persona(
-                &persona,
-                install_id,
-                Some(&offer.account),
-                &offer.credential_id,
-                &self.req.session,
-            )
-            .map_err(|error| format!("the new account's persona: {error}"))?;
-            refreeze_persona(
-                &mut config.frozen_render_config,
-                serde_json::to_value(&persona)
-                    .map_err(|error| format!("the new account's persona: {error}"))?,
-            );
-        }
-        Ok(config)
+        event_id: &str,
+        seq: u64,
+        attempt: &broca_protocol::ModelAttempt,
+        selection: Option<&broca_core::AuthSelection>,
+    ) {
+        // The continuation reports this attempt under its own durable id, not at RunEnd.
+        let mut attempt = attempt.clone();
+        attempt.account_observation.empty_balance_proof = None;
+        self.attempt_recorded_on(event_id, seq, &attempt, selection);
     }
 }
 
-#[async_trait]
-impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provider::Provider>>
-    for AccountMoves<'_>
-{
-    fn payer_fence(&self) -> Option<&broca_session_loop::payer_fence::PayerFence> {
-        self.payer.fence()
-    }
-    async fn ask(
-        &self,
-        wall: &broca_session_loop::account_move::Wall<'_>,
-    ) -> broca_session_loop::account_move::Answer<Box<dyn broca_core::provider::Provider>> {
-        use broca_session_loop::account_move::{Answer, Move};
-        if let Some(error) = self.payer.fence().and_then(|fence| fence.check().err()) {
-            return Answer::End(Box::new(error.provider_error()));
-        }
-        let offer = match self.offer(wall).await {
-            Ok(offer) => offer,
-            Err(answer) => return answer,
-        };
-        let refuse = |reason: &str| {
-            tracing::warn!(
-                target: "accounts",
-                run_id = wall.run_id,
-                step_id = wall.step_id,
-                offered = %offer.account,
-                limit_window = wall.limit_window,
-                reason = %reason,
-                "routing offered an account for continuation, and the run does not take it",
-            );
-            Answer::Ignored
-        };
-        // The loop checks the reservation just before it writes the move, and asks again
-        // once if it lapsed.
-        let method = wall
-            .selection
-            .auth_method
-            .as_deref()
-            .and_then(AuthMethod::from_token)
-            .or_else(|| {
-                broca_module_serve::auth_routing::CredentialId::parse(&wall.selection.credential_id)
-                    .map(|id| id.method)
-            });
-        let (Some(method), Some(previous)) = (method, wall.selection.account_decision.as_ref())
-        else {
-            return refuse("the run's credential names no auth method");
-        };
-        if wall.excludes(|account| routed_account_matches(method, account, &offer.account)) {
-            return refuse("the step can't go back to the offered account, which refused it");
-        }
-        let Some(vault) = self.executor.vault.as_ref() else {
-            return refuse("the offered credential's vault metadata is unavailable");
-        };
-        // Credential ids encode <method>:<provider>:<label>; changing a row's type is an
-        // operator edit bounded by the listing refresh, not ordinary token renewal.
-        // Use the last-known listing while its normal background refresh runs; refuse
-        // without a listing or compatible row. Provider-unmapped API keys cannot move.
-        let Some(listing) = latest_listing(Arc::clone(vault)).await else {
-            return refuse("the offered credential's vault metadata is unavailable");
-        };
-        let provider = wall.run_config.model.provider_module_id.as_str();
-        if !listing.credentials.iter().any(|row| {
-            row.id == offer.credential_id
-                && row.auth_method.as_deref() == Some(method.as_token())
-                && row.provider_ids.iter().any(|id| id == provider)
-        }) {
-            return refuse(
-                "the offered credential's provider or auth method does not match the run",
-            );
-        }
-        let decision = broca_module_serve::account_routing::routed_decision(
-            &broca_core::AccountDecision {
-                decision_id: Some(offer.decision_id.clone()),
-                ..previous.clone()
-            },
-            &offer.account,
-            &offer.credential_id,
-        );
-        let config = match self.moved_config(wall, &offer, &decision) {
-            Ok(config) => config,
-            Err(error) => return refuse(&error),
-        };
-        let context_limit = config
-            .context_limit
-            .filter(|limit| Some(*limit) != wall.run_config.context_limit);
-        let choice = AccountChoice::Routed {
-            account_id: offer.account.clone(),
-            credential_id: offer.credential_id.clone(),
-            method,
-            decision,
-            // The listing digest of the run's first choice isn't kept; routing names the
-            // offer by its decision instead.
-            view_digest: String::new(),
-            service_tier_chosen: None,
-            budget_hold: None,
-            limits: None,
-        };
-        let history = EpisodeHistory {
-            prior_folded_run: None,
-            first_step: None,
-            prior_run: Some(PriorRunView {
-                run_id: self.req.run_id.clone(),
-                config: config.clone(),
-                idle: false,
-                moved: true,
-                records_account_change: false,
-                routed_limits: wall.routed_limits,
-            }),
-            last_config: Some(&config),
-            head_seq: 0,
-            persona: PersonaHistory {
-                first_user: None,
-                first_user_sealed: false,
-                human_prompts: 0,
-            },
-        };
-        // A fresh run's admission moved the send's model out of its request, so the move
-        // re-admits the run with the model its config froze.
-        let req = broca_core::RunRequest {
-            model: wall.run_config.model.clone(),
-            ..self.req.clone()
-        };
-        let queued_service_tier = None;
-        let admitted = self
-            .executor
-            .admit_episode(
-                EpisodeJob {
-                    payer: &self.payer,
-                    model_list: &Default::default(),
-                    req: &req,
-                    kind: RunKind::FreshOrResume,
-                    // The offer authorizes this account; the fresh send's auth hints
-                    // are admission-only, not a new pin on this resumed episode.
-                    auth: &None,
-                    conversation_key: &None,
-                    queued_service_tier: &queued_service_tier,
-                    media_profile: &None,
-                    compaction_media_limits: false,
-                    clock: self.clock,
-                    // Only a run in the session store moves.
-                    continue_offer: Some(&choice),
-                    // The offer is the account: the moved config already names it, so
-                    // the resume rule that would ask routing again doesn't apply.
-                    routing_serves_continuation: false,
-                    probe_sign_in: false,
-                    spend_budget: None,
-                    recheck_spend_admission: false,
-                    saved_admission: None,
-                    moved_here: false,
-                    send_disabled_tools: false,
-                    selected_turn: false,
-                },
-                &history,
-            )
-            .await;
-        // The vault refusing the credential, or serving it for another account than the
-        // offer names, ends here: nothing is sent on an account routing didn't offer.
-        let admitted = match admitted {
-            Ok(admitted) => admitted,
-            Err(error) => return refuse(&format!("its credential wasn't admitted: {error}")),
-        };
-        let selection = match admitted.resolution.selection.clone() {
-            Some(selection)
-                if !admitted.fresh_episode
-                    && admitted.resolution.pause.is_none()
-                    && admitted.routing_decision_error.is_none()
-                    && selection.account_ref.as_deref().is_some_and(|account| {
-                        routed_account_matches(method, account, &offer.account)
-                    }) =>
-            {
-                selection
-            }
-            _ => return refuse("its credential isn't usable for the offered account"),
-        };
-        if selection.account_ref.as_deref().is_some_and(|served| {
-            wall.excludes(|account| routed_account_matches(method, account, served))
-        }) {
-            return refuse("the step can't go back to the served account, which refused it");
-        }
-        let provider = admitted.resolved.provider;
-        provider.set_chatgpt_https_policy(broca_module_serve::transport_config::default_policy());
-        if let Some(media) = &self.media {
-            provider.set_media_request_renderer(media.renderer());
-        }
-        let blob = provider.render_config_blob();
-        let renderer_version = provider.renderer_version();
-        let render = (blob != wall.run_config.frozen_render_config
-            || renderer_version != wall.run_config.renderer_version)
-            .then_some((renderer_version, blob));
-        self.prepared.lock().unwrap().push(MovedCredential {
-            selection: selection.clone(),
-            record_version: admitted.resolution.record_version,
-            in_run_refresh: admitted.resolution.in_run_refresh,
-        });
-        Answer::Move(Box::new(Move {
-            selection,
-            account: offer.account,
-            valid_until_ms: offer.valid_until_ms,
-            render,
-            context_limit,
-            provider,
-        }))
-    }
-
-    fn adopted(&self, selection: &broca_core::AuthSelection) {
-        let mut prepared = self.prepared.lock().unwrap();
-        if let Some(position) = prepared
-            .iter()
-            .position(|moved| moved.selection == *selection)
-        {
-            let moved = prepared.swap_remove(position);
-            if let Some(sent) = &self.sent {
-                sent.lock()
-                    .unwrap()
-                    .prepared(Some(selection), moved.record_version);
-            }
-            *self.adopted.lock().unwrap() = Some(moved);
-        }
-        prepared.clear();
-    }
-
-    fn recheck_sign_in(&self) -> bool {
-        self.recheck_sign_in
-    }
-
-    fn lowered_output_on_resume(&self) -> bool {
-        self.lowered_output_on_resume
-    }
-
-    fn lowered_window_on_resume(&self) -> Option<u64> {
-        self.lowered_window_on_resume
-    }
-    fn probe_only(&self) -> bool {
-        self.probe_only
-    }
-    fn probe_goes_on(&self) -> bool {
-        self.probe_goes_on
-    }
-    fn clock(&self) -> Option<&broca_core::Clock> {
-        self.clock
-    }
-    fn spend_budget(&self) -> Option<&broca_session_loop::spend_limit::RunBudget> {
-        self.spend_budget
-    }
-    fn before_attempt(
-        &self,
-        sending: &broca_session_loop::account_move::Sending<'_>,
-    ) -> Option<Arc<dyn broca_core::provider::BeforeAttempt>> {
-        broca_module_serve::frozen_tier::before_attempt(sending)
-    }
-    fn spend_at_admission(&self) -> Option<&broca_session_store::record::SpendLimitPause> {
-        self.spend_at_admission.as_deref()
-    }
-    fn refused_admission(&self) -> Option<&broca_session_store::record::RoutingAdmission> {
-        self.routing_admission.as_deref()
-    }
-    fn recheck_spend_limit(&self) -> bool {
-        self.recheck_spend_limit
-    }
-
-    async fn missing_login(&self, selection: &broca_core::AuthSelection) -> Option<String> {
-        let vault = self.executor.vault.as_ref()?;
-        let id = selection.resolved_credential_id.as_deref().or_else(|| {
-            selection
-                .auth_method
-                .as_ref()
-                .map(|_| selection.credential_id.as_str())
-        })?;
-        vault_login_is_missing(vault, id)
-            .await
-            .then(|| id.to_owned())
-    }
-}
+mod account_moves;
+use account_moves::AccountMoves;
 
 fn context_limit_for_episode(
     fresh_episode: bool,
@@ -2125,6 +1587,8 @@ pub struct LiveLoopExecutor {
     send_list: Option<Arc<SendList>>,
     #[cfg(test)]
     store_admission_hold: Option<StoreAdmissionHold>,
+    #[cfg(all(test, feature = "test-clock"))]
+    admitted_test_provider: std::sync::Mutex<Option<Box<dyn broca_core::Provider>>>,
     /// The same clock the retention sweep uses for time-dependent decisions.
     clock: broca_core::clock::Clock,
     /// An optional provider base_url override (the aimock / openai-compatible path).
@@ -2204,6 +1668,8 @@ impl LiveLoopExecutor {
             send_list: None,
             #[cfg(test)]
             store_admission_hold: None,
+            #[cfg(all(test, feature = "test-clock"))]
+            admitted_test_provider: Default::default(),
             clock: broca_core::clock::Clock::default(),
             provider_base_url,
             provider_overrides: Default::default(),
@@ -2530,39 +1996,18 @@ impl LiveLoopExecutor {
             chosen => resumed_choice(chosen, &mut resume_asks, &job.req.run_id),
         };
         let mut spend_at_admission = None;
+        let mut spend_declined_at_admission = None;
         let mut refused_at_spend_limit = None;
         let mut account_choice = match chosen {
             Ok(choice) => choice,
             Err(RunError::AccountSelectionRefused(refusal))
                 if job.spend_budget.is_some() && refusal.routing_code == SPEND_LIMIT_REACHED =>
             {
-                use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
-                if let Some(detail) = refusal
-                    .routing_detail
-                    .as_deref()
-                    .and_then(|detail| serde_json::from_value(detail.clone()).ok())
-                {
-                    spend_at_admission = Some(Box::new(SpendLimitPause {
-                        detail,
-                        request_id: broca_module_serve::account_routing::admission_id(
-                            &job.req.run_id.0,
-                        ),
-                        question: SpendLimitQuestion::RoutingAdmission,
-                    }));
-                    // Rechecks use the original pause. Never create a new admission pause
-                    // without the exact request that routing saw.
-                    if !job.recheck_spend_admission {
-                        let Some(request) = refused_request else {
-                            return Err(RunError::AccountSelectionRefused(refusal));
-                        };
-                        refused_at_spend_limit =
-                            Some(refused_admission::Refused::new(request, refusal));
-                    }
-                } else if job.saved_admission.is_none() {
-                    // A replay can wait on its saved pause. A new admission cannot
-                    // create a pause without a valid limit, so return the refusal.
-                    return Err(RunError::AccountSelectionRefused(refusal));
-                }
+                let answer =
+                    refused_admission::spend(&job, fresh_episode, refused_request, refusal)?;
+                spend_at_admission = answer.pause;
+                spend_declined_at_admission = answer.end;
+                refused_at_spend_limit = answer.refused;
                 AccountChoice::NotApplicable
             }
             Err(RunError::AccountSelectionRefused(refusal))
@@ -2621,6 +2066,7 @@ impl LiveLoopExecutor {
                 .and_then(|selection| selection.account_decision.clone())
         };
         let mut still_waiting_admission = spend_at_admission.is_some()
+            || spend_declined_at_admission.is_some()
             || (job.recheck_spend_admission
                 && !matches!(account_choice, AccountChoice::Routed { .. }));
         let mut resolution = if routing_decision_error.is_some() || still_waiting_admission {
@@ -3217,6 +2663,7 @@ impl LiveLoopExecutor {
         );
         Ok(EpisodeAdmission {
             spend_at_admission,
+            spend_declined_at_admission,
             routing_admission,
             fresh_episode,
             episode_context_management,
@@ -3481,10 +2928,11 @@ impl LiveLoopExecutor {
         // Whether a moved run's resume may ask routing for its account: only when routing
         // serves continuation (see `resume_asks_routing`). Routing's description is read only
         // for such a resume, so no other run waits on it.
-        let routing_serves_continuation = stored
-            .prior_run
-            .as_ref()
-            .is_some_and(|prior| prior.moved && prior.records_account_change && !prior.idle)
+        let routing_serves_continuation = !account_moves::keeps_paid_selection(writer)
+            && stored
+                .prior_run
+                .as_ref()
+                .is_some_and(|prior| prior.moved && prior.records_account_change && !prior.idle)
             && timing
                 .measure(
                     "routing_capabilities",
@@ -3612,6 +3060,13 @@ impl LiveLoopExecutor {
                         .submission_id
                         .as_ref()
                         .is_some_and(|id| writer.operations().is_pending_selected_turn(&id.0)),
+                    queued: req.submission_id.as_ref().is_some_and(|id| {
+                        writer
+                            .operations()
+                            .queue
+                            .iter()
+                            .any(|send| send.submission_id == id.0)
+                    }),
                 },
                 &history,
             ),
@@ -3641,6 +3096,7 @@ impl LiveLoopExecutor {
             account_choice,
             routing_decision_error,
             spend_at_admission,
+            spend_declined_at_admission,
             routing_admission,
             resolved,
             context_limit,
@@ -3651,11 +3107,14 @@ impl LiveLoopExecutor {
             served_provider,
         } = admitted;
         if returning_to_model
+            && spend_declined_at_admission.is_none()
             && (!matches!(account_choice, AccountChoice::Routed { .. })
                 || resolution.selection.is_none())
         {
             return Err(StoreRunError::Loop(broca_session_loop::LoopError::Held));
         }
+        #[cfg(all(test, feature = "test-clock"))]
+        let resolved = tests::use_admitted_test_provider(self, resolved);
         if fresh_episode != (mode == StoreRunMode::Fresh) {
             return Err(StoreRunError::Admission(RunError::Config(format!(
                 "the store actor asked for a {mode:?} run, but the session's latest run says \
@@ -3723,7 +3182,7 @@ impl LiveLoopExecutor {
             )
             .map_err(StoreRunError::Admission)?;
         }
-        if returning_to_model {
+        if returning_to_model && spend_declined_at_admission.is_none() {
             let selection = resolution
                 .selection
                 .as_ref()
@@ -3748,6 +3207,7 @@ impl LiveLoopExecutor {
                 .map_err(|error| StoreRunError::Admission(RunError::Config(error.to_string())))?;
             answer.push(broca_session_store::record::Record::AuthRefrozen(
                 broca_session_store::record::AuthRefrozen {
+                    replaces: None,
                     run_id: req.run_id.0.clone(),
                     ts_ms: Some(now()),
                     auth_selection,
@@ -3826,8 +3286,10 @@ impl LiveLoopExecutor {
         moves.lowered_window_on_resume = lowered_window_on_resume;
         moves.spend_budget = spend_budget.as_deref();
         moves.spend_at_admission = spend_at_admission;
+        moves.spend_declined_at_admission = spend_declined_at_admission;
         moves.routing_admission = routing_admission;
         moves.sent = Some(sent.clone());
+        moves.set_initial_auth(auth.as_ref(), fresh_episode);
         let mut seams = store_seams(
             &resolved.provider,
             tools,
@@ -4844,6 +4306,7 @@ impl RunExecutor for LiveLoopExecutor {
         .map_err(WarmError::Unavailable)?;
         let reservation =
             warm_budget::reserve(self.spend_budget.as_ref(), &job, family, &resolution).await?;
+        warm_budget::mark_sent(reservation.as_ref());
         let sent = broca_module::executor::send_warm_with_hook(
             provider.as_ref(),
             job.base,

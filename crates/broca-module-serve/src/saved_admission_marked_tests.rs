@@ -380,6 +380,7 @@ async fn marked_replay_requires_wire_mode_and_a_real_move_for_another_decision()
     let run_id = rig.run_id.clone();
     let refreeze = |credential| {
         Record::AuthRefrozen(AuthRefrozen {
+            replaces: None,
             run_id: run_id.clone(),
             ts_ms: Some(NOW),
             auth_selection: chosen_auth(id, credential),

@@ -1,0 +1,48 @@
+== the answers
+[
+    "active",
+    "Accepted { run_in_progress: false, applies_from_next_run: false, model_from: None }",
+    "active",
+    "active",
+    "Accepted { run_in_progress: false, applies_from_next_run: false, model_from: None }",
+    "Ok(Object {\"pending_generation\": Number(2)})",
+    "active",
+]
+== the baselines
+sha256:c80e3cc53f7018ef378ed0bb278440153f35d5a42200e8945bcf42ac886282ad (5630 bytes)
+== the runs
+[
+    (
+        "r1",
+        Some(
+            "plan-1",
+        ),
+        "m",
+    ),
+    (
+        "r2",
+        Some(
+            "plan-1",
+        ),
+        "m",
+    ),
+    (
+        "r3",
+        Some(
+            "plan-2",
+        ),
+        "m2",
+    ),
+    (
+        "r4",
+        Some(
+            "plan-1",
+        ),
+        "m",
+    ),
+]
+== the refreshes applied
+[
+    1,
+    2,
+]

@@ -27,9 +27,13 @@ impl RunExecutor for InspectCloseOut {
 #[tokio::test]
 async fn marked_close_out_leaves_media_keep_warm_and_step_exports_alone() {
     let (rig, mut actor, mut start) = ordinary_start(Cipher::None).await;
-    start.refuse_spend_limit = Some(true);
+    paid_start(&mut start);
     start.keep_warm = Some(json!("tool_waits"));
-    append(&mut actor, &[Record::RunStart(start), step_start()]).await;
+    append(
+        &mut actor,
+        &[Record::RunStart(start), step_start(), refusal()],
+    )
+    .await;
 
     let executor = Arc::new(InspectCloseOut {
         runner: rig.executor.clone(),

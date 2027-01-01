@@ -4,6 +4,8 @@
 //! HMAC-authenticate as a client to subc, HELLO-register the manifest, then serve the
 //! frame loop (route.bind → ack, session.*/run.* route requests → the coordinator).
 #![forbid(unsafe_code)]
+// Test rigs spawn the store actor directly, so the binary's test build proves its future is Send.
+#![cfg_attr(all(test, feature = "test-clock"), recursion_limit = "256")]
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

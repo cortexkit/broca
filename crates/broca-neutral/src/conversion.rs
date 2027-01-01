@@ -4,6 +4,7 @@
 
 mod content;
 mod facts;
+pub(crate) use facts::preserve_cleaned_reply;
 mod marks;
 
 use std::collections::{BTreeSet, HashMap, HashSet};

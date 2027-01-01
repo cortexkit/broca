@@ -35,6 +35,7 @@ mod held_result;
 mod model_change;
 mod model_wait;
 mod prepaid_refusal;
+pub use prepaid_refusal::PrepaidEvidence;
 mod queued_admission;
 mod queued_spend_retry;
 mod refuse_spend_limit;
@@ -756,6 +757,11 @@ state! {
             reset: "run_start",
             bound: Bound::Fixed,
         },
+        47 opt pub(crate) [must] key_search: Box<crate::record::KeySearch> => {
+            owner: "provider step spending check",
+            reset: "matching auth_refrozen, pause, attempt or run_end, or run_start",
+            bound: Bound::OpenWork("one provider step's latest key search"),
+        },
     }
     runtime {
         /// The run's last step asked for calls and met a stop condition: none of the calls is
@@ -827,6 +833,15 @@ fn validate_run(run: &mut Run) -> Result<(), crate::codec::DecodeError> {
     run.validate_prepaid_refusal_state()?;
     answer_check::validate_checkpoint(run)?;
     run.validate_step_spend_checkpoint()?;
+    if run
+        .key_search()
+        .is_some_and(|search| search.run_id != run.run_id)
+    {
+        return Err(crate::codec::DecodeError::new(
+            "Run.key_search",
+            crate::codec::DecodeErrorKind::BadValue("the key search belongs to another run"),
+        ));
+    }
     run.validate_saved_held_results()
 }
 
@@ -947,6 +962,7 @@ impl Run {
             pending_prepaid_refusal: None,
             answer_check_step: None,
             step_spend_question: None,
+            key_search: None,
             warms: Vec::new(),
             keep_warm: start.keep_warm.clone(),
             on_restart: start.on_restart.clone(),
@@ -3205,6 +3221,7 @@ impl Operations {
         let Some(run) = self.run.as_mut() else {
             return Ok(());
         };
+        run.fold_key_search(record);
         if let Record::StepEnd(step) = record {
             run.model_answered(&step.run_id, step.step_id);
         }
@@ -3608,6 +3625,43 @@ impl Operations {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl Run {
+    /// The latest open search is evidence, not a change to the run's selection.
+    pub fn key_search(&self) -> Option<&crate::record::KeySearch> {
+        self.key_search.as_deref()
+    }
+
+    fn fold_key_search(&mut self, record: &Record) {
+        let closed_by = match record {
+            Record::KeySearch(search)
+                if search.run_id == self.run_id && self.finished.is_none() =>
+            {
+                if self
+                    .step_spend_question()
+                    .is_some_and(|question| question.precheck_for(search))
+                {
+                    self.step_spend_question = None;
+                }
+                self.key_search = Some(search.clone());
+                return;
+            }
+            Record::AuthRefrozen(row) => &row.run_id,
+            // An unanswered question survives a spending outage or a process restart.
+            Record::Pause(row)
+                if !matches!(row.reason, PauseReason::SpendCheck | PauseReason::Restart) =>
+            {
+                &row.run_id
+            }
+            Record::Attempt(row) => &row.run_id,
+            Record::RunEnd(row) => &row.run_id,
+            _ => return,
+        };
+        if *closed_by == self.run_id {
+            self.key_search = None;
+        }
     }
 }
 

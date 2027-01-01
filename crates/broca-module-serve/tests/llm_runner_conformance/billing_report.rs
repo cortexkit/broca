@@ -1,5 +1,4 @@
-//! A successful suite can omit an optional group. When the runner offers payer checks,
-//! require a passing result for each case, including the ones that restart the runner.
+//! Pin all payer cases, preserving named upstream and service gaps as non-passes.
 
 use super::{BrocaSubject, Capability, CaseOutcome, LlmRunnerSubject};
 use cortexkit_role_llm_runner_conformance::{CaseReport, SuiteReport, CASES};
@@ -23,18 +22,77 @@ const EXPECTED: &[&str] = &[
     "billing_owner_unlinked",
 ];
 
-fn gaps(cases: &[CaseReport]) -> Vec<&'static str> {
+pub(super) const UPGRADE_ENV: &str = "BROCA_UPGRADE_SUBC_CORE_BIN";
+const UPGRADE_REASON: &str = "the public service asks a person before an upgrade in place";
+const UPGRADE_CASES: &[&str] = &[
+    "billing_owner_agent",
+    "billing_owner_project",
+    "billing_owner_new_link",
+    "billing_owner_returned",
+    "billing_owner_queued",
+    "billing_owner_in_flight",
+];
+const UNARRANGEABLE: &str =
+    "adapter cannot arrange the billing scope or observe the spending peers";
+const NO_SPEND_PAUSE: &str =
+    "adapter cannot arrange the billing scope, observe the spending peers, or install the spending card peer";
+const CHANGED_WHILE_DOWN: &str = "billing_owner_changed_while_down";
+const CARD_FAILURE: &str = "paused run did not carry the pending card and its limit";
+
+pub(super) fn needs_upgrade(session: &str) -> bool {
+    UPGRADE_CASES.iter().any(|name| {
+        session.strip_prefix("cf-").is_some_and(|session| {
+            session
+                .strip_prefix(*name)
+                .is_some_and(|tail| tail.starts_with('-'))
+        })
+    })
+}
+
+pub(super) fn upgrade_configured() -> bool {
+    cfg!(unix) && std::env::var_os(UPGRADE_ENV).is_some()
+}
+
+pub(super) fn published_card_failure(case: &CaseReport) -> bool {
+    case.case == CHANGED_WHILE_DOWN
+        && matches!(&case.outcome, CaseOutcome::Failed { reason } if reason == CARD_FAILURE)
+}
+
+fn gaps(cases: &[CaseReport], accepts: impl Fn(&str, &CaseOutcome) -> bool) -> Vec<&'static str> {
     EXPECTED
         .iter()
         .copied()
         .filter(|name| {
             let mut rows = cases.iter().filter(|row| row.case == *name);
-            !matches!(
-                rows.next().map(|row| &row.outcome),
-                Some(CaseOutcome::Passed)
-            ) || rows.next().is_some()
+            !rows.next().is_some_and(|row| accepts(name, &row.outcome)) || rows.next().is_some()
         })
         .collect()
+}
+
+fn unavailable_reason(case: &str) -> &str {
+    if matches!(
+        case,
+        "billing_owner_agent"
+            | "billing_owner_project"
+            | "billing_owner_new_link"
+            | "billing_owner_returned"
+            | CHANGED_WHILE_DOWN
+    ) {
+        NO_SPEND_PAUSE
+    } else {
+        UNARRANGEABLE
+    }
+}
+
+fn supported_service_outcome(case: &str, outcome: &CaseOutcome, upgrade: bool) -> bool {
+    if !upgrade && UPGRADE_CASES.contains(&case) {
+        matches!(outcome, CaseOutcome::Inapplicable { reason } if reason == unavailable_reason(case))
+    } else if case == CHANGED_WHILE_DOWN {
+        // The published kit demands a card even though a linked run must ask with card: never.
+        matches!(outcome, CaseOutcome::Failed { reason } if reason == CARD_FAILURE)
+    } else {
+        *outcome == CaseOutcome::Passed
+    }
 }
 
 pub(super) fn check(subject: &BrocaSubject, report: &SuiteReport) {
@@ -48,11 +106,53 @@ pub(super) fn check(subject: &BrocaSubject, report: &SuiteReport) {
         subject.capabilities().contains(&Capability::BillingOwner)
     );
     if advertised {
-        let unchecked = gaps(&report.cases);
+        let service_support = *subject
+            .shared
+            .service_billing_scope
+            .get()
+            .expect("the service scope capability was read");
+        if !service_support {
+            for name in EXPECTED {
+                println!("{name}: not applicable on a service without scope-billed-to-parent/v1");
+            }
+            let unexpected = gaps(
+                &report.cases,
+                |case, outcome| matches!(outcome, CaseOutcome::Inapplicable { reason } if reason == unavailable_reason(case)),
+            );
+            assert!(unexpected.is_empty(), "unexpected billing outcomes on a service without scope-billed-to-parent/v1: {unexpected:?}");
+            return;
+        }
+        let upgrade = upgrade_configured();
+        if !upgrade {
+            for name in UPGRADE_CASES {
+                println!("{name}: not applicable: {UPGRADE_REASON}");
+            }
+        }
+        let unchecked = gaps(&report.cases, |case, outcome| {
+            supported_service_outcome(case, outcome, upgrade)
+        });
         assert!(
             unchecked.is_empty(),
-            "unchecked billing cases: {unchecked:?}"
+            "unexpected billing case outcomes: {unchecked:?}"
         );
+        subject
+            .shared
+            .billing
+            .check_http(&subject.shared.session_roots.lock().unwrap())
+            .expect("each physical billing claim reached the model fixture");
+    } else {
+        for name in EXPECTED {
+            let mut rows = report.cases.iter().filter(|row| row.case == *name);
+            let row = rows
+                .next()
+                .unwrap_or_else(|| panic!("missing billing case {name}"));
+            assert!(rows.next().is_none(), "repeated billing case {name}");
+            assert!(
+                matches!(&row.outcome, CaseOutcome::Inapplicable { reason } if reason == "missing groups: billing_owner"),
+                "{name} ran without a declared billing owner: {:?}",
+                row.outcome
+            );
+        }
     }
 }
 
@@ -64,10 +164,25 @@ fn billing_report_requires_each_declared_payer_case_once() {
         .map(|case| CaseReport {
             case: case.name,
             requires: case.requires.to_vec(),
-            outcome: CaseOutcome::Passed,
+            outcome: if UPGRADE_CASES.contains(&case.name) {
+                CaseOutcome::Inapplicable {
+                    reason: unavailable_reason(case.name).into(),
+                }
+            } else if case.name == CHANGED_WHILE_DOWN {
+                CaseOutcome::Failed {
+                    reason: CARD_FAILURE.into(),
+                }
+            } else {
+                CaseOutcome::Passed
+            },
         })
         .collect();
     assert_eq!(cases.len(), 15);
+    let gaps = |cases: &[CaseReport]| {
+        gaps(cases, |case, outcome| {
+            supported_service_outcome(case, outcome, false)
+        })
+    };
     assert_eq!(
         cases.iter().map(|c| c.case).collect::<BTreeSet<_>>(),
         EXPECTED.iter().copied().collect()
@@ -75,6 +190,7 @@ fn billing_report_requires_each_declared_payer_case_once() {
     assert!(gaps(&cases).is_empty());
     for i in 0..cases.len() {
         let name = cases[i].case;
+        let expected = cases[i].outcome.clone();
         cases[i].outcome = CaseOutcome::Skipped {
             missing: vec![Capability::BillingOwner],
         };
@@ -85,7 +201,7 @@ fn billing_report_requires_each_declared_payer_case_once() {
         assert_eq!(gaps(&cases), [name]);
         let mut removed = cases.remove(i);
         assert_eq!(gaps(&cases), [name]);
-        removed.outcome = CaseOutcome::Passed;
+        removed.outcome = expected;
         cases.insert(i, removed);
         cases.push(CaseReport {
             case: name,

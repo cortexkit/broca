@@ -1,0 +1,29 @@
+== the answers
+[
+    "active",
+    "Accepted { run_in_progress: false, applies_from_next_run: true, model_from: None }",
+    "active",
+]
+== the baselines
+sha256:2198f1294beda4970f4dfa27ac63ccf44a2a9898ee9b2d8c762c64a09a0adc96 (2182 bytes)
+== the runs
+[
+    (
+        "r1",
+        Some(
+            "plan-1",
+        ),
+        "m",
+    ),
+    (
+        "r2",
+        Some(
+            "plan-2",
+        ),
+        "m",
+    ),
+]
+== the refreshes applied
+[
+    1,
+]

@@ -113,6 +113,7 @@ fn send_key_lists_come_from_the_structs_themselves() {
             "directives",
             "session_class",
             "on_restart",
+            "on_spend_limit",
             "retention",
             "retention_policy",
             "prompt",

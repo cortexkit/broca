@@ -36,7 +36,33 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             String,
         )>,
     ) -> Result<Vec<SendMedia>, SendOutcome> {
-        let staged = self.stage_attachments(request).await.inspect_err(|error| {
+        self.stage_media_at(request, frozen, None).await
+    }
+
+    pub(super) async fn stage_selected_turn_media(
+        &self,
+        request: &mut SubmissionRequest,
+    ) -> Result<Vec<SendMedia>, SendOutcome> {
+        // A restart test can move past the staging lifetime without waiting an hour. Only
+        // the selected resend uses that clock; ordinary upload expiry stays on wall time.
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        let now_seconds = Some((self.now_ms)() / 1_000);
+        #[cfg(not(all(debug_assertions, feature = "test-clock")))]
+        let now_seconds = None;
+        self.stage_media_at(request, None, now_seconds).await
+    }
+
+    async fn stage_media_at(
+        &self,
+        request: &mut SubmissionRequest,
+        frozen: Option<(
+            Option<Box<broca_provider::media_profile::MediaProfile>>,
+            String,
+        )>,
+        now_seconds: Option<u64>,
+    ) -> Result<Vec<SendMedia>, SendOutcome> {
+        let staged = self.stage_attachments(request, now_seconds).await;
+        let staged = staged.inspect_err(|error| {
             let kind = match error {
                 SendOutcome::SessionMoving { .. } => Some("session_moving"),
                 SendOutcome::SessionMoved { .. } => Some("session_moved"),
@@ -94,6 +120,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn stage_attachments(
         &self,
         request: &mut SubmissionRequest,
+        now_seconds: Option<u64>,
     ) -> Result<Vec<SendMedia>, SendOutcome> {
         let (staged, append_references) =
             match person_media::stage_source(&self.key, request).map_err(person_media::outcome)? {
@@ -111,7 +138,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     let mut staged = Vec::new();
                     for part in &request.content {
                         staged.push(
-                            self.stage_attachment(uploads, request, part.upload_id())
+                            self.stage_attachment(uploads, request, part.upload_id(), now_seconds)
                                 .await?,
                         );
                     }
@@ -132,64 +159,63 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         uploads: &Uploads,
         request: &SubmissionRequest,
         id: &str,
+        now_seconds: Option<u64>,
     ) -> Result<SendMedia, SendOutcome> {
-        let staging =
-            match uploads.read_committed_for_send(&self.key, id, person_media::now_seconds()) {
-                UploadStaging::Answer(staging)
-                | UploadStaging::Miss {
-                    tag: None, staging, ..
-                } => staging,
-                UploadStaging::Miss {
-                    kind,
-                    tag: Some(tag),
-                    staging,
-                } => {
-                    // Both miss kinds resolve all the way through object verification. The staging
-                    // lock is no longer held, and the run can only access this session via the actor.
-                    let resolved =
-                        upload_links::resolve(&self.session, &tag)
-                            .await
-                            .map_err(|error| match upload_links::session_error(id, error) {
-                                ServeError::SessionMoving { cut_id } => {
-                                    SendOutcome::SessionMoving { cut_id }
-                                }
-                                ServeError::SessionMoved { holder } => {
-                                    SendOutcome::SessionMoved { holder }
-                                }
-                                ServeError::SessionArchived { archive } => {
-                                    SendOutcome::SessionArchived { archive }
-                                }
-                                ServeError::Upload(error) => SendOutcome::Upload(error),
-                                _ => {
-                                    SendOutcome::Upload(UploadError::new("upload_store_failed", id))
-                                }
-                            })?;
-                    if kind == UploadMissKind::Eligible {
-                        match resolved {
-                            UploadResolution::Verified(verified) => {
-                                return Ok(SendMedia {
-                                    media: StagedMedia::from_verified(
-                                        verified.reference,
-                                        verified.bytes,
-                                        id.to_owned(),
-                                        tag,
-                                        verified.link.mime,
-                                    ),
-                                    verified: Some(verified.object),
-                                })
+        let staging = match uploads.read_committed_for_send(
+            &self.key,
+            id,
+            now_seconds.unwrap_or_else(person_media::now_seconds),
+        ) {
+            UploadStaging::Answer(staging)
+            | UploadStaging::Miss {
+                tag: None, staging, ..
+            } => staging,
+            UploadStaging::Miss {
+                kind,
+                tag: Some(tag),
+                staging,
+            } => {
+                // Both miss kinds resolve all the way through object verification. The staging
+                // lock is no longer held, and the run can only access this session via the actor.
+                let resolved =
+                    upload_links::resolve(&self.session, &tag)
+                        .await
+                        .map_err(|error| match upload_links::session_error(id, error) {
+                            ServeError::SessionMoving { cut_id } => {
+                                SendOutcome::SessionMoving { cut_id }
                             }
-                            UploadResolution::Unavailable => {
-                                return Err(SendOutcome::Upload(UploadError::new(
-                                    "upload_gone",
-                                    id,
-                                )));
+                            ServeError::SessionMoved { holder } => {
+                                SendOutcome::SessionMoved { holder }
                             }
-                            UploadResolution::NoLink => {}
+                            ServeError::SessionArchived { archive } => {
+                                SendOutcome::SessionArchived { archive }
+                            }
+                            ServeError::Upload(error) => SendOutcome::Upload(error),
+                            _ => SendOutcome::Upload(UploadError::new("upload_store_failed", id)),
+                        })?;
+                if kind == UploadMissKind::Eligible {
+                    match resolved {
+                        UploadResolution::Verified(verified) => {
+                            return Ok(SendMedia {
+                                media: StagedMedia::from_verified(
+                                    verified.reference,
+                                    verified.bytes,
+                                    id.to_owned(),
+                                    tag,
+                                    verified.link.mime,
+                                ),
+                                verified: Some(verified.object),
+                            })
                         }
+                        UploadResolution::Unavailable => {
+                            return Err(SendOutcome::Upload(UploadError::new("upload_gone", id)));
+                        }
+                        UploadResolution::NoLink => {}
                     }
-                    staging
                 }
-            };
+                staging
+            }
+        };
         person_media::inspect(request, id, staging.map_err(SendOutcome::Upload)?)
             .map(SendMedia::staged)
             .map_err(person_media::outcome)

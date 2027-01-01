@@ -756,11 +756,36 @@ fn selected_turn() -> Record {
 
 #[cfg(feature = "test-clock")]
 #[tokio::test]
-async fn selected_turn_boot_sweep_opens_once_per_boot_and_keeps_the_candidate() {
+async fn selected_turn_boot_sweep_keeps_a_candidate_with_no_current_original() {
     use crate::store_open::{recovery, recovery_index};
     let rig = Rig::new("boot-selected-turn", Duration::from_secs(60)).await;
     let key = rig.key("waiting");
     seed_chat(&rig, &key, &[selected_turn()]).await;
+    let mut session = Session::load(
+        rig.runtime.backend(CLASS),
+        addr(&key),
+        &triple(&key),
+        &deployment(),
+    )
+    .await
+    .unwrap();
+    let pending = session.operations.queue[0].clone();
+    session
+        .append(
+            &[Record::Retraction(
+                broca_session_store::record::Retraction {
+                    submission_id: pending.submission_id.clone(),
+                    failure: None,
+                    ended: None,
+                },
+            )],
+            true,
+        )
+        .await
+        .unwrap();
+    session.operations.queue.push(pending);
+    session.seal(None, ENDED_MS).await.unwrap();
+    session.close().await.unwrap();
     let root = CLASS.store_root(&rig.root);
     recovery::register_candidate(&root, &addr(&key)).unwrap();
     recovery_index::prepare_complete_for_test(&root).unwrap();

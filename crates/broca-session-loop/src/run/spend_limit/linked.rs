@@ -126,11 +126,13 @@ pub(in crate::run) async fn before_question<W: Writer>(
     }
 }
 
-pub(in crate::run) fn was_pending(error: &LinkedReservationError) -> bool {
+pub(in crate::run) fn needs_payer_retry(error: &LinkedReservationError) -> bool {
     matches!(
         error,
         LinkedReservationError::Payer(
             PayerRefusal::ParentPending
+                | PayerRefusal::ParentEnded
+                | PayerRefusal::ScopeEnded
                 | PayerRefusal::Uncertain
                 | PayerRefusal::Unverified
                 | PayerRefusal::Expired

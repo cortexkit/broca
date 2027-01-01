@@ -530,6 +530,7 @@ mod tests {
             method: None,
             decision_id: None,
             service_tier_chosen: None,
+            paid_credits: false,
             budget_hold: None,
             limits: None,
         });

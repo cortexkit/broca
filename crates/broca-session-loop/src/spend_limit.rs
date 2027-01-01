@@ -25,8 +25,8 @@ pub(crate) mod approval_test_owner;
 mod exact;
 mod extra;
 mod first_step;
+mod paid_move;
 mod run_names;
-use run_names::release_hold;
 mod wait;
 pub use exact::{ExactPayer, SpendCheckOwner, SpendCheckReply, SpendCheckStamp, TrackerDamage};
 pub use extra::{check_call, CallQuestion, CallSpendContext, LateCallHolds, SpendUnavailable};
@@ -38,19 +38,54 @@ pub use wait::{check_deadline, CheckWait};
 pub const CHECK_BOUND: Duration = Duration::from_millis(300);
 const RELEASE_WINDOW: Duration = Duration::from_secs(120);
 
-/// The detail kept in a stored pause. Model Runner 0.4.291 can reopen a pause with the
-/// total and approval card, but rejects the chat if it also names the held amount or causes.
-pub fn stored_spend_limit_detail(mut detail: SpendLimitReached) -> SpendLimitReached {
-    detail.limit.held_nanos = None;
-    detail.causes = None;
-    detail
-}
+pub use broca_protocol::stored_spend_limit_detail;
 
 pub enum BudgetReply {
     Answer(Box<Verdict>),
     /// A successful catalog read found no provider at all, even stopped.
     Removed,
     Unavailable,
+}
+
+/// Whether any model request under the reservation may have reached the transport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelDispatch {
+    #[default]
+    Unknown,
+    NothingSent,
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseMode {
+    Ordinary,
+    EndedRun,
+    /// Stop retrying once the release itself has been handed off, even without a reply. It names
+    /// the run to the owner only when that run has `ended`.
+    LinkedRun {
+        ended: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoldRelease<'a> {
+    pub run_id: &'a str,
+    pub hold_id: &'a str,
+    pub issuer: Option<&'a str>,
+    pub mode: ReleaseMode,
+    pub dispatch: ModelDispatch,
+}
+
+impl<'a> HoldRelease<'a> {
+    pub fn ordinary(run_id: &'a str, hold_id: &'a str) -> Self {
+        Self {
+            run_id,
+            hold_id,
+            issuer: None,
+            mode: ReleaseMode::Ordinary,
+            dispatch: ModelDispatch::Unknown,
+        }
+    }
 }
 
 impl BudgetReply {
@@ -81,6 +116,7 @@ pub struct RecheckGuard<'a> {
     /// An unanswered check needs a catalog that confirms the Tracker was removed. Its declaration
     /// can be missing while it is still starting.
     pub confirm_removal: bool,
+    pub dispatch: ModelDispatch,
 }
 
 /// A checked candidate is never used for cleanup of an existing hold.
@@ -220,6 +256,7 @@ pub trait BudgetOwner: Send + Sync {
                 cancel,
                 known_hold: None,
                 confirm_removal: true,
+                dispatch: ModelDispatch::NothingSent,
             },
             deadline,
             None,
@@ -361,23 +398,8 @@ pub trait BudgetOwner: Send + Sync {
     async fn withdraw(&self, _issuer: &str, _request_id: &str) -> bool {
         false
     }
-    /// True for any acknowledged release, including a hold already gone on the owner.
-    async fn release(&self, run_id: &str, hold_id: String) -> bool;
-    async fn release_at(&self, run_id: &str, hold_id: String, _issuer: &str) -> bool {
-        self.release(run_id, hold_id).await
-    }
-    /// False only when no release was handed to the issuing service. An absent reply after
-    /// submission must never trigger another linked release.
-    async fn release_linked_at(&self, run_id: &str, hold_id: &str, issuer: &str) -> bool {
-        self.release_at(run_id, hold_id.to_owned(), issuer).await;
-        true
-    }
-    async fn release_ended_run(&self, run_id: &str, hold_id: String, issuer: Option<&str>) -> bool {
-        match issuer {
-            Some(issuer) => self.release_at(run_id, hold_id, issuer).await,
-            None => self.release(run_id, hold_id).await,
-        }
-    }
+    /// True for an acknowledged release, or for a linked release that was handed off.
+    async fn release(&self, release: HoldRelease<'_>) -> bool;
 }
 
 #[derive(Default)]
@@ -388,6 +410,7 @@ struct State {
     first_step: Option<(String, FirstStepGrant)>,
     named_target: run_names::Targets,
     ended: bool,
+    dispatch: ModelDispatch,
     exact_step: bool,
     exact_owner: Option<SpendCheckOwner>,
     exact_limit_question: Option<Box<broca_session_store::record::StepSpendQuestion>>,
@@ -505,11 +528,13 @@ pub enum Recheck {
     Ready,
     Waiting,
     Refused(Box<SpendLimitPause>),
+    Declined(broca_protocol::SpendDeclined),
 }
 
 enum Authorization {
     Ready,
     Paused(Box<SpendLimitPause>),
+    Declined(broca_protocol::SpendDeclined),
     Refused,
     Removed,
     Unavailable,
@@ -518,6 +543,7 @@ enum Authorization {
 
 #[derive(Debug)]
 pub(crate) enum DispatchBlocked {
+    Declined(broca_protocol::SpendDeclined),
     AwaitingVerdict,
     InvalidPlacement,
     HoldUnconfirmed,
@@ -557,6 +583,21 @@ impl RunBudget {
             session,
             state: Mutex::new(State::default()),
             placement: OnceLock::new(),
+        }
+    }
+
+    pub fn mark_model_sent(&self) {
+        self.state.lock().unwrap().dispatch = ModelDispatch::Sent;
+    }
+
+    pub(crate) fn model_dispatch(&self) -> ModelDispatch {
+        self.state.lock().unwrap().dispatch
+    }
+
+    pub fn recover_model_dispatch(&self, dispatch: ModelDispatch) {
+        let mut state = self.state.lock().unwrap();
+        if state.dispatch == ModelDispatch::Unknown {
+            state.dispatch = dispatch;
         }
     }
 
@@ -732,8 +773,15 @@ impl RunBudget {
 
     /// Return a known hold without waiting or asking about a question the run abandoned.
     pub fn release_abandoned_hold(&self, run_id: &str) {
-        let (hold, issuer) = self.take_hold();
-        let ended = self.state.lock().unwrap().ended;
+        let (hold, issuer, ended, dispatch) = {
+            let mut state = self.state.lock().unwrap();
+            (
+                state.hold_id.take(),
+                state.hold_issuer.take(),
+                state.ended,
+                state.dispatch,
+            )
+        };
         let Some(hold) = hold else { return };
         // Reservation releases only this exact hold, detached on drop, and asks again when the
         // service doesn't answer.
@@ -745,13 +793,8 @@ impl RunBudget {
                 Some(hold),
                 issuer.as_deref(),
             )
-            .of_run(ended),
+            .for_run(ended, dispatch),
         );
-    }
-
-    fn take_hold(&self) -> (Option<String>, Option<String>) {
-        let mut state = self.state.lock().unwrap();
-        (state.hold_id.take(), state.hold_issuer.take())
     }
 
     /// Read the run only when neither its hold nor a checked sign-in is still in memory.
@@ -873,17 +916,22 @@ impl RunBudget {
 
     async fn try_release(&self, run_id: &str, hold_id: &str, deadline: Instant) -> bool {
         let attempt_bound = deadline.min(Instant::now() + self.owner.bound());
-        let (issuer, ended) = {
+        let (issuer, ended, dispatch) = {
             let state = self.state.lock().unwrap();
-            (state.hold_issuer.clone(), state.ended)
+            (state.hold_issuer.clone(), state.ended, state.dispatch)
         };
-        let release = release_hold(
-            &*self.owner,
+        let mode = if ended {
+            ReleaseMode::EndedRun
+        } else {
+            ReleaseMode::Ordinary
+        };
+        let release = self.owner.release(HoldRelease {
             run_id,
-            hold_id.to_owned(),
-            issuer.as_deref(),
-            ended,
-        );
+            hold_id,
+            issuer: issuer.as_deref(),
+            mode,
+            dispatch,
+        });
         match tokio::time::timeout_at(attempt_bound, release).await {
             Ok(true) => {}
             Ok(false) => return false,
@@ -1122,6 +1170,7 @@ impl RunBudget {
             .unwrap_or_else(infallible)
         {
             Authorization::Paused(pause) => Ok(Some(pause)),
+            Authorization::Declined(declined) => Err(DispatchBlocked::Declined(declined)),
             Authorization::HoldUnconfirmed => Err(DispatchBlocked::HoldUnconfirmed),
             Authorization::Refused => Err(DispatchBlocked::ExtensionUnconfirmed),
             Authorization::Removed | Authorization::Unavailable if self.is_marked() => {
@@ -1207,9 +1256,10 @@ impl RunBudget {
             Authorization::Ready => true,
             Authorization::Removed => !self.is_marked(),
             Authorization::Unavailable => !self.is_marked() && !self.owner.must_wait_for_verdict(),
-            Authorization::Paused(_) | Authorization::Refused | Authorization::HoldUnconfirmed => {
-                false
-            }
+            Authorization::Paused(_)
+            | Authorization::Declined(_)
+            | Authorization::Refused
+            | Authorization::HoldUnconfirmed => false,
         }
     }
 
@@ -1255,6 +1305,7 @@ impl RunBudget {
             }
             Authorization::Removed if !self.is_marked() => self.resume_without_owner(run_id, step),
             Authorization::Paused(pause) => Recheck::Refused(pause),
+            Authorization::Declined(declined) => Recheck::Declined(declined),
             Authorization::Removed
             | Authorization::Unavailable
             | Authorization::Refused
@@ -1466,7 +1517,7 @@ mod tests {
             self.requests.lock().unwrap().push(request);
             BudgetReply::answer(Verdict::allow_with_hold("run-hold", 60_000))
         }
-        async fn release(&self, _: &str, _: String) -> bool {
+        async fn release(&self, _: crate::spend_limit::HoldRelease<'_>) -> bool {
             true
         }
     }
@@ -1594,7 +1645,7 @@ mod tests {
             )))
         }
 
-        async fn release(&self, _: &str, _: String) -> bool {
+        async fn release(&self, _: crate::spend_limit::HoldRelease<'_>) -> bool {
             panic!("one checked step must not release a hold");
         }
     }

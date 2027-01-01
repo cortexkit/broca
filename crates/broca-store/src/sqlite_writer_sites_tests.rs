@@ -63,6 +63,9 @@ fn allowed_opens(path: &str) -> &'static [&'static str] {
             &["Connection::open(db).unwrap()"]
         }
         "broca-module/src/store_import/tests.rs" => &["Connection::open(&host).unwrap()"],
+        "broca-module/src/store_actor/differential/keep_warm/resumed/idle/credits.rs" => {
+            &["rusqlite::Connection::open(&path)"]
+        }
         "broca-module/src/store_actor/tests.rs" => &["Connection::open(&self.db)"],
         "broca-module/src/store_actor/differential/restart_cut/cut_attempt.rs" => &[
             "Connection::open_with_flags(rig.dir.join(\"run-index.db\"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,)",

@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"sample-extra-caller","caller":{"runner":"runner-one"},"conversation_key":"sample-extra-caller","initial_input_bytes":4096,"model":"model-c","provider":"example-subscription"}}

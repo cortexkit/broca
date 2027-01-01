@@ -362,6 +362,7 @@ async fn offered_a_after_a_restart(
         stop,
     );
     let mut writer = Logging {
+        paid_fixture: None,
         session: &mut session,
         log: Arc::clone(&log),
         refuse_moves: false,

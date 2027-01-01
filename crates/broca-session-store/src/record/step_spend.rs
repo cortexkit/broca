@@ -134,6 +134,13 @@ impl StepSpendQuestion {
         self.terms.request_id().unwrap_or(&self.placement_id)
     }
 
+    /// Starting the search uses up the cardless precheck's answer, not an ordinary question.
+    pub(crate) fn precheck_for(&self, search: &super::KeySearch) -> bool {
+        self.run_id() == search.run_id
+            && self.step_id() == search.step_id
+            && self.terms().card() == Some(CardPolicy::Never)
+    }
+
     fn validate(&self) -> Result<(), DecodeError> {
         if self.step_id == 0 {
             return Err(bad(Self::NAME, "expected a positive step number"));

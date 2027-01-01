@@ -33,6 +33,7 @@ fn first_step_grant_keeps_recorded_usage_facts_byte_for_byte() {
         (
             0,
             Record::AuthRefrozen(AuthRefrozen {
+                replaces: None,
                 run_id: "r1".into(),
                 ts_ms: None,
                 auth_selection: selection,

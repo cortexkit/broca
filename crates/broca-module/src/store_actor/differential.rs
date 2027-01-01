@@ -1193,6 +1193,16 @@ async fn module_over(
     step_events: Option<Arc<crate::step_events::StepEvents>>,
     idle_ttl: Duration,
 ) -> Module {
+    module_over_with(store_loop, cipher, step_events, idle_ttl, |runtime| runtime).await
+}
+
+async fn module_over_with(
+    store_loop: super::tests::LoopExecutor,
+    cipher: Option<broca_session_store::keys::Cipher>,
+    step_events: Option<Arc<crate::step_events::StepEvents>>,
+    idle_ttl: Duration,
+    configure: impl FnOnce(crate::store_open::StoreRuntime) -> crate::store_open::StoreRuntime,
+) -> Module {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = broca_test_support::scratch_root().join(format!(
@@ -1215,7 +1225,9 @@ async fn module_over(
     let mut opener = crate::opener::DefaultOpener::new(
         Arc::new(FileLeaseStore::new(dir.join("leases"))),
         executor,
-        std::sync::Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
+        std::sync::Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(configure(
+            runtime,
+        )))),
     )
     .with_idle_ttl(idle_ttl)
     .with_backup_classes(vec!["head".into()]);
@@ -1548,6 +1560,7 @@ async fn a_store_session_reads_as_the_same_history_on_todays_storage() {
 mod absent;
 mod admission;
 mod controls;
+mod follows_folder;
 mod head;
 mod inherited_limit;
 mod inline_refs;

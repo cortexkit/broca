@@ -20,6 +20,7 @@ fn observation(raw: &str, speed: Option<&str>) -> Box<AttemptTierObservation> {
     Box::new(AttemptTierObservation {
         service_tier_used: Some(raw.into()),
         speed_used: speed.map(str::to_owned),
+        provider_paid_credits: None,
     })
 }
 
@@ -84,13 +85,16 @@ fn logical_attempt_tiers_project_the_actual_route_and_ignore_the_reserved_provid
         ("google", WireFamilyId::Gemini, LogicalServiceTier::Priority),
     ] {
         let mut telemetry = Map::from_iter([("service_tiers".into(), json!({"served":"spot"}))]);
-        let billing = record(
+        let mut billing = Map::new();
+        record(
             &attempt,
             Some(&tier(provider, family, level)),
             None,
             &mut telemetry,
+            &mut billing,
         )
         .unwrap();
+        let billing = super::super::billing_json(billing);
         let evidence = AttemptServiceTierEvidence::from_record(
             Some(&Value::Object(telemetry).into()),
             billing.as_ref(),
@@ -100,6 +104,8 @@ fn logical_attempt_tiers_project_the_actual_route_and_ignore_the_reserved_provid
         assert_eq!(evidence.raw_reported.as_deref(), Some("priority"));
     }
     let mut telemetry = Map::from_iter([("service_tiers".into(), json!({"applied":"spot"}))]);
-    assert_eq!(record(&attempt, None, None, &mut telemetry).unwrap(), None);
+    let mut billing = Map::new();
+    record(&attempt, None, None, &mut telemetry, &mut billing).unwrap();
+    assert!(billing.is_empty());
     assert!(telemetry.is_empty());
 }

@@ -150,6 +150,7 @@ pub(super) fn revokes_payer(record: &Record) -> bool {
         | Record::QueuedAdmission(_)
         | Record::QueuedSpendRetry(_)
         | Record::StepSpendQuestion(_)
+        | Record::KeySearch(_)
         | Record::ModelChange(_) => false,
     }
 }

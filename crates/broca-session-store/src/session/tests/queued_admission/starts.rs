@@ -618,6 +618,7 @@ fn queued_start_cannot_cross_work_or_queue_transitions(cipher: Cipher) {
         save_replacement(&mut session, &saved).await;
         let part = setup(&store, &key, cipher, &render()).await;
         let auth = Record::AuthRefrozen(AuthRefrozen {
+            replaces: None,
             run_id: RUN.into(),
             ts_ms: None,
             auth_selection: json!({"fixture":true}),

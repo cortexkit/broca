@@ -64,6 +64,7 @@ pub struct RunRequest {
     /// whose start's batch records it.
     pub retention_policy: Option<serde_json::Value>,
     pub on_restart: Option<broca_protocol::request::OnRestart>,
+    pub refuse_spend_limit: bool,
     /// The run's warming, which admission takes from the session's cache policy; restored from
     /// the run's start when it resumes. `None` warms nothing.
     pub keep_warm: Option<broca_protocol::request::KeepWarm>,
@@ -174,6 +175,7 @@ impl RunRequest {
             retention: None,
             retention_policy: None,
             on_restart: req.on_restart,
+            refuse_spend_limit: req.refuse_spend_limit,
             keep_warm: None,
             project_id: req.project_id,
             principal: req.principal,

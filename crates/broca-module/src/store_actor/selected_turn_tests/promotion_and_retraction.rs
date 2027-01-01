@@ -100,44 +100,34 @@ async fn selected_turn_promotion_replays_after_restart_and_retraction() {
         .append(&[send_record(&mut parts, FRONT, "selected", true)], true)
         .await
         .unwrap();
-    session.close().await.unwrap();
     let runner = Arc::new(executor(vec![], None));
-    let (commands, actor) = reopen(backend, runner.clone(), &parts).await;
-    let answer = promote(&commands, "before-restart").await;
-    let expected = assert_selected_turn(answer);
-    let mut session = {
-        drop(commands);
-        actor.await.unwrap()
-    };
+    // Test the command before the actor drains the selected turn into its own run.
+    let mut actor = StoreActor::new(bind(), session, runner.clone(), Box::new(parts.clone()));
+    let expected = assert_selected_turn(actor.promote(ask("before-restart")).await);
+    let mut session = actor.into_session();
     session.seal(None, 1).await.unwrap();
     session.close().await.unwrap();
 
-    let (commands, actor) = reopen(backend, runner.clone(), &parts).await;
+    let session = Session::load(backend, addr(), &triple(), &deployment())
+        .await
+        .unwrap();
+    let mut actor = StoreActor::new(bind(), session, runner.clone(), Box::new(parts));
     assert_eq!(
-        tests::retract(&commands, FRONT).await,
+        actor
+            .retract(broca_protocol::SubmissionId(FRONT.into()))
+            .await,
         RetractOutcome::Retracted
     );
     assert_eq!(
-        promote(&commands, "before-restart").await.unwrap(),
+        actor.promote(ask("before-restart")).await.unwrap(),
         expected
     );
-    drop(commands);
-    let session = actor.await.unwrap();
+    let session = actor.into_session();
     assert!(session.operations().queue.is_empty());
     assert_durable_refusal(&session, "before-restart", None).await;
     assert!(runner.provider.inner.calls().is_empty());
     assert!(runner.steer_yields.lock().unwrap().is_none());
-}
-
-async fn promote(commands: &mpsc::UnboundedSender<LineageCmd>, request_id: &str) -> Answer {
-    let (reply, answer) = oneshot::channel();
-    commands
-        .send(LineageCmd::Promote {
-            ask: Box::new(ask(request_id)),
-            reply,
-        })
-        .unwrap();
-    answer.await.unwrap()
+    session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -495,72 +485,15 @@ async fn check_module_promotion(floor: ReaderFloor, previous_module: Option<&str
     assert_eq!(actor.session.operations().queue, queue);
     assert_eq!(actor.run.as_ref().unwrap().steer_yields.borrow().count(), 0);
     assert!(actor.held_release_pending.is_none());
-    // On a head without selected-turn support the queued send is ordinary and would start once
-    // the live run finishes. Remove it only after checking that neither promotion request touched it.
-    let remaining = if selected {
-        queue
-    } else {
-        actor.append_own(retract_record(FRONT)).await.unwrap();
-        Vec::new()
-    };
+    // Only the pending occurrence is under test; withdraw it before the live run can release it.
+    actor.append_own(retract_record(FRONT)).await.unwrap();
     gate.notify_one();
     tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, actor.run_to_end())
         .await
         .unwrap();
-    assert_eq!(actor.session.operations().queue, remaining);
+    assert!(actor.session.operations().queue.is_empty());
     assert_eq!(run_starts_after(&actor.session, 0).await, [None]);
     assert_eq!(runner.provider.inner.calls().len(), 1);
-}
-
-#[tokio::test]
-async fn selected_turn_retraction_releases_two_idle_sends_in_order_after_an_earlier_start() {
-    const LAST: &str = "sub-last";
-    let (mut session, backend, mut parts) = fresh().await;
-    record_started_use(&mut session).await;
-    session
-        .append(
-            &[
-                send_record(&mut parts, FRONT, "selected", true),
-                send_record(&mut parts, NEXT, "A", false),
-                send_record(&mut parts, LAST, "B", false),
-            ],
-            true,
-        )
-        .await
-        .unwrap();
-    let before = session.next_seq();
-    session.close().await.unwrap();
-    let runner = Arc::new(executor(
-        vec![text_step("a1", "one"), text_step("a2", "two")],
-        None,
-    ));
-    let (commands, actor) = reopen(backend, runner.clone(), &parts).await;
-    idle(&commands).await;
-    assert!(runner.provider.inner.calls().is_empty());
-    assert_eq!(
-        tests::retract(&commands, FRONT).await,
-        RetractOutcome::Retracted
-    );
-
-    broca_test_support::wait_until(
-        "both followers reach the provider without another command",
-        || async {
-            let count = runner.provider.inner.calls().len();
-            (count == 2)
-                .then_some(())
-                .ok_or_else(|| format!("{count} model calls"))
-        },
-    )
-    .await;
-    idle(&commands).await;
-    drop(commands);
-    let session = actor.await.unwrap();
-    assert!(session.operations().queue.is_empty());
-    assert_eq!(runner.provider.inner.calls().len(), 2);
-    assert_eq!(
-        run_starts_after(&session, before).await,
-        [Some(NEXT.into()), Some(LAST.into())]
-    );
 }
 
 #[tokio::test]

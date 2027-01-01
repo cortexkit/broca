@@ -75,8 +75,10 @@ async fn fixture(
     original: Original,
 ) -> (Rig, Actor, Arc<Ends>) {
     let (rig, mut actor, mut start) = ordinary_start(Cipher::None).await;
-    start.refuse_spend_limit = marked_run.then_some(true);
     start.auth_selection = Some(routed());
+    if marked_run {
+        endings::paid_start(&mut start);
+    }
     let mut records = queued(&mut actor, "sub-mode-seed", true, None);
     records.push(retract("sub-mode-seed"));
     if selected_reader {
@@ -93,9 +95,7 @@ async fn fixture(
         let marked = matches!(original, Original::Marked | Original::MarkedThenOrdinary);
         let send = interrupt(&mut actor, "marked", marked);
         append(&mut actor, &[send]).await;
-        if marked {
-            queue_changes::hide_folded_mode(&mut actor, MARKED).await;
-        } else if original == Original::Missing {
+        if original == Original::Missing {
             let pending = actor.session.operations.queue[0].clone();
             append(&mut actor, &[retract(MARKED)]).await;
             actor.session.operations.queue.push(pending);
@@ -113,12 +113,21 @@ async fn fixture(
     // Keep the run's own history readable even if the original interrupt record in the older
     // segment is damaged.
     let mut records = vec![Record::RunStart(start)];
+    if marked_run {
+        records.extend([endings::step_start(), endings::refusal()]);
+    }
     records.extend(paused.map(pause));
     append(&mut actor, &records).await;
     let mut actor = rig.reopen(actor).await;
     assert!(actor.reads_refusal_mode());
     assert_eq!(actor.reads_selected_turns(), selected_reader);
-    assert_eq!(actor.session.operations.marked_send_count, 0);
+    assert_eq!(
+        actor.session.operations.marked_send_count,
+        usize::from(matches!(
+            original,
+            Original::Marked | Original::MarkedThenOrdinary
+        ))
+    );
     if original == Original::Damaged {
         let change = damaged_segment.unwrap().change;
         let object = format!("{}/l", broca_session_store::codec::hex(&change.0));
@@ -166,7 +175,7 @@ async fn refusal_order_interrupt_original_governs_cold_and_open_run_status() {
         for (marked_run, pause) in [
             (false, Some(PauseReason::AuthRequired)),
             (false, Some(PauseReason::Restart)),
-            (true, Some(PauseReason::AuthRequired)),
+            (true, Some(PauseReason::Restart)),
             (true, None),
         ] {
             for original in [
@@ -178,7 +187,13 @@ async fn refusal_order_interrupt_original_governs_cold_and_open_run_status() {
             ] {
                 let (rig, mut actor, ends) =
                     fixture(selected_reader, marked_run, pause, original).await;
-                let cancels = matches!(original, Original::Ordinary | Original::MarkedThenOrdinary);
+                let expected_starts: &[&str] = match original {
+                    Original::Ordinary => &["ordinary"],
+                    Original::Marked => &["marked"],
+                    Original::MarkedThenOrdinary => &["marked", "ordinary"],
+                    Original::Damaged | Original::Missing => &[],
+                };
+                let cancels = !expected_starts.is_empty();
                 let state = if pause.is_some() { "paused" } else { "active" };
                 assert_eq!(
                     cold_state(&actor).await,
@@ -200,7 +215,11 @@ async fn refusal_order_interrupt_original_governs_cold_and_open_run_status() {
                     );
                 }
                 let before = actor.session.position();
-                let probe = (!cancels).then(|| CloseOutProbe::attach(&mut actor));
+                let probe = if cancels {
+                    None
+                } else {
+                    Some(CloseOutProbe::attach(&mut actor).await)
+                };
                 // A routed sign-in pause can have its own probe. Keep its dependencies unready
                 // so the test observes only the work the interrupt can authorize.
                 let registry =
@@ -208,22 +227,27 @@ async fn refusal_order_interrupt_original_governs_cold_and_open_run_status() {
                 actor.registry = registry.as_ref().map(|registry| registry.handle());
                 actor.recover().await;
                 if cancels {
-                    finish(&mut actor, RUN, RunFinishReason::Cancelled).await;
+                    let records = finish(&mut actor, RUN, RunFinishReason::Cancelled).await;
                     let ends = ends.0.lock().unwrap();
-                    assert_eq!(ends.len(), 1);
-                    assert_eq!(ends[0].reason, RunFinishReason::Cancelled);
+                    assert_eq!(
+                        ends.iter()
+                            .filter(|end| end.reason == RunFinishReason::Cancelled)
+                            .count(),
+                        1
+                    );
                     assert_eq!(ends[0].admission_id, "admission");
-                    if original == Original::Ordinary {
-                        assert!(queue_ids(&actor).is_empty());
-                        assert_eq!(rig.calls(), 1);
-                        assert_eq!(
-                            actor.session.operations.run.as_ref().unwrap().run_id,
-                            "ordinary"
-                        );
-                    } else {
-                        assert_eq!(queue_ids(&actor), [MARKED, "sub-ordinary"]);
-                        assert_eq!(rig.calls(), 0);
-                    }
+                    let starts: Vec<_> = records
+                        .iter()
+                        .filter_map(|(_, record)| match record {
+                            Record::RunStart(start) if start.run_id != RUN => {
+                                Some(start.run_id.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(starts, expected_starts);
+                    assert!(queue_ids(&actor).is_empty());
+                    assert_eq!(rig.calls(), expected_starts.len());
                 } else {
                     assert_open_state(&mut actor, state).await;
                     assert_eq!(actor.session.position(), before, "recovery wrote a record");

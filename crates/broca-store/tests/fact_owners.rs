@@ -97,6 +97,7 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
                     ..Usage::default()
                 },
                 usage_owned_by_attempt: false,
+                credit_details: Default::default(),
                 retries_used: 0,
                 service_tier_used: None,
                 speed_used: None,
@@ -114,6 +115,7 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
     ];
     let attempts = [AttemptEvidence {
         service_tiers: None,
+        credit_details: Default::default(),
         seq: 15,
         step_id: 1,
         attempt: 1,

@@ -332,8 +332,8 @@ fn rebuild_with_read_dir(
                 if path.extension().is_none_or(|extension| extension != "json") {
                     continue;
                 }
-                // A listed cut is fencing authority, so losing it before reading must
-                // fail closed rather than publish an incomplete index.
+                // Retention takes the index lock before unlinking, so a listed cut lost
+                // here still indicates a broken scan. Do not publish an incomplete index.
                 let state: Value = match read_json(&path) {
                     Ok(Some(state)) => state,
                     Ok(None) => {
@@ -373,7 +373,7 @@ fn rebuild_with_read_dir(
     Ok(None)
 }
 
-fn listed_boot_entry(
+pub(super) fn listed_boot_entry(
     directory: &Path,
     entry: io::Result<fs::DirEntry>,
 ) -> io::Result<Option<fs::DirEntry>> {
@@ -435,24 +435,80 @@ fn cut_path(state_root: &Path, cut_id: &str) -> PathBuf {
         .join(format!("{cut_id}.json"))
 }
 
+/// Remove a cut proved terminal under its cut lease. An activation can still be needed to
+/// suppress a waiting import of the same session, including when boot rebuilds the index.
+pub fn remove_finished_cut(
+    state_root: &Path,
+    cut_path: &Path,
+    activated_refs: &[&str],
+) -> io::Result<bool> {
+    let cuts = state_root.join("agent-data/cuts");
+    if cut_path.parent() != Some(cuts.as_path()) {
+        return Err(invalid("cut is not in the cuts directory"));
+    }
+    let _lock = write_lock(state_root)?;
+    if !activated_refs.is_empty() {
+        for entry in fs::read_dir(cuts)? {
+            let path = entry?.path();
+            if path == cut_path || path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let state: Value = read_json(&path)?.ok_or_else(|| invalid("cut state disappeared"))?;
+            if waiting(&state)
+                .iter()
+                .any(|name| activated_refs.contains(name))
+            {
+                return Ok(false);
+            }
+            // Unlike a normal lookup, forgetting cannot use a malformed import to prove absence.
+            if state.pointer("/intent/op").and_then(Value::as_str) == Some("import")
+                || step(&state) == Some("imported")
+            {
+                named_sessions(&state)?;
+            }
+        }
+    }
+    unlink(cut_path)?;
+    Ok(true)
+}
+
 fn scan_arrivals(state_root: &Path) -> io::Result<Arrivals> {
+    scan_arrivals_with_read_dir(state_root, |path| fs::read_dir(path))
+}
+
+fn scan_arrivals_with_read_dir(
+    state_root: &Path,
+    read_dir: impl FnOnce(&Path) -> io::Result<fs::ReadDir>,
+) -> io::Result<Arrivals> {
     let mut arrivals = Arrivals::default();
-    let entries = match fs::read_dir(state_root.join("agent-data/cuts")) {
+    let directory = state_root.join("agent-data/cuts");
+    let entries = match read_dir(&directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(arrivals),
         Err(error) => return Err(error),
     };
     for entry in entries {
-        let path = entry?.path();
+        let Some(entry) = listed_boot_entry(&directory, entry)? else {
+            continue;
+        };
+        let path = entry.path();
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let state: Value = read_json(&path)?.ok_or_else(|| invalid("cut state disappeared"))?;
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        // The timestamp and the state must come from the same file, even if a writer
+        // replaces it or retention removes its directory entry during the read.
+        let saved = file.metadata()?.modified()?;
+        let state = serde_json::from_reader(io::BufReader::new(file)).map_err(invalid)?;
         let cut_id = path
             .file_stem()
             .and_then(|name| name.to_str())
             .ok_or_else(|| invalid("invalid cut path"))?;
-        arrivals.add(cut_id, &state, saved_at(&path)?);
+        arrivals.add(cut_id, &state, saved);
     }
     Ok(arrivals)
 }

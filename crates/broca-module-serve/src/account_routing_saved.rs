@@ -200,6 +200,7 @@ pub async fn replay_saved_admission(
             decision_id,
             service_tier_chosen,
             budget_hold,
+            paid_credits,
             limits,
         } => {
             let original_pick = offered.offers_for_method(&account_id, &credential_id, method)
@@ -246,6 +247,7 @@ pub async fn replay_saved_admission(
             );
             decision.conversation_key = Some(params.conversation_key.clone());
             decision.conversation_key_source = Some(saved.conversation_key_source.clone());
+            decision.paid_credits = paid_credits.then_some(PaidCredits);
             Ok(AccountChoice::Routed {
                 account_id,
                 credential_id,

@@ -1,8 +1,10 @@
-//! Exclusive ownership of folder evidence at one exact run-index path and bind.
+//! Folder evidence at one exact run-index path and bind. Retirement excludes its live users.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use broca_protocol::BindIdentity;
 
@@ -22,24 +24,29 @@ impl From<&BindIdentity> for BindKey {
 }
 
 enum Slot {
-    Claimed,
+    Claimed(Option<Weak<Fence>>),
     AfterFailure {
         generation: u64,
         pending: Option<Failure>,
+        uncertain: bool,
     },
 }
 
 type Key = (OsString, BindKey);
-type Fences = HashMap<Key, Slot>;
+#[derive(Default)]
+struct Fences {
+    slots: HashMap<Key, Slot>,
+    closing: HashSet<Key>,
+}
 // Only a write failure needs state after the last ticket and writer leave.
 static FENCES: LazyLock<Mutex<Fences>> = LazyLock::new(Mutex::default);
+static RELEASED: Condvar = Condvar::new();
 
 #[derive(Default)]
 pub(super) struct Fence {
     pub(super) state: Mutex<BindState>,
-    #[cfg(test)]
+    pub(super) closing: AtomicBool,
     pub(super) in_flight: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
     pub(super) abandoned: std::sync::atomic::AtomicUsize,
 }
 
@@ -49,6 +56,8 @@ pub(super) struct BindState {
     pub(super) retired: bool,
     pub(super) generation: u64,
     pub(super) failure: Option<Failure>,
+    pub(super) starts: std::collections::BTreeMap<u64, usize>,
+    pub(super) uncertain: bool,
 }
 
 pub(super) struct Failure {
@@ -70,7 +79,6 @@ impl BindState {
             .expect("folder fence exhausted");
     }
 
-    #[cfg(test)]
     pub(super) fn absorb_abandoned(&mut self, fence: &Fence) {
         let flags = fence.abandoned.swap(0, std::sync::atomic::Ordering::AcqRel);
         if self.retired {
@@ -82,40 +90,98 @@ impl BindState {
     }
 }
 
-pub(super) struct Claim {
+pub(crate) struct Claim {
     key: Key,
-    pub(super) fence: Fence,
+    pub(super) fence: Arc<Fence>,
 }
 
 impl Claim {
     pub(super) fn take(path: &OsStr, bind: &BindIdentity) -> Option<Self> {
+        Self::acquire(path, bind, false)
+    }
+
+    pub(super) fn join(path: &OsStr, bind: &BindIdentity) -> Option<Self> {
+        Self::acquire(path, bind, true)
+    }
+
+    fn acquire(path: &OsStr, bind: &BindIdentity, share: bool) -> Option<Self> {
         let key = (path.to_owned(), BindKey::from(bind));
+        let mut entries = FENCES.lock().expect("folder fence registry poisoned");
+        if entries.closing.contains(&key) {
+            return None;
+        }
+        Self::acquire_slot(&mut entries.slots, key, share)
+    }
+
+    pub(super) fn take_after_live(
+        path: &OsStr,
+        bind: &BindIdentity,
+        bound: Duration,
+    ) -> Option<Self> {
+        let key = (path.to_owned(), BindKey::from(bind));
+        let until = Instant::now() + bound;
+        let mut entries = FENCES.lock().expect("folder fence registry poisoned");
+        if !entries.closing.insert(key.clone()) {
+            return None;
+        }
+        Self::set_closing(&entries, &key, true);
+        while let Some(Slot::Claimed(Some(_))) = entries.slots.get(&key) {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                Self::set_closing(&entries, &key, false);
+                entries.closing.remove(&key);
+                return None;
+            }
+            entries = RELEASED
+                .wait_timeout(entries, remaining)
+                .expect("folder fence registry poisoned")
+                .0;
+        }
+        entries.closing.remove(&key);
+        Self::acquire_slot(&mut entries.slots, key, false)
+    }
+
+    fn set_closing(entries: &Fences, key: &Key, closing: bool) {
+        if let Some(Slot::Claimed(Some(fence))) = entries.slots.get(key) {
+            if let Some(fence) = fence.upgrade() {
+                fence.closing.store(closing, Ordering::Release);
+            }
+        }
+    }
+
+    fn acquire_slot(entries: &mut HashMap<Key, Slot>, key: Key, share: bool) -> Option<Self> {
         let mut fence = Fence::default();
-        let prior = FENCES
-            .lock()
-            .expect("folder fence registry poisoned")
-            .insert(key.clone(), Slot::Claimed);
+        if let Some(Slot::Claimed(existing)) = entries.get(&key) {
+            let fence = share.then_some(existing.as_ref()).flatten()?.upgrade()?;
+            return Some(Self { key, fence });
+        }
+        let prior = entries.remove(&key);
         match prior {
-            Some(Slot::Claimed) => return None,
             Some(Slot::AfterFailure {
                 generation,
                 pending,
+                uncertain,
             }) => {
                 let state = fence.state.get_mut().expect("new fence");
                 state.generation = generation;
                 state.failure = pending;
+                state.uncertain = uncertain;
             }
             None => {}
+            Some(Slot::Claimed(_)) => unreachable!("checked the slot under the registry lock"),
         }
+        let fence = Arc::new(fence);
+        entries.insert(
+            key.clone(),
+            Slot::Claimed(share.then(|| Arc::downgrade(&fence))),
+        );
         Some(Self { key, fence })
     }
 
-    #[cfg(test)]
     pub(super) fn is_for_path(&self, path: &OsStr) -> bool {
         self.key.0 == path
     }
 
-    #[cfg(test)]
     pub(super) fn is_for_bind(&self, bind: &BindIdentity) -> bool {
         self.key.1 == BindKey::from(bind)
     }
@@ -126,6 +192,7 @@ pub(super) fn registered(path: &OsStr, bind: &BindIdentity) -> bool {
     FENCES
         .lock()
         .expect("folder fence registry poisoned")
+        .slots
         .contains_key(&(path.to_owned(), BindKey::from(bind)))
 }
 
@@ -134,16 +201,18 @@ pub(super) fn closed_slot(path: &OsStr, bind: &BindIdentity) -> Option<(u64, Opt
     match FENCES
         .lock()
         .expect("folder fence registry poisoned")
+        .slots
         .get(&(path.to_owned(), BindKey::from(bind)))
     {
         Some(Slot::AfterFailure {
             generation,
             pending,
+            ..
         }) => Some((
             *generation,
             pending.as_ref().map(|failure| failure.heard_folder),
         )),
-        Some(Slot::Claimed) => panic!("folder bind still claimed"),
+        Some(Slot::Claimed(_)) => panic!("folder bind still claimed"),
         None => None,
     }
 }
@@ -152,29 +221,34 @@ impl Drop for Claim {
     fn drop(&mut self) {
         // Queued writes also own the observation claim, even when their waiters vanish.
         // The last owner needs no bind lock or I/O to hand off a pending failure.
-        let fence = &mut self.fence;
-        #[cfg(test)]
-        debug_assert_eq!(*fence.in_flight.get_mut(), 0);
-        let state = std::mem::take(fence.state.get_mut().expect("folder bind lock poisoned"));
-        #[cfg(test)]
-        let state = {
-            let mut state = state;
-            state.absorb_abandoned(fence);
-            state
-        };
         let mut entries = FENCES.lock().expect("folder fence registry poisoned");
+        // Drop the strong reference under the registry lock: another claim cannot become
+        // the last owner until this one has handed the entry back.
+        let fence = std::mem::take(&mut self.fence);
+        let Ok(fence) = Arc::try_unwrap(fence) else {
+            return;
+        };
+        debug_assert_eq!(
+            fence.in_flight.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let mut state =
+            std::mem::take(&mut *fence.state.lock().expect("folder bind lock poisoned"));
+        state.absorb_abandoned(&fence);
         // Invalidation discards the old folder, not the failure generation. Only a fresh
         // observation on a live claim settles it. No ticket can outlive that claim.
-        if state.failure.is_some() || (state.retired && state.generation != 0) {
-            entries.insert(
+        if state.failure.is_some() || state.uncertain || (state.retired && state.generation != 0) {
+            entries.slots.insert(
                 std::mem::take(&mut self.key),
                 Slot::AfterFailure {
                     generation: state.generation,
                     pending: state.failure,
+                    uncertain: state.uncertain,
                 },
             );
         } else {
-            entries.remove(&self.key);
+            entries.slots.remove(&self.key);
         }
+        RELEASED.notify_all();
     }
 }

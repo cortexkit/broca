@@ -121,6 +121,7 @@ impl broca_core::provider::Provider for Probe {
                 cached_input_tokens: Some(1_000),
                 ..Default::default()
             },
+            provider_paid_credits: None,
             served_account_ref: None,
             ratelimit_headers: Vec::new(),
             http_status: 200,

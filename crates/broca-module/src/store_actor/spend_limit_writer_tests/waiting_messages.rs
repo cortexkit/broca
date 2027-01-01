@@ -37,7 +37,12 @@ fn paused_for(reason: PauseReason) -> Record {
 impl Fixture {
     /// Sends [`MESSAGE`] into the run, and checks that its sender hears that it arrived.
     pub(super) async fn steer(&mut self) {
+        self.steer_with_spending(false).await;
+    }
+
+    pub(super) async fn steer_with_spending(&mut self, refuse_spend_limit: bool) {
         let mut message = request(MESSAGE);
+        message.refuse_spend_limit = refuse_spend_limit;
         // The session's first send named its tools; a later one leaves them out.
         message.tools = None;
         let (reply, result) = oneshot::channel();

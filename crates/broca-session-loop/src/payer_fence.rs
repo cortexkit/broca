@@ -32,6 +32,21 @@ impl PayerFence {
         Arc::new(FencedSend {
             fence: self.clone(),
             linked,
+            #[cfg(all(debug_assertions, feature = "test-hooks"))]
+            run_id: None,
+        })
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    pub fn observed_handoff(
+        &self,
+        linked: Option<Arc<dyn HandoffCheck>>,
+        run_id: &str,
+    ) -> Arc<dyn HandoffCheck> {
+        Arc::new(FencedSend {
+            fence: self.clone(),
+            linked,
+            run_id: Some(Arc::from(run_id)),
         })
     }
 }
@@ -39,6 +54,8 @@ impl PayerFence {
 struct FencedSend {
     fence: PayerFence,
     linked: Option<Arc<dyn HandoffCheck>>,
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    run_id: Option<Arc<str>>,
 }
 
 #[async_trait]
@@ -52,6 +69,8 @@ impl HandoffCheck for FencedSend {
         Ok(Box::new(FencedClaim {
             fence: self.fence.clone(),
             linked,
+            #[cfg(all(debug_assertions, feature = "test-hooks"))]
+            run_id: self.run_id.clone(),
         }))
     }
 }
@@ -59,6 +78,8 @@ impl HandoffCheck for FencedSend {
 struct FencedClaim {
     fence: PayerFence,
     linked: Option<Box<dyn HandoffClaim>>,
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    run_id: Option<Arc<str>>,
 }
 
 impl HandoffClaim for FencedClaim {
@@ -67,6 +88,18 @@ impl HandoffClaim for FencedClaim {
         match self.linked {
             Some(claim) => claim.claim(),
             None => Ok(()),
+        }
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    fn claim_observed_http(self: Box<Self>, attempt: u32) -> Result<Option<String>, ProviderError> {
+        self.fence.check().map_err(PayerFailure::provider_error)?;
+        match self.linked {
+            Some(claim) => claim.claim_observed_http(attempt),
+            None => Ok(self
+                .run_id
+                .as_deref()
+                .and_then(|run| crate::billing_evidence::record_ordinary(run, attempt))),
         }
     }
 }

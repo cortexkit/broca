@@ -6,6 +6,7 @@ use serde_json::Value;
 pub(crate) struct Projection {
     pub(crate) reason: &'static str,
     pub(crate) cause: Option<&'static str>,
+    pub(crate) detail: Option<Box<Value>>,
 }
 
 /// A pre-start spending refusal uses the ordinary retraction format. Only an error
@@ -15,11 +16,15 @@ pub(crate) fn project(
     stored: Option<&Value>,
     run: &str,
 ) -> Option<Projection> {
-    if *reason != SendEndReason::StartRefused {
+    let stored = stored?;
+    let failure = QueuedAdmissionFailure::deserialize(stored).ok()?;
+    if failure.run_id.0 != run {
         return None;
     }
-    let failure = QueuedAdmissionFailure::deserialize(stored?).ok()?;
-    if failure.run_id.0 != run {
+    if *reason == SendEndReason::SpendLimitReached {
+        return from_run_error(&stored["error"]);
+    }
+    if *reason != SendEndReason::StartRefused {
         return None;
     }
     match (
@@ -31,15 +36,27 @@ pub(crate) fn project(
             cause: cause
                 .filter(|cause| *cause == "database_damaged")
                 .map(|_| "database_damaged"),
+            detail: None,
         }),
         (broca_wire::ACCOUNT_SELECTION_FINAL, Some(SPENDING_PLACEMENT_CHANGED)) => {
             Some(Projection {
                 reason: "start_refused",
                 cause: Some(SPENDING_PLACEMENT_CHANGED),
+                detail: None,
             })
         }
         _ => None,
     }
+}
+
+pub(super) fn from_run_error(error: &Value) -> Option<Projection> {
+    Some(Projection {
+        reason: broca_protocol::spend_budget::SPEND_LIMIT_REACHED,
+        cause: None,
+        detail: Some(Box::new(
+            broca_protocol::SpendDeclined::limit_from_error(error)?.clone(),
+        )),
+    })
 }
 
 #[test]

@@ -195,6 +195,7 @@ async fn every_provider_outcome_states_its_spend() {
             code,
             retry_after_ms: None,
             reported: None,
+            credential_refusal_proof: None,
         }
     };
     let cases: Vec<Case> = vec![
@@ -404,6 +405,7 @@ async fn internal_retry_does_not_send_again_when_spend_is_unknown() {
                 provider_code: None,
                 may_have_spent: true,
                 reported: None,
+                credential_refusal_proof: None,
             }
         } else {
             ProviderReply::Unconnected("not sent".into())

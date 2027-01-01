@@ -1,7 +1,7 @@
-use super::{described, machine_residence_blocks_deletion, Deleting, RetentionService};
+use super::{described, Deleting, RetentionService};
 use crate::store_open::StoreRuntime;
 use broca_protocol::BindIdentity;
-use broca_records::session_storage::StorageClass;
+use broca_records::{move_fence, session_storage::StorageClass};
 use broca_session_store::{
     backend::SessionAddr,
     expired::{self, ForgetMarkers},
@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 /// How long a deleted session still answers that it is gone, `expired` or `unknown_session`, rather
 /// than like one that was never used: a reader that learns of the deletion late can rely on it.
-const FORGET_AFTER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+pub(super) const FORGET_AFTER_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// A pass starts once an hour and pauses between addresses while runs are active, so a window this
 /// size takes a few minutes of the hour at most. A computer with 270,000 expired addresses gets
 /// through one round in under six days.
@@ -191,17 +191,9 @@ fn forget_under_lease(
     {
         return Err("expiry marker and leased session have different identities".into());
     }
-    if files_remain(runtime, addr)?
-        || machine_residence_blocks_deletion(runtime, key)?.is_some()
-        || runtime.check_waits(key).is_err()
-        || broca_records::move_fence::left::read_left(state_root, &addr.0)
-            .map_err(|error| error.to_string())?
-            .is_some()
-        || runtime
-            .part_held_by(addr)
-            .map_err(|error| error.to_string())?
-            .is_some()
-        || crate::late_results_store::retention_block_reason(state_root, &addr.0)?.is_some()
+    let names = crate::store_open::left::names_in_moves(key);
+    if address_remains(runtime, addr)?
+        || move_refs_remain(state_root, &names.each_ref().map(String::as_str))?
     {
         return Ok(());
     }
@@ -225,6 +217,41 @@ fn forget_under_lease(
         return Ok(());
     }
     markers.remove(floor).map_err(described)
+}
+
+/// Even without a head, a session may still have work or a fence. Forgetting the session's
+/// address or its finished cut must prove these artifacts absent.
+pub(super) fn address_remains(runtime: &StoreRuntime, addr: &SessionAddr) -> Result<bool, String> {
+    let state_root = runtime.state_root();
+    Ok(files_remain(runtime, addr)?
+        || exists(&move_fence::moving_path(state_root, &addr.0))?
+        || move_fence::moved_names(state_root)
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|(name, _)| name == &addr.0)
+        || move_fence::left::read_left(state_root, &addr.0)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        || runtime
+            .part_held_by(addr)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        || crate::late_results_store::retention_block_reason(state_root, &addr.0)?.is_some())
+}
+
+pub(super) fn move_refs_remain(root: &Path, names: &[&str]) -> Result<bool, String> {
+    for name in names {
+        if move_fence::cut_fence(root, name)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(!names.is_empty()
+        && !move_fence::waiting_imports(root, names)
+            .map_err(|error| error.to_string())?
+            .is_empty())
 }
 
 fn files_remain(runtime: &StoreRuntime, addr: &SessionAddr) -> Result<bool, String> {
@@ -258,7 +285,7 @@ fn inventory(root: &Path) -> Result<Option<SessionInventory>, String> {
         .map_err(|error| error.to_string())
 }
 
-fn exists(path: &Path) -> Result<bool, String> {
+pub(super) fn exists(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),

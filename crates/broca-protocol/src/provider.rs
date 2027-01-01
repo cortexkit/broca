@@ -284,7 +284,7 @@ pub struct ModelAttempt {
     /// Boxed because it is empty on most attempts and every provider event carries this type.
     #[serde(skip)]
     pub account_observation: Box<AttemptAccountObservation>,
-    /// Raw service tier and speed reported by this attempt's response, never recorded.
+    /// Evidence reported by this attempt's response, not serialized with the transport trace.
     #[serde(skip)]
     pub tier_observation: Option<Box<AttemptTierObservation>>,
     /// Runner-local cost evidence for a request without a complete reply. The session loop
@@ -297,6 +297,8 @@ pub struct ModelAttempt {
 pub struct AttemptTierObservation {
     pub service_tier_used: Option<String>,
     pub speed_used: Option<String>,
+    /// Whether the provider says this send used paid credits. `None` means no statement.
+    pub provider_paid_credits: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,7 +507,12 @@ pub struct AttemptAccountObservation {
     /// Present only when the provider refused this attempt saying, in its structured error, that
     /// the model the attempt was sent to is retired.
     pub model_retired: Option<AttemptModelRetired>,
+    /// Proof from a complete, matching HTTP rejection. It is not stored in the attempt log.
+    pub empty_balance_proof: Option<EmptyBalanceProof>,
 }
+
+mod prepaid_rejection;
+pub use prepaid_rejection::{EmptyBalanceProof, PrepaidRejection};
 
 /// A provider's structured statement that the model an attempt was sent to is retired, as the
 /// transport recognised it. Only exact, provider-specific refusals produce one; the message text
@@ -776,6 +783,7 @@ mod tests {
         attempt.tier_observation = Some(Box::new(AttemptTierObservation {
             service_tier_used: Some("Raw-Tier".into()),
             speed_used: Some("Raw-Speed".into()),
+            provider_paid_credits: Some(false),
         }));
         let serialized = serde_json::to_string(&attempt).unwrap();
         assert_eq!(serialized, legacy);

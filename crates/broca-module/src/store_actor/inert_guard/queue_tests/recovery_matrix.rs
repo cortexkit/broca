@@ -1,7 +1,6 @@
-use super::endings::{open_call, refusal, step_end, step_start, tool_turn, RUN};
+use super::endings::{refusal, step_end, step_start, tool_turn, RUN};
 use super::*;
 use crate::executor::{WarmError, WarmJob, WarmResult};
-use crate::held_slots::{HeldIntake, HeldSlots, HELD_UNTIL_RESTART};
 use crate::store_actor::{sign_in_probe_tests::registry_over, tests::request};
 use broca_records::floor::PREPAID_REFUSAL_FEATURE;
 use broca_session_store::record::{AuthRefrozen, Billed, Record, Retraction};
@@ -230,6 +229,7 @@ async fn recover_evidence(
         append(
             &mut actor,
             &[Record::AuthRefrozen(AuthRefrozen {
+                replaces: None,
                 run_id: RUN.into(),
                 ts_ms: None,
                 auth_selection: selection(NEW_KEY, "second-decision"),
@@ -330,70 +330,13 @@ async fn recovery_driver_matrix_cuts_before_and_after_refusal_move_and_terminal(
     .expect("record boundary recovery finishes");
 }
 
-async fn assert_not_resumed(actor: &mut Actor) {
-    let (reply, result) = oneshot::channel();
-    actor.handle(LineageCmd::ResumeHeld { reply }).await;
-    assert_eq!(
-        result.await.unwrap(),
-        Err(unserved("resuming this stored run"))
-    );
-    let (reply, result) = oneshot::channel();
-    actor.handle(LineageCmd::ResumeRestart { reply }).await;
-    assert!(matches!(
-        result.await.unwrap(),
-        Ok(RestartRecovery::NotResumed)
-    ));
-}
-
-async fn late_result(actor: &mut Actor) {
-    use broca_core::tool_plane::LateResultRegistration;
-    use broca_protocol::content::{ToolOutput, ToolResult};
-    let tool_call_id = broca_protocol::ToolCallId("call-1".into());
-    let (reply, answer) = oneshot::channel();
-    actor
-        .handle(LineageCmd::AcceptHeldResult {
-            entry: Box::new(HeldIntake {
-                slots: HeldSlots::new(),
-                registration: LateResultRegistration {
-                    lineage: ADDR.into(),
-                    call_key: "held-key".into(),
-                    module: "test-tools".into(),
-                    bind: bind(),
-                    scope: None,
-                    routed: false,
-                },
-                tool_call_id: tool_call_id.clone(),
-                event_id: "late-event".into(),
-                result: Some(
-                    ToolResult {
-                        tool_call_id,
-                        output: ToolOutput::Text {
-                            text: "late answer".into(),
-                        },
-                        cut: None,
-                        provider_error_code: None,
-                        refused: false,
-                        is_error: false,
-                    }
-                    .into(),
-                ),
-            }),
-            reply,
-        })
-        .await;
-    assert!(matches!(answer.await.unwrap(), Err(reason) if reason == HELD_UNTIL_RESTART));
-}
-
-async fn recover_tools(cipher: Cipher, checkpoint: bool, marked: bool, held: bool) {
+async fn recover_tools(cipher: Cipher, checkpoint: bool, marked: bool) {
     let (parts, mut start, input) = recorded_start(cipher, request("read it")).await;
     let (rig, mut actor) = Rig::with_parts(cipher, parts).await;
     start.refuse_spend_limit = marked.then_some(true);
     let mut records = vec![Record::RunStart(start)];
     records.extend(input);
     records.extend([step_start(), tool_turn("read"), step_end(1)]);
-    if held {
-        records.extend(open_call(true));
-    }
     append(&mut actor, &records).await;
 
     let probe = Probe::new();
@@ -401,63 +344,44 @@ async fn recover_tools(cipher: Cipher, checkpoint: bool, marked: bool, held: boo
     assert_eq!(names_v30(&actor), marked);
     let before = actor.session.next_seq();
     actor.recover().await;
-    if !marked {
-        actor.run_to_end().await;
-        assert_eq!(
-            probe.runner.provider.inner.calls().len(),
-            1,
-            "model continued after replay"
-        );
-        assert_eq!(
-            *probe
-                .runner
-                .tool_dispatches
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap(),
-            ["call-1"]
-        );
-        assert_eq!(
-            probe
-                .runner
-                .tool_batches
-                .as_ref()
-                .unwrap()
-                .load(Ordering::SeqCst),
-            1
-        );
-        let replayed = actor.session.open_log_records().await.unwrap();
-        assert_eq!(
-            replayed
-                .iter()
-                .filter(|(seq, record)| *seq >= before && matches!(record, Record::ToolReply(_)))
-                .count(),
-            1
-        );
-        assert_eq!(
-            actor.session.operations().run.as_ref().unwrap().finished,
-            Some(RunFinishReason::Completed)
-        );
-        assert!(!names_v30(&actor));
-        actor.session.close().await.unwrap();
-        return;
-    }
-
-    assert_no_side_effects(&actor, before, &probe, "open before tool work").await;
-    assert_not_resumed(&mut actor).await;
-    assert_no_side_effects(&actor, before, &probe, "explicit resume").await;
-    if held {
-        late_result(&mut actor).await;
-        assert_no_side_effects(&actor, before, &probe, "provider result intake").await;
-    }
-    actor.drain().await;
-    assert_no_side_effects(&actor, before, &probe, "drain around held run").await;
-    let mut actor = cut_and_open(actor, &rig, &probe, false).await;
-    let before = actor.session.next_seq();
-    actor.recover().await;
-    assert_no_side_effects(&actor, before, &probe, "second open around held run").await;
-    assert_eq!(actor.unfinished_run().unwrap().run_id, RUN);
+    actor.run_to_end().await;
+    assert_eq!(
+        probe.runner.provider.inner.calls().len(),
+        1,
+        "model continued after replay"
+    );
+    assert_eq!(
+        *probe
+            .runner
+            .tool_dispatches
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap(),
+        ["call-1"]
+    );
+    assert_eq!(
+        probe
+            .runner
+            .tool_batches
+            .as_ref()
+            .unwrap()
+            .load(Ordering::SeqCst),
+        1
+    );
+    let replayed = actor.session.open_log_records().await.unwrap();
+    assert_eq!(
+        replayed
+            .iter()
+            .filter(|(seq, record)| *seq >= before && matches!(record, Record::ToolReply(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        actor.session.operations().run.as_ref().unwrap().finished,
+        Some(RunFinishReason::Completed)
+    );
+    assert_eq!(names_v30(&actor), marked);
     actor.session.close().await.unwrap();
 }
 
@@ -466,8 +390,8 @@ async fn recovery_driver_matrix_tool_replay_and_late_result() {
     tokio::time::timeout(EVENT_HANG_GUARD, async {
         for cipher in CIPHERS {
             for checkpoint in [false, true] {
-                for (marked, held) in [(false, false), (true, false), (true, true)] {
-                    recover_tools(cipher, checkpoint, marked, held).await;
+                for marked in [false, true] {
+                    recover_tools(cipher, checkpoint, marked).await;
                 }
             }
         }
@@ -523,63 +447,42 @@ async fn recover_queue(cipher: Cipher, checkpoint: bool, previous_mode: bool, cu
 
     let probe = Probe::new();
     let mut actor = cut_and_open(actor, &rig, &probe, checkpoint).await;
-    let before = actor.session.next_seq();
     let has_marker = previous_mode || cut != QueueCut::BeforeMarkedSend;
     assert_eq!(names_v30(&actor), has_marker);
     assert!(actor.session.operations().billing_owed.is_empty());
     actor.recover().await;
-    if cut == QueueCut::Retracted {
-        actor.run_to_end().await;
-        assert_eq!(probe.runner.provider.inner.calls().len(), 1);
-        assert_eq!(
-            actor.session.operations().run.as_ref().unwrap().run_id,
-            "next"
-        );
-        assert!(queue_ids(&actor).is_empty());
-        assert!(names_v30(&actor));
-        actor.session.close().await.unwrap();
-        return;
-    }
-    assert_no_side_effects(&actor, before, &probe, "open behind terminal").await;
-    actor.drain().await;
-    assert_no_side_effects(&actor, before, &probe, "ordinary drain").await;
-    actor.wake_queued_send().await;
-    assert_no_side_effects(&actor, before, &probe, "queue timer wake").await;
-    if cut != QueueCut::BeforeMarkedSend {
-        assert!(commands::promote(&mut actor, "marked", "new-promotion")
-            .await
-            .is_err());
-        assert_no_side_effects(&actor, before, &probe, "promotion command").await;
-    }
-    if previous_mode {
-        for idle_auto in [true, false] {
-            let (reply, answer) = oneshot::channel();
-            actor
-                .handle(LineageCmd::Warm {
-                    lineage_id: None,
-                    idle_auto,
-                    reply,
-                })
-                .await;
-            assert!(
-                matches!(answer.await.unwrap(), crate::actor::WarmOutcome::Error(msg) if msg == unserved("session.warm"))
-            );
-            assert_no_side_effects(&actor, before, &probe, "warm command").await;
-        }
-    }
+    actor.run_to_end().await;
+    let starts_follower = matches!(cut, QueueCut::OrdinaryFollower | QueueCut::Retracted);
+    assert_eq!(
+        probe.runner.provider.inner.calls().len(),
+        usize::from(starts_follower)
+    );
+    assert!(queue_ids(&actor).is_empty());
+    let records = actor.session.open_log_records().await.unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|(_, record)| matches!(record,
+                Record::RunStart(start) if start.submission_id.as_deref() == Some("sub-next")
+            ))
+            .count(),
+        usize::from(starts_follower)
+    );
+    assert_eq!(records.iter().filter(|(_, record)| matches!(record,
+        Record::SendEnded(end) if end.submission_id == MARKED && end.reason == Some(json!({"kind":"expired"}))
+    )).count(), usize::from(matches!(cut, QueueCut::MarkedSend | QueueCut::OrdinaryFollower)));
     let mut actor = cut_and_open(actor, &rig, &probe, false).await;
     let before = actor.session.next_seq();
     actor.recover().await;
-    assert_no_side_effects(&actor, before, &probe, "second open behind terminal").await;
+    actor.drain().await;
+    actor.wake_queued_send().await;
+    actor.run_to_end().await;
+    assert_eq!(actor.session.next_seq(), before);
     assert_eq!(
-        queue_ids(&actor),
-        match cut {
-            QueueCut::BeforeMarkedSend => vec![],
-            QueueCut::MarkedSend => vec![MARKED],
-            QueueCut::OrdinaryFollower => vec![MARKED, "sub-next"],
-            QueueCut::Retracted => unreachable!(),
-        }
+        probe.runner.provider.inner.calls().len(),
+        usize::from(starts_follower)
     );
+    assert!(queue_ids(&actor).is_empty());
     actor.session.close().await.unwrap();
 }
 

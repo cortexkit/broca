@@ -1432,9 +1432,12 @@ pub fn with_facts_and_messages(
                     .and(at.rich_ui.cloned());
                 // Only what a model step writes was written under a plan.
                 let plan = matches!(record, Record::Assistant(_)).then_some(at.reply);
-                let reply_cleaning = plan
-                    .and(message)
-                    .and_then(|message| changed_reply_cleaning(message, at.tags.reply_cleaning));
+                // Compaction projects assistant text even when the runner display leaves it raw.
+                let reply_cleaning = plan.and(message).and_then(|message| {
+                    at.tags
+                        .reply_cleaning
+                        .when_text_differs_from_legacy(message)
+                });
                 pending.push(EntryFacts {
                     send_id: facts.send.send_id,
                     client_message_id: facts.send.client_message_id,
@@ -2475,20 +2478,6 @@ fn runner_high_water(conversation: &Conversation, runner: &RunnerTags) -> u64 {
         };
     }
     high
-}
-
-/// Compaction projects assistant text even on routes that don't clean it for runner display.
-/// Store the rule whenever that projection or another exposure could differ from the original.
-fn changed_reply_cleaning(message: &Message, rule: ReplyCleaning) -> Option<ReplyCleaning> {
-    (rule != ReplyCleaning::LEGACY
-        && message.content.iter().any(|block| match block {
-            ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
-                text.contains('§')
-                    && rule.clean(text).text != ReplyCleaning::LEGACY.clean(text).text
-            }
-            _ => false,
-        }))
-    .then_some(rule)
 }
 
 /// A message the numbering walks: a window message, which may hold only its shape, or the

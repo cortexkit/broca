@@ -44,7 +44,7 @@ pub mod openai_decisions;
 pub mod typesafe;
 pub mod workers_ai;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -204,6 +204,7 @@ pub enum ProviderReply {
         retry_after_ms: Option<u64>,
         /// The usage of a 200 whose envelope can't be used.
         reported: Option<Box<ReportedErrorUsage>>,
+        credential_refusal_proof: Option<CredentialRefusalProof>,
     },
     /// An adapter-classified error. Provider codes remain diagnostic, separate from the
     /// role's error code; billing distinguishes rejected requests from possibly paid ones.
@@ -212,6 +213,7 @@ pub enum ProviderReply {
         provider_code: Option<String>,
         may_have_spent: bool,
         reported: Option<Box<ReportedErrorUsage>>,
+        credential_refusal_proof: Option<CredentialRefusalProof>,
     },
     /// No reply: the attempt ran out of time, or the connection failed in a way that may
     /// have come after the request was sent, so the provider may have billed it.
@@ -234,6 +236,45 @@ pub enum ProviderReply {
     /// priced from may not be used now, or because the lease of its account wasn't renewed. This
     /// attempt sent nothing.
     Withheld(String),
+}
+
+/// A payment refusal proven by the provider's own response, separate from the item error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialRefusalProof {
+    OpenAiPrepaidCredit,
+    WorkersAiEntitlement,
+}
+
+/// Read only the fields used for proof, rejecting repeats instead of taking the last value.
+/// Keep nested values raw so the adapter can apply the same check inside its error object.
+fn refusal_fields<'a>(body: &'a str, names: &[&str]) -> Option<BTreeMap<String, &'a RawValue>> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+
+    struct Fields<'a>(&'a [&'a str]);
+
+    impl<'de> Visitor<'de> for Fields<'_> {
+        type Value = BTreeMap<String, &'de RawValue>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a provider error object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, &RawValue>()? {
+                if self.0.contains(&key.as_str()) && fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("repeated provider error field"));
+                }
+            }
+            Ok(fields)
+        }
+    }
+
+    let mut json = serde_json::Deserializer::from_str(body);
+    let fields = json.deserialize_map(Fields(names)).ok()?;
+    json.end().ok()?;
+    Some(fields)
 }
 
 /// Usage and attribution from a response whose answer could not be used.

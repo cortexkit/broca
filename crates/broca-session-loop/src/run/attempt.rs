@@ -5,16 +5,18 @@ use std::sync::Arc;
 
 use broca_core::cache_warm::{RequestContentDigests, SentRequestFacts};
 use broca_core::provider::Provider;
-use broca_protocol::{ModelAttempt, RunId, StepId};
+use broca_protocol::{json::Json, ModelAttempt, RunId, StepId};
+use broca_records::{record::AuthSelection, PaidCreditDetails, PaidCredits};
 use broca_session_store::codec::Digest;
 use broca_session_store::record::{Attempt, Record};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::writer::Writer;
 use crate::{parts::Parts, responses_reasoning::ResponsesReasoningRemovals};
 
 use super::{event_id, Admission, FailedAccountLimitAttempt, LoopError, Seams};
 
+pub(super) mod prepaid;
 mod service_tier;
 pub(super) use service_tier::TierContext;
 
@@ -35,6 +37,7 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
     context: &AttemptContext,
     selection: Option<&broca_records::record::AuthSelection>,
     mut responses_removals: Option<&mut ResponsesReasoningRemovals>,
+    prepaid_fallback: Option<bool>,
 ) -> Result<Option<Box<FailedAccountLimitAttempt>>, LoopError> {
     if let Some(warm) = &seams.keep_warm {
         warm.note_attempt(&attempt);
@@ -53,10 +56,28 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
     seams.provider.annotate_cache_evidence(&mut attempt);
     note_accepted_by_key(seams.provider, &attempt, selection);
     let durable = attempt.outcome != broca_protocol::AttemptOutcome::Complete;
+    let prepaid_refusal = prepaid_fallback.and_then(|has_configured_fallback| {
+        prepaid::refusal(
+            writer.operations().run.as_ref()?,
+            &prepaid::DispatchFacts {
+                run_id,
+                step_id: StepId(step_id),
+                cancelled: seams.cancel.is_cancelled(),
+                has_configured_fallback,
+            },
+            context,
+            selection,
+            &attempt,
+        )
+    });
+    let marked = prepaid_refusal.is_some();
     // The seq the record took, which a writer shared with the session actor knows only once it
     // is appended.
     let evidence = attempt.stopped_usage.take();
     let mut record = attempt_record(run_id, step_id, attempt.clone(), context)?;
+    if let Record::Attempt(attempt) = &mut record {
+        attempt.prepaid_refusal = prepaid_refusal;
+    }
     if evidence.is_some() {
         Box::pin(super::stopped_usage::attach(
             writer,
@@ -75,7 +96,12 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
         .provider
         .cache_attempt_recorded(Some(event_id(writer, seq)));
     if let Some(reports) = &seams.account_reports {
-        reports.attempt_recorded_on(&event_id(writer, seq), seq, &attempt, selection);
+        let event_id = event_id(writer, seq);
+        if marked {
+            reports.prepaid_attempt_recorded(&event_id, seq, &attempt, selection);
+        } else {
+            reports.attempt_recorded_on(&event_id, seq, &attempt, selection);
+        }
     }
     Ok(attempt
         .account_observation
@@ -128,8 +154,8 @@ fn remember_history(writer: &impl Writer, parts: &dyn Parts, run_id: &str, seq: 
 
 /// One HTTP attempt's record, from the provider's evidence. Billing and the session's folded
 /// state read the typed fields; every other field the provider measured is kept as diagnostics
-/// telemetry under the name it has on the provider's evidence. Billing details are absent: no
-/// attempt in this loop is billed through a reservation yet.
+/// telemetry under the name it has on the provider's evidence. The routing estimate and the
+/// provider's statement belong in billing details, not in telemetry.
 /// `context` holds what every attempt of the step shares ([`AttemptContext`]).
 pub(super) fn attempt_record(
     run_id: &str,
@@ -144,6 +170,7 @@ pub(super) fn attempt_record(
         routed_model,
         sent_on_primary,
         service_tier,
+        paid_credits,
     } = context;
     let disposition = account_limit_pause
         .then(|| {
@@ -181,8 +208,21 @@ pub(super) fn attempt_record(
         broca_core::cache_warm::attempt_reached_the_cache(attempt.http_status, &attempt.outcome);
     let request_body_sha256 = digest(take("request_body_sha256"), "request_body_sha256")?;
     let response_body_sha256 = digest(take("response_body_sha256"), "response_body_sha256")?;
-    let billing = service_tier::record(&attempt, service_tier.as_ref(), disposition, fields)
-        .map_err(|error| invalid(&error.to_string()))?;
+    let mut billing = credit_billing(PaidCreditDetails {
+        paid_credits: *paid_credits,
+        provider_paid_credits: attempt
+            .tier_observation
+            .as_deref()
+            .and_then(|observation| observation.provider_paid_credits),
+    });
+    service_tier::record(
+        &attempt,
+        service_tier.as_ref(),
+        disposition,
+        fields,
+        &mut billing,
+    )
+    .map_err(|error| invalid(&error.to_string()))?;
     // Kept beside the provider's evidence; billing reads it (see `crate::billing`).
     if let Some(model) = routed_model {
         fields.insert(
@@ -233,7 +273,7 @@ pub(super) fn attempt_record(
         last_content_at_ms: attempt.content_progress.last_content_at_ms,
         transport: attempt.transport.clone(),
         served_account_ref: attempt.served_account_ref.clone(),
-        billing,
+        billing: billing_json(billing),
         telemetry: telemetry.map(Into::into),
         reached_cache: reached.then_some(true),
         requested_cache_ttl_ms: requested_ttl_ms.filter(|_| reached),
@@ -246,6 +286,25 @@ pub(super) fn attempt_record(
         stopped_after_start: None,
         prepaid_refusal: None,
     })))
+}
+
+pub(super) fn selection_paid_credits(selection: Option<&AuthSelection>) -> Option<PaidCredits> {
+    selection?.account_decision.as_ref()?.paid_credits
+}
+
+pub(super) fn credit_billing(credits: PaidCreditDetails) -> Map<String, Value> {
+    let mut billing = Map::new();
+    if let Some(estimate) = credits.paid_credits {
+        billing.insert("paid_credits".into(), Value::Bool(estimate.into()));
+    }
+    if let Some(statement) = credits.provider_paid_credits {
+        billing.insert("provider_paid_credits".into(), Value::Bool(statement));
+    }
+    billing
+}
+
+pub(super) fn billing_json(billing: Map<String, Value>) -> Option<Json> {
+    (!billing.is_empty()).then(|| Value::Object(billing).into())
 }
 
 /// Stage the facts before appending, since the live observer runs during the append.
@@ -279,6 +338,7 @@ pub(super) fn cut_attempt_record(
     let context = AttemptContext {
         sent_on_primary: cut.routed_model.is_none() && has_configured_fallback,
         service_tier: TierContext::of(admission, cut.routed_model.as_ref()),
+        paid_credits: selection_paid_credits(admission.auth_selection.as_ref()),
         routed_model: cut.routed_model,
         ..AttemptContext::default()
     };
@@ -332,6 +392,8 @@ pub(super) struct AttemptContext {
     pub sent_on_primary: bool,
     /// The logical tier in the actual render selected for this provider call, if any.
     pub service_tier: Option<TierContext>,
+    /// The estimate frozen for the choice this request uses.
+    pub paid_credits: Option<PaidCredits>,
 }
 
 /// What a step's request offers its provider, for the step events that compare requests: its
@@ -355,11 +417,19 @@ impl RequestFacts {
     pub(super) fn of(
         opts: &broca_protocol::request::CallOptions,
         signed_floor: Option<String>,
+        warm_source: Option<&Admission>,
     ) -> Self {
         Self {
             sent: Arc::new(SentRequestFacts {
                 content: RequestContentDigests::of(opts),
                 view_version: opts.applied_view_version,
+                warm_source: warm_source.map(|source| {
+                    Box::new(broca_core::cache_warm::WarmSource {
+                        auth_selection: source.auth_selection.clone(),
+                        render_config: Arc::clone(&source.render_config),
+                        renderer_version: source.renderer_version,
+                    })
+                }),
             }),
             signed_floor,
             removed_reasoning: Vec::new(),
@@ -409,7 +479,7 @@ mod tests {
             text(Role::System, "be brief"),
             text(Role::User, "hello"),
         ]);
-        let facts = RequestFacts::of(&base, Some("m-1".into()));
+        let facts = RequestFacts::of(&base, Some("m-1".into()), None);
         assert_eq!(facts.signed_floor.as_deref(), Some("m-1"));
         assert_eq!(facts.sent.content.system.len(), 64);
         let mut later = base.clone();
@@ -418,12 +488,12 @@ mod tests {
         reminder.turn_system = true;
         later.prompt.push(reminder);
         later.prompt.push(text(Role::User, "more"));
-        let same = RequestFacts::of(&later, None);
+        let same = RequestFacts::of(&later, None, None);
         assert_eq!(same.sent.content, facts.sent.content);
         let mut other = base.clone();
         other.prompt[0] = text(Role::System, "be thorough");
         assert_ne!(
-            RequestFacts::of(&other, None).sent.content.system,
+            RequestFacts::of(&other, None, None).sent.content.system,
             facts.sent.content.system
         );
         let mut tooled = base;
@@ -432,7 +502,7 @@ mod tests {
         }))
         .unwrap()]);
         assert_ne!(
-            RequestFacts::of(&tooled, None).sent.content.tools,
+            RequestFacts::of(&tooled, None, None).sent.content.tools,
             facts.sent.content.tools
         );
     }

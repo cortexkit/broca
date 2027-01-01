@@ -10,8 +10,7 @@ use std::collections::BTreeMap;
 pub(super) fn fixture_session(session: &str) -> bool {
     session.contains("step-events")
         || session.starts_with("step_events_")
-        || (cfg!(all(debug_assertions, feature = "test-answer-check"))
-            && session.starts_with("cf-answer_check_reminds_once-"))
+        || session.starts_with("cf-answer_check_reminds_once-")
 }
 
 #[cfg(feature = "test-clock")]

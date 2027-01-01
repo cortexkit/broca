@@ -8,6 +8,7 @@ struct Tracker {
     listing: watch::Sender<SpendCheckOwner>,
     wake: watch::Sender<()>,
     asks: Mutex<Vec<(Duration, SpendCheckOwner, Value)>>,
+    late: Mutex<Option<LateCallHolds>>,
     must_wait: bool,
 }
 
@@ -24,11 +25,13 @@ impl Tracker {
                 extends_unpriced: true,
                 reports_limits: true,
                 approves_runs: false,
+                releases_unused: false,
                 approves_at_placement: false,
             })
             .0,
             wake: watch::channel(()).0,
             asks: Mutex::default(),
+            late: Mutex::default(),
             must_wait: true,
         }
     }
@@ -77,6 +80,26 @@ impl BudgetOwner for Tracker {
         }
     }
 
+    async fn exact_call_verdict(
+        &self,
+        owner: &SpendCheckOwner,
+        params: Value,
+        _unpriced: bool,
+        cancel: &CancellationToken,
+        deadline: Instant,
+        late: LateCallHolds,
+    ) -> SpendCheckReply {
+        *self.late.lock().unwrap() = Some(late);
+        let guard = RecheckGuard {
+            cancel,
+            known_hold: None,
+            confirm_removal: true,
+            dispatch: ModelDispatch::NothingSent,
+        };
+        self.exact_step_verdict(owner, params, guard, deadline, None)
+            .await
+    }
+
     fn needs_check(&self, _: &AuthSelection) -> bool {
         true
     }
@@ -93,7 +116,7 @@ impl BudgetOwner for Tracker {
     ) -> BudgetReply {
         panic!("a waiting call must use the exact spending route")
     }
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: crate::spend_limit::HoldRelease<'_>) -> bool {
         panic!("this Tracker opens no holds")
     }
 }
@@ -216,29 +239,37 @@ async fn extra_spending_only_returns_each_unused_late_hold_once() {
     let late = LateCallHolds {
         accepted: receiver,
         returned: Arc::default(),
+        went_ahead: Arc::default(),
     };
     drop(accepted);
-    assert!(
-        !late
-            .clone()
-            .should_return("owner".into(), "used".into())
-            .await
-    );
-    assert!(
-        late.clone()
-            .should_return("owner".into(), "unused".into())
-            .await
-    );
-    assert!(
-        !late
-            .clone()
-            .should_return("owner".into(), "unused".into())
-            .await
-    );
-    assert!(
-        late.should_return("another-owner".into(), "used".into())
-            .await
-    );
+    let returning = |issuer: &str, hold: &str| late.clone().returning(issuer.into(), hold.into());
+    let unused = Some(ModelDispatch::NothingSent);
+    assert_eq!(returning("owner", "used").await, None);
+    assert_eq!(returning("owner", "unused").await, unused);
+    assert_eq!(returning("owner", "unused").await, None);
+    assert_eq!(returning("another-owner", "used").await, unused);
+}
+
+/// A hold that arrives after its question timed out is unused only when the call then ended
+/// without a request.
+#[tokio::test(start_paused = true)]
+async fn extra_spending_calls_a_late_hold_unused_only_when_the_call_did_not_go_ahead() {
+    for (must_wait, dispatch) in [
+        (false, ModelDispatch::Unknown),
+        (true, ModelDispatch::NothingSent),
+    ] {
+        let mut tracker = Tracker::new(Duration::from_secs(120));
+        tracker.must_wait = must_wait;
+        let context = CallSpendContext::default();
+        let went_ahead = check_call(&tracker, None, question("call"), &context, false).await;
+        assert_eq!(went_ahead.is_ok(), !must_wait);
+        let late = tracker.late.lock().unwrap().take().expect("the call asked");
+        assert_eq!(
+            late.returning("spending-tracker".into(), "late".into())
+                .await,
+            Some(dispatch)
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

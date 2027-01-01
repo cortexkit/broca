@@ -111,6 +111,7 @@ pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
 use mid_run::{frozen_admission, resumed_admission};
 use model_step::{incomplete_stream, model_step, Step, StepFailure};
+mod paid;
 mod pause;
 mod refused;
 mod spend_check;
@@ -381,7 +382,7 @@ pub struct Seams<'a, P, T> {
 }
 
 impl<'a, P, T> Seams<'a, P, T> {
-    fn is_accepting_drain(&self) -> bool {
+    pub(crate) fn is_accepting_drain(&self) -> bool {
         self.accepting_drain
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -451,6 +452,16 @@ pub trait AccountReports: Send + Sync {
         _selection: Option<&broca_records::record::AuthSelection>,
     ) {
         self.attempt_recorded(event_id, seq, attempt);
+    }
+    /// The attempt will be reported as a durable prepaid refusal before its continuation.
+    fn prepaid_attempt_recorded(
+        &self,
+        event_id: &str,
+        seq: u64,
+        attempt: &ModelAttempt,
+        selection: Option<&broca_records::record::AuthSelection>,
+    ) {
+        self.attempt_recorded_on(event_id, seq, attempt, selection);
     }
     /// The run moved to the account `selection` names at a quota wall, and the record that
     /// says so, at `seq`, is durable. Reported once per move, before any attempt on that
@@ -568,6 +579,11 @@ where
     P: Provider,
     T: ToolPlane,
 {
+    if seams.cancel.is_cancelled() {
+        if let Some(attempt) = sealing::handed_over_attempt(writer, parts, seams, None).await? {
+            writer.append(&[attempt], true).await?;
+        }
+    }
     if let Some(ended) = inert_resume::end_marked(writer, parts, seams).await {
         return ended;
     }
@@ -657,11 +673,10 @@ where
         return Ok(finished(writer, reason));
     }
     let mut resolution = run.resolution();
-    let cancelling_held = seams.cancel.is_cancelled()
-        && run
-            .open_batch
-            .as_ref()
-            .is_some_and(|batch| batch.calls.iter().any(|call| call.held.is_some()));
+    let has_held = run
+        .open_batch
+        .as_ref()
+        .is_some_and(|batch| batch.calls.iter().any(|call| call.held.is_some()));
     // Every record this resume writes goes through a writer that adds entry facts, including
     // the run ends written before anything is resumed below (a refused resume, a stale or
     // missing sign-in, a changed account): such an end closes the tool turn the run left open,
@@ -676,13 +691,48 @@ where
     let contract = admission.compaction_plan_version.is_some();
     let mut placed = Placed::for_run(writer, &admission, contract, runner);
     let writer = &mut placed;
-    // A cancel tripped before a paused run resumes ends it `Cancelled` before anything else a
-    // resume does: nothing is refrozen, no resume is recorded, an account limit isn't waited
-    // on, and no model is called. An interrupt queued behind a paused run ends it this way.
-    if matches!(resolution, Resolution::Paused(_))
-        && seams.cancel.is_cancelled()
-        && !cancelling_held
-    {
+    // A stop already in effect ends the recorded turn, not a new continuation. Close its
+    // tool calls as a stop would, without asking for an account or checking the renderer.
+    if seams.cancel.is_cancelled() {
+        if matches!(resolution, Resolution::Idle(RunFinishReason::Completed))
+            && run_state(writer).natural_end.is_some()
+            && !stops::stop_preceded_last_answer(writer, &admission.run_id).await
+        {
+            return Box::pin(answer_check::resume_idle(
+                writer,
+                parts,
+                &admission,
+                seams,
+                None,
+                RunFinishReason::Completed,
+            ))
+            .await;
+        }
+        if has_held {
+            return close_held_cancelled(writer, seams, &admission).await;
+        }
+        return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
+    }
+    let paid_move = if paid::enabled(run_state(writer), seams) {
+        if let Some(finished) =
+            call_ready::refused_resume_end(writer, seams, &admission.run_id).await?
+        {
+            return Ok(finished);
+        }
+        match Box::pin(paid::continue_step(writer, parts, seams, &admission, None)).await? {
+            paid::Outcome::Moved(moved) => {
+                // Use the ordinary durable refreeze/resume batch before entering the step.
+                resolution = Resolution::Paused(PauseReason::AuthRequired);
+                Some(moved)
+            }
+            paid::Outcome::Finished(done) => return Ok(done),
+            paid::Outcome::Stayed => return Err(LoopError::Held),
+        }
+    } else {
+        None
+    };
+    // A stop that arrives while preparing a paid move also preempts the paused continuation.
+    if matches!(resolution, Resolution::Paused(_)) && seams.cancel.is_cancelled() {
         return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
     }
     if matches!(
@@ -727,8 +777,11 @@ where
     if recover_spend_check {
         resolution = Resolution::Paused(PauseReason::SpendCheck);
     }
+    if let Some(declined) = spend_limit::declined_at_admission(seams) {
+        return close_out::end_declined_spend(writer, seams, &admission.run_id, declined).await;
+    }
     if matches!(resolution, Resolution::Paused(_))
-        && !cancelling_held
+        && paid_move.is_none()
         && !restarting_reminder
         && !(resolution == Resolution::Paused(PauseReason::SpendCheck)
             && spend_check::budget(seams).is_some())
@@ -737,9 +790,10 @@ where
             return Ok(finished);
         }
     }
-    let (spend_move, spend_admitted) = if let Resolution::Paused(
-        reason @ (PauseReason::SpendLimit | PauseReason::SpendCheck),
-    ) = resolution
+    let (spend_move, spend_admitted) = if paid_move.is_some() {
+        (paid_move, false)
+    } else if let Resolution::Paused(reason @ (PauseReason::SpendLimit | PauseReason::SpendCheck)) =
+        resolution
     {
         let wake = Box::pin(spend_limit::wake(writer, parts, seams, &admission)).await.unwrap_or_else(|error| {
             tracing::error!(target: "budget", run_id = %admission.run_id, ?error, "could not recheck spending; keeping the run paused");
@@ -783,6 +837,9 @@ where
             spend_limit::Wake::ExactEnded(error, causes) => {
                 return close_out::end_spend_check(writer, seams, run_id, &error, causes).await;
             }
+            spend_limit::Wake::Declined(declined) => {
+                return close_out::end_declined_spend(writer, seams, run_id, &declined).await;
+            }
         }
     } else {
         if let Some(pause) = seams
@@ -794,7 +851,7 @@ where
         }
         (None, false)
     };
-    if resolution == Resolution::Paused(PauseReason::AuthRequired) && !cancelling_held {
+    if resolution == Resolution::Paused(PauseReason::AuthRequired) {
         if let Some(finished) = call_ready::refused_sign_in_end(writer, seams, run_id).await? {
             return Ok(finished);
         }
@@ -841,6 +898,9 @@ where
             .await?;
             match at_wall {
                 Some(crate::account_move::AtWall::Moved(moved)) => Some(moved),
+                Some(crate::account_move::AtWall::SpendDeclined(declined)) => {
+                    return close_out::end_declined_spend(writer, seams, run_id, &declined).await;
+                }
                 Some(crate::account_move::AtWall::Ended(end)) => {
                     return end_with_error(writer, seams, run_id, RunFinishReason::Error, &end)
                         .await;
@@ -893,7 +953,7 @@ where
     // A run paused on its account's limit resumes on that same account, and only once the
     // account has reset. Until then nothing is written and the
     // run stays paused; on another account it ends interrupted, saying why.
-    if resolution == Resolution::Paused(PauseReason::AccountLimit) && !cancelling_held {
+    if resolution == Resolution::Paused(PauseReason::AccountLimit) {
         let frozen = admission.auth_selection.as_ref();
         if seams.pause_for_auth_at_start.is_none()
             && seams.auth_selection.as_ref().is_some_and(|current| {
@@ -956,7 +1016,7 @@ where
     }
     let provider_config = crate::repetition::provider_config(&admission.render_config);
     let drift = match resolution {
-        _ if cancelling_held || seams.pause_for_auth_at_start.is_some() => None,
+        _ if seams.pause_for_auth_at_start.is_some() => None,
         Resolution::Resume | Resolution::ProviderHeld(_) | Resolution::Paused(_) => {
             broca_core::provider_errors::render_identity_error(
                 seams.provider,
@@ -1051,6 +1111,7 @@ where
         {
             refrozen.push(Record::AuthRefrozen(
                 broca_session_store::record::AuthRefrozen {
+                    replaces: None,
                     run_id: admission.run_id.clone(),
                     ts_ms: Some((seams.now_ms)()),
                     auth_selection: spend_limit::record_selection(
@@ -1100,7 +1161,6 @@ where
     if run_limit.is_some()
         || submit.is_some()
         || drift.is_some()
-        || cancelling_held
         || recorded_stop(writer, &admission.stop_when).is_some()
     {
         resumed.redone.clear();
@@ -1112,10 +1172,7 @@ where
         error.provider_code = Some("held_resume_refused".into());
         return close_interrupted(writer, seams, &admission, Some((&error, resumed))).await;
     }
-    if resolution == Resolution::Paused(PauseReason::AuthRequired)
-        && !refrozen.is_empty()
-        && !cancelling_held
-    {
+    if resolution == Resolution::Paused(PauseReason::AuthRequired) && !refrozen.is_empty() {
         let run_id = &admission.run_id;
         if let Some(finished) = call_ready::refused_refreeze_end(writer, seams, run_id).await? {
             return Ok(finished);
@@ -1172,9 +1229,6 @@ where
         Some(run) if barrier => resumed_admission(run, parts, replay)?,
         _ => admission,
     };
-    if cancelling_held {
-        return close_held_cancelled(writer, seams, &admission).await;
-    }
     if let Some(limit) = run_limit {
         return limits::stop(writer, seams, &admission.run_id, limit).await;
     }
@@ -1666,6 +1720,7 @@ pub fn admission_of_start(
         directives: decode(member("turn_directives_v1"))?,
         tools_were_omitted: decode::<bool>(member("tools_were_omitted"))?.unwrap_or(false),
         send: SendFacts {
+            refuse_spend_limit: crate::spend_limit::CheckWait::refuses_at_limit(start),
             submission_id: start.submission_id.clone(),
             send_id: start.send_id.clone(),
             request_identity_digest: start.request_identity_digest.clone(),
@@ -2770,7 +2825,7 @@ where
                         return Ok(done);
                     }
                     match checked {
-                        Ok(Some(_)) if optional => {
+                        Ok(Some(_)) | Err(spend_limit::CheckError::Declined(_)) if optional => {
                             match optional::finish_optional(writer, seams, admission, 0, None)
                                 .await?
                             {
@@ -2797,6 +2852,15 @@ where
                                 &admission.run_id,
                                 &error,
                                 causes,
+                            )
+                            .await;
+                        }
+                        Err(spend_limit::CheckError::Declined(declined)) => {
+                            return close_out::end_declined_spend(
+                                writer,
+                                seams,
+                                &admission.run_id,
+                                &declined,
                             )
                             .await;
                         }
@@ -2976,6 +3040,19 @@ where
                 Err(failure) => Err(failure),
             };
         };
+        if paid::enabled(run_state(writer), seams) {
+            let reentry = paid::LiveStep {
+                outcome,
+                step_id,
+                entering,
+                media: media_step,
+                release_baseline: step_guard.release_baseline(),
+            };
+            return Box::pin(paid::finish_live_step(
+                writer, parts, seams, admission, moving, reentry,
+            ))
+            .await;
+        }
         if optional {
             // In a chat that pays for itself, a payer's refusal of the reminder costs nothing: the
             // person already has the turn's reply. A linked chat ends with the refusal, because its
@@ -2988,7 +3065,7 @@ where
                 .then(|| optional::gave_up(&outcome, &route))
                 .flatten()
             {
-                #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+                #[cfg(all(debug_assertions, feature = "test-clock"))]
                 optional::cut_after_failure(&outcome).await;
                 match optional::finish_optional(writer, seams, admission, retries, reply).await? {
                     Some(finished) => return Ok(finished),
@@ -3211,6 +3288,15 @@ where
                             });
                             return Ok(finished(writer, RunFinishReason::Interrupted));
                         }
+                        Some(crate::account_move::AtWall::SpendDeclined(declined)) => {
+                            return close_out::end_declined_spend(
+                                writer,
+                                seams,
+                                &admission.run_id,
+                                &declined,
+                            )
+                            .await;
+                        }
                         Some(crate::account_move::AtWall::Ended(end)) => {
                             return close_out::finish_step_error(
                                 writer,
@@ -3363,11 +3449,14 @@ where
                                     .and_then(|selection| selection.account_decision.as_ref())
                                     .and_then(|decision| decision.admission_id.clone())
                                     .expect("a quota continuation requires a routed admission");
-                                let record = Box::new(broca_session_store::record::SpendLimitPause {
-                                    detail: *detail,
-                                    request_id,
-                                    question: broca_session_store::record::SpendLimitQuestion::RoutingContinuation { wall_attempt_seq: wall.attempt_seq },
-                                });
+                                let record = match broca_session_store::record::SpendLimitDisposition::from_answer(*detail, || {
+                                    (request_id, broca_session_store::record::SpendLimitQuestion::RoutingContinuation { wall_attempt_seq: wall.attempt_seq })
+                                }) {
+                                    broca_session_store::record::SpendLimitDisposition::Pause(pause) => pause,
+                                    broca_session_store::record::SpendLimitDisposition::End(declined) => {
+                                        return close_out::end_declined_spend(writer, seams, &admission.run_id, &declined).await;
+                                    }
+                                };
                                 crate::account_move::with_routing_answer(
                                     &mut error,
                                     answer.clone(),
@@ -3440,6 +3529,15 @@ where
                             .await;
                         }
                         // The step's costs so far stay recorded; only the reason changes.
+                        Some(crate::account_move::AtWall::SpendDeclined(declined)) => {
+                            return close_out::end_declined_spend(
+                                writer,
+                                seams,
+                                &admission.run_id,
+                                &declined,
+                            )
+                            .await;
+                        }
                         Some(crate::account_move::AtWall::Ended(end)) => error = end,
                         Some(
                             crate::account_move::AtWall::Stayed(None)

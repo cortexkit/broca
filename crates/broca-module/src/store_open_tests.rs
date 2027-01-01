@@ -71,6 +71,23 @@ async fn runtime(root: &Path) -> Arc<StoreRuntime> {
 }
 
 #[tokio::test]
+async fn a_marker_without_a_head_refuses_chat_moves_as_key_unavailable() {
+    let root = state_root("marked-address-move");
+    let runtime = runtime(&root).await;
+    let bind = key(&root, "headless");
+    assert!(runtime.check_move(&bind, false).is_ok());
+
+    let class = StorageClass::Durable.store_root(&root);
+    let addr = SessionAddr(broca_core::session_addr(&bind));
+    std::fs::create_dir_all(class.join("heads").join(&addr.0)).unwrap();
+    LocalBackend::new(class)
+        .mark_restore_key_absent(&addr)
+        .unwrap();
+    let error = runtime.check_move(&bind, false).unwrap_err();
+    assert!(error.to_string().contains("key_unavailable"), "{error}");
+}
+
+#[tokio::test]
 async fn only_startup_prepares_recovery_candidate_directories() {
     let root = state_root("setup-only");
     let class_root = StorageClass::Durable.store_root(&root);

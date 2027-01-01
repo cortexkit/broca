@@ -2,10 +2,98 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::store_key::restore::ConfirmedAbsent;
-use crate::store_replacement::transaction_tests::{observe, Boundary};
+use crate::store_replacement::transaction_tests::{observe, Boundary, REQUEST_PREPARATION_KEYS};
 use crate::store_replacement::{CheckError, KeyRequirements};
 
 use super::*;
+
+#[tokio::test]
+async fn restore_stops_when_a_verified_opaque_chat_gains_loses_or_changes_a_file() {
+    for edit in ["add", "remove", "change"] {
+        let rig = Rig::new(false);
+        let lost = DeploymentKey::new(8, &[19; 32]);
+        let chat = Chat::create(&rig.entry(), "lost", &lost, &[]).await;
+        let side_file = format!("objects/{}/fixture", chat.addr.0);
+        let source = rig.entry().join(&side_file);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        if edit != "add" {
+            fs::write(&source, b"verified bytes").unwrap();
+        }
+        rig.seal();
+        rig.place().await.unwrap();
+
+        let private = rig.private();
+        let hit = Rc::new(Cell::new(false));
+        let observer = observe({
+            let hit = hit.clone();
+            move |at, _| {
+                if at == Boundary::Step(REQUEST_PREPARATION_KEYS) {
+                    let work = fs::read_dir(&private)
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .find(|entry| entry.file_name().to_string_lossy().starts_with("work-"))
+                        .unwrap();
+                    let file = StorageClass::Durable
+                        .store_root(&work.path())
+                        .join(&side_file);
+                    match edit {
+                        "remove" => fs::remove_file(file).unwrap(),
+                        _ => {
+                            fs::create_dir_all(file.parent().unwrap()).unwrap();
+                            fs::write(file, b"modified bytes").unwrap();
+                        }
+                    }
+                    hit.set(true);
+                }
+                Ok(())
+            }
+        });
+        let keys = || {
+            Ok(PreparationKeys {
+                deployment: Arc::new(DeploymentKey::unloaded(None)),
+                status: KeyStatus::Settled,
+                absent: ConfirmedAbsent::for_test([8]),
+            })
+        };
+        let attempt = Attempt {
+            keys: Some(&keys),
+            ..Attempt::default()
+        };
+        assert_eq!(
+            rig.start(&attempt).await,
+            Err(CheckError::NotFinished),
+            "{edit}"
+        );
+        drop(observer);
+        assert!(hit.get(), "{edit} was not exercised");
+        assert!(!rig.live().exists(), "{edit} reached the live store");
+    }
+}
+
+#[tokio::test]
+async fn restore_refuses_a_plain_chat_with_an_absent_key_marker() {
+    let rig = Rig::new(false);
+    let key = deployment(Cipher::None);
+    let plain = Chat::create(&rig.entry(), "plain", &key, &[]).await;
+    LocalBackend::new(rig.entry())
+        .mark_restore_key_absent(&plain.addr)
+        .unwrap();
+    rig.seal();
+    rig.place().await.unwrap();
+
+    let load = || Ok(crate::store_key::restore::plain());
+    let attempt = Attempt {
+        keys: Some(&load),
+        ..Attempt::default()
+    };
+    assert_eq!(
+        rig.start(&attempt).await,
+        Err(CheckError::Refused(
+            cortexkit_restore::answer::codes::FOLDER_UNREADABLE
+        ))
+    );
+    assert!(!rig.live().exists());
+}
 
 #[tokio::test]
 async fn start_installs_mixed_or_all_absent_chats_once_and_never_opens_the_marked_chat() {

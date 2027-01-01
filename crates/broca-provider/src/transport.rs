@@ -115,6 +115,8 @@ mod refusal_fallback_tests;
 
 mod account_identity;
 mod attempt_observation;
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+mod billing_observation;
 #[path = "transport_websocket.rs"]
 mod responses_websocket;
 mod send_check;
@@ -186,15 +188,12 @@ mod media_refusal_tests;
 mod opencode_gateway;
 #[cfg(test)]
 use opencode_gateway::opencode_go_refusal_log_fields;
-use opencode_gateway::{
-    log_opencode_go_refusal, opencode_go_usage_limit_window, opencode_payment_required,
-};
+use opencode_gateway::{log_opencode_go_refusal, opencode_go_usage_limit_window};
 mod render_job;
 mod request_dumps;
-use empty_balance::empty_balance;
 use failure::{
-    attempt_url, check_endpoint_url, read_error_text, redact_account_path, redact_endpoint_error,
-    transport_error, without_endpoint,
+    attempt_url, check_endpoint_url, read_error_text, redact_endpoint_error, transport_error,
+    without_endpoint,
 };
 use render_job::{step_frozen, DraftedBody, RenderJob};
 use request_dumps::{
@@ -3141,18 +3140,18 @@ async fn drive_http_attempt(
     .await?;
     // A 400 from Anthropic to a compressed request has its body read to tell a JSON parse
     // failure from an ordinary invalid request. When it is ordinary, that text is the error.
-    let mut error_text = None;
+    let mut error_reply = None;
     if let Some(unsent_trace) = unsent_trace {
         let status = resp.status().as_u16();
         let rejection = match request_gzip::screen_headers(status, resp.headers()) {
             request_gzip::HeaderVerdict::Pass => None,
             request_gzip::HeaderVerdict::Rejected(rejection) => Some(rejection),
             request_gzip::HeaderVerdict::NeedsBody => {
-                let text = read_error_text(&mut resp, trace, &mut deadlines, account_path).await;
-                let rejection = request_gzip::body_shows_invalid_json(&text)
+                let reply = read_error_text(&mut resp, trace, &mut deadlines, account_path).await;
+                let rejection = request_gzip::body_shows_invalid_json(&reply.text)
                     .then_some(request_gzip::Rejection::InvalidJsonAtOrigin);
                 if rejection.is_none() {
-                    error_text = Some(text);
+                    error_reply = Some(reply);
                 }
                 rejection
             }
@@ -3175,112 +3174,19 @@ async fn drive_http_attempt(
     let status = resp.status();
     trace.note_response(&resp);
     if !status.is_success() {
-        let code = status.as_u16();
-        let retry_after_secs = if codex_retry::applies(request.family) {
-            codex_retry::retry_after_secs(resp.headers())
-        } else {
-            parse_retry_after_header(resp.headers())
-        };
-        // Read before the body consumes the response: an account-limit refusal is told apart
-        // from an ordinary rate limit only by its headers.
-        let headers = response_headers(resp.headers());
-        let retry_forbidden = resp
-            .headers()
-            .get("x-should-retry")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("false"));
-        let text = match error_text {
-            Some(text) => text,
+        let reply = match error_reply {
+            Some(reply) => reply,
             None => read_error_text(&mut resp, trace, &mut deadlines, account_path).await,
         };
-        // A fallback retry's rejection keeps only its typed error, before anything reads,
-        // logs or truncates it: the rest could echo the request, credit and all.
-        let text = credited_retry::reduce_rejection(request, text);
-        let account_id = trace.served_account_ref.as_deref().filter(|_| account_path);
-        let text = redact_account_path(&text, account_id);
-        if trace.response_evidence.is_some() {
-            if let Ok(response) = serde_json::from_str::<Value>(&text) {
-                normalizer.observe_error_response(&response);
-            }
-        }
-        log_opencode_go_refusal(&request.headers, code, &headers, &text);
-        let error = http_error_body::classify_http_error_for_target(
-            code,
-            &text,
-            retry_after_secs,
-            request.service_tier.as_ref(),
-            request.family,
-            Some(&headers),
-        );
-        let error = match request.family.filter(|_| request.negotiated_media) {
-            Some(family) => crate::media_refusal::classify(family, code, &text, error),
-            None => error,
-        };
-        let observed_at_ms = clock.now_ms();
-        trace.account_observation.model_retired = opencode_gateway::model_retired(
-            request.retirement_target.as_ref(),
-            request.wire_model_id.as_deref(),
-            code,
-            &text,
-            observed_at_ms,
-        );
-        let (error, observed_window) = match request.family {
-            Some(family) => {
-                let error = classify_chatgpt_upstream_key_rejection(family, code, &text, error);
-                classify_attempt_account_limit(
-                    AccountLimitContext {
-                        family,
-                        subscription_auth: request.subscription_auth,
-                    },
-                    code,
-                    &headers,
-                    &text,
-                    UNIX_EPOCH + Duration::from_millis(observed_at_ms),
-                    error,
-                )
-            }
-            None => (error, None),
-        };
-        let error = opencode_payment_required(&request.url, code, error);
-        let mut error = empty_balance(&request.url, code, error);
-        redact_endpoint_error(&mut error, account_id);
-        if code == 429
-            && matches!(
-                request.family,
-                Some(
-                    crate::spec::WireFamilyId::Gemini | crate::spec::WireFamilyId::GoogleCodeAssist
-                )
-            )
-            && error.is_account_limit_exhausted()
-        {
-            tracing::warn!(
-                target: "provider",
-                session_address = request.session_address.as_deref().unwrap_or("unknown"),
-                run_id = request.run_id.as_deref().unwrap_or("unknown"),
-                credential_id = request.credential_id.as_deref().unwrap_or("unknown"),
-                account_ref = request.account_ref.as_deref().unwrap_or("unknown"),
-                wire_model_id = request.wire_model_id.as_deref().unwrap_or("unknown"),
-                request_body_len = request.body.len(),
-                provider_details = ?error.provider_details,
-                "Google provider quota refusal"
-            );
-        }
-        // An exhausted account refills in hours or days. Re-sending within the step cannot
-        // succeed, and honoring the wait would park the run far past any step budget.
-        let retry_forbidden = retry_forbidden
-            || error.is_account_limit_exhausted()
-            || error.is_billing_exhausted()
-            || error.is_credit_insufficient();
-        if error.is_account_limit_exhausted() {
-            trace.account_observation.limit = Some(broca_protocol::AttemptAccountLimit {
-                disposition: broca_protocol::provider::AccountLimitDisposition::ACCOUNT,
-                observed_at_ms,
-                resets_at_ms: error.resets_at_ms,
-                resets_at_source: error.resets_at_source.clone(),
-                limit_window: observed_window,
-            });
-        }
-        return Err(AttemptFailure::http(error, retry_forbidden));
+        return Err(http_error_body::attempt_failure(
+            request,
+            status.as_u16(),
+            resp.headers(),
+            reply,
+            clock,
+            trace,
+            Some(normalizer.as_mut()),
+        ));
     }
 
     let mut normalizer = normalizer;
@@ -3357,6 +3263,9 @@ async fn send_attempt(
             AttemptOutcome::ConnectFailed,
         ));
     }
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    let builder = trace.claim_observed_http_handoff(claim, &url, builder)?;
+    #[cfg(not(all(debug_assertions, feature = "test-hooks")))]
     trace.claim_http_handoff(claim)?;
     #[cfg(test)]
     attempt_test_hooks::send(trace.attempt_ordinal, trace.send_index, false);
@@ -3630,7 +3539,9 @@ where
     B: AsRef<[u8]>,
     E: std::error::Error,
 {
-    collect_error_body_traced(stream, limit, &mut AttemptTrace::default()).await
+    collect_error_body_traced(stream, limit, &mut AttemptTrace::default())
+        .await
+        .map(|reply| reply.text)
 }
 
 /// Read a non-2xx body for its diagnostic text, stopping at `limit` bytes. When the cap stops
@@ -3645,7 +3556,7 @@ async fn collect_error_body_traced<S, B, E>(
     stream: S,
     limit: usize,
     trace: &mut AttemptTrace,
-) -> Result<String, AttemptFailure>
+) -> Result<failure::ErrorReply, AttemptFailure>
 where
     S: futures::Stream<Item = Result<B, E>>,
     B: AsRef<[u8]>,
@@ -3676,7 +3587,7 @@ where
             trace.observe(bytes);
             body.extend_from_slice(bytes);
         }
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        Ok(failure::ErrorReply::from_bytes(body))
     };
 
     match tokio::time::timeout(STREAM_IDLE_TIMEOUT, read_body).await {

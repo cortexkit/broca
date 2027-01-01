@@ -21,6 +21,7 @@ impl LiveLoopExecutor {
             .as_ref()
             .filter(|_| fork_is_routed(&job.base.config));
         let mut admitted_account = None;
+        let mut paid_credits = None;
         if let Some(routing) = routing {
             let selection = job
                 .base
@@ -52,6 +53,7 @@ impl LiveLoopExecutor {
                     account_id,
                     credential_id,
                     service_tier_chosen,
+                    paid_credits: marked,
                     ..
                 } => {
                     let matches = account_id == account
@@ -70,6 +72,8 @@ impl LiveLoopExecutor {
                         None
                     };
                     admitted_account = Some((account_id, credential_id));
+                    paid_credits =
+                        (mismatch.is_none() && marked).then_some(broca_records::PaidCredits);
                     mismatch.map(|mismatch| ForkCallRefusal::AccountHeld {
                         routing_code: None,
                         mismatch: Some(mismatch.into()),
@@ -140,7 +144,13 @@ impl LiveLoopExecutor {
         // failure releases the fork's admission before returning to its manager.
         let mut retired = None;
         let outcome = self
-            .send_fork(&job, list, &mut retired, admitted_account.is_some())
+            .send_fork(
+                &job,
+                list,
+                &mut retired,
+                admitted_account.is_some(),
+                paid_credits,
+            )
             .await;
         if let (Some(routing), Some((account, credential))) = (routing, &admitted_account) {
             // A provider's statement that the admitted model is retired is reported under the
@@ -201,6 +211,7 @@ impl LiveLoopExecutor {
         list: Option<Arc<broca_module_serve::catalog_trust::ForkListCheck>>,
         retired: &mut Option<Box<broca_protocol::ModelAttempt>>,
         routed_admission: bool,
+        paid_credits: Option<broca_records::PaidCredits>,
     ) -> broca_module::executor::ForkCallOutcome {
         use broca_module::executor::{ForkCallOutcome, ForkCallRefusal};
         let config = &job.base.config;
@@ -339,7 +350,14 @@ impl LiveLoopExecutor {
                 ));
             }
         }
-        fork_step_noting(provider.as_ref(), job, list.as_deref(), retired).await
+        fork_step_noting(
+            provider.as_ref(),
+            job,
+            list.as_deref(),
+            retired,
+            paid_credits,
+        )
+        .await
     }
 }
 
@@ -498,7 +516,36 @@ async fn fork_step(
     provider: &dyn broca_core::Provider,
     job: &broca_module::executor::ForkCallJob,
 ) -> broca_module::executor::ForkCallOutcome {
-    fork_step_noting(provider, job, None, &mut None).await
+    fork_step_noting(provider, job, None, &mut None, None).await
+}
+
+/// A provider credit statement survives only if every counted send reported the same value.
+#[derive(Clone, Copy, Default)]
+struct ForkCreditStatements {
+    has_usage: bool,
+    statement: Option<bool>,
+}
+
+impl ForkCreditStatements {
+    fn add(&mut self, statement: Option<bool>) {
+        if !self.has_usage {
+            self.statement = statement;
+        } else if self.statement != statement {
+            self.statement = None;
+        }
+        self.has_usage = true;
+    }
+
+    fn including(
+        mut self,
+        usage: Option<broca_protocol::Usage>,
+        statement: Option<bool>,
+    ) -> Option<bool> {
+        if usage.is_some_and(|usage| usage != broca_protocol::Usage::default()) {
+            self.add(statement);
+        }
+        self.statement
+    }
 }
 
 /// Runs the fork's one step. `retired` receives the first of its attempts that carries a
@@ -508,10 +555,14 @@ async fn fork_step_noting(
     job: &broca_module::executor::ForkCallJob,
     list: Option<&broca_module_serve::catalog_trust::ForkListCheck>,
     retired: &mut Option<Box<broca_protocol::ModelAttempt>>,
+    paid_credits: Option<broca_records::PaidCredits>,
 ) -> broca_module::executor::ForkCallOutcome {
     use broca_module::executor::ForkCallOutcome;
-    use broca_protocol::{FinishReason, NormalizedEvent, ProviderControl};
+    use broca_protocol::{AttemptOutcome, FinishReason, NormalizedEvent, ProviderControl};
     use cortexkit_role_llm_runner::usage::RunUsage;
+    if let Some(reservation) = job.reservation.get() {
+        reservation.mark_model_sent();
+    }
     let mut events = provider.step(job.base.step_id, &job.request).await;
     let mut message = None;
     let mut usage = RunUsage::default();
@@ -522,14 +573,20 @@ async fn fork_step_noting(
     let mut step_tier: Option<String> = None;
     let mut raw_finish: Option<String> = None;
     let mut streamed = StreamedText::default();
+    let mut stopped_statements = ForkCreditStatements::default();
+    let mut completion_statement = None;
+    let mut step_statement = None;
     let report_usage = |value: &broca_protocol::Usage,
                         service_tier_used: Option<&String>,
-                        finish_reason: Option<FinishReason>| {
+                        finish_reason: Option<FinishReason>,
+                        provider_paid_credits: Option<bool>| {
         if let Some(report) = &job.on_step {
             report(broca_module::executor::ForkStepSpend {
                 usage: *value,
                 service_tier_used: service_tier_used.cloned(),
                 finish_reason,
+                paid_credits,
+                provider_paid_credits,
             });
         }
         let model = job
@@ -567,10 +624,12 @@ async fn fork_step_noting(
                 raw_finish_reason,
                 ..
             }) => {
+                step_statement = completion_statement;
                 usage = report_usage(
                     &spent(&stopped_usage, Some(value)),
                     service_tier_used.as_ref(),
                     Some(finish_reason),
+                    stopped_statements.including(Some(value), step_statement),
                 );
                 step_tier = service_tier_used;
                 step_usage = Some(value);
@@ -589,6 +648,7 @@ async fn fork_step_noting(
                         &spent(&stopped_usage, Some(value)),
                         step_tier.as_ref(),
                         Some(finish_reason),
+                        stopped_statements.including(Some(value), completion_statement),
                     );
                 }
                 let Some(message) = message else {
@@ -604,6 +664,16 @@ async fn fork_step_noting(
             }
             NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) => {
                 sent |= attempt.sent_at_ms.is_some();
+                let statement = attempt
+                    .tier_observation
+                    .as_ref()
+                    .and_then(|tier| tier.provider_paid_credits);
+                // The transport queues AttemptFinished before its StepFinished and Finished.
+                // Both completion controls describe the same send, not two contributors.
+                completion_statement = match attempt.outcome {
+                    AttemptOutcome::Complete | AttemptOutcome::ToolArgsTrailingGarbage => statement,
+                    _ => None,
+                };
                 if let Some(stopped) = &attempt.stopped_usage {
                     // A cut stream can have reported usage without a step finish, whether a retry
                     // follows it or not. Keep the provider's counts, not Broca's estimates.
@@ -617,6 +687,7 @@ async fn fork_step_noting(
                     }
                     if reported != broca_protocol::Usage::default() {
                         *stopped_usage.get_or_insert_default() += reported;
+                        stopped_statements.add(statement);
                         stopped_tier = attempt
                             .tier_observation
                             .as_ref()
@@ -637,6 +708,7 @@ async fn fork_step_noting(
                         &spent(&stopped_usage, step_usage),
                         step_tier.as_ref().or(stopped_tier.as_ref()),
                         None,
+                        stopped_statements.including(step_usage, step_statement),
                     );
                 }
                 if refused {

@@ -81,7 +81,7 @@ impl Target {
 
 #[test]
 fn first_step_grant_recovers_an_original_named_step_id_or_a_stable_successor() {
-    use super::{encode, Phase, SpendCheckStamp};
+    use super::{encode, Phase, RunMember, SpendCheckStamp};
     let restored = || {
         Target::Recovered(Some(FirstStepGrant {
             hold_id: "old".into(),
@@ -107,7 +107,7 @@ fn first_step_grant_recovers_an_original_named_step_id_or_a_stable_successor() {
             SpendCheckStamp::default(),
             Some(50),
             Some(hold),
-            Some("run"),
+            RunMember::Ordinary("run"),
             target.original_target(issuer, hold),
         )
         .unwrap();

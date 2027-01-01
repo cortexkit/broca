@@ -9,6 +9,7 @@ fn step_liveness_wait_only_after_the_first_model_step() {
             model_started,
             open_tools: false,
             admission_error_detail: None,
+            nothing_ran: false,
             interrupt_reason: None,
             wake_directive: false,
             applied_mid_run: false,

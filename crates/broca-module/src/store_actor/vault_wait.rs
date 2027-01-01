@@ -291,6 +291,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let broca_core::RunError::BillingOwner(refusal) = error {
             return self.settle_payer_refusal(submission, run_id, refusal).await;
         }
+        let refuse_at_limit = broca_session_loop::spend_refuse::ends_at_spend_limit()
+            && self
+                .pending(submission)
+                .is_some_and(|pending| pending.refuse_spend_limit == Some(true));
+        if let Some(declined) = super::queued_end::declined_spending(&error, refuse_at_limit) {
+            if self.pending(submission).is_none() {
+                return Ok(());
+            }
+            let error = declined.error();
+            let detail = error.get("detail").cloned();
+            return self
+                .end_unstarted(
+                    submission,
+                    run_id,
+                    serde_json::from_value(error)
+                        .expect("a declined spending error is a provider error"),
+                    detail,
+                    Some(&SendEndReason::SpendLimitReached),
+                )
+                .await;
+        }
         if self.is_account_refusal(submission, account_attempt) {
             return self
                 .settle_account_refusal(

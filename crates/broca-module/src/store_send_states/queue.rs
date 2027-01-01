@@ -441,7 +441,7 @@ impl WaitQueue {
                     noticed.services.clear_active();
                 })
             }
-            Record::StepSpendQuestion(_) | Record::ModelChange(_) => None,
+            Record::StepSpendQuestion(_) | Record::ModelChange(_) | Record::KeySearch(_) => None,
             Record::SendWaiting(wait) => {
                 let spending =
                     wait.reason == broca_session_store::record::SendWaitReason::SpendCheck;

@@ -14,6 +14,7 @@ use super::saved_reset_wait_tests::{
 use super::tests::{deployment, request, send_as, send_with, texts, triple, ADDR};
 use super::*;
 
+mod declined;
 #[cfg(debug_assertions)]
 mod selected_turn;
 
@@ -91,11 +92,13 @@ async fn send_status_as(
             outcome,
             reason,
             cause,
-        })) => serde_json::to_value(broca_wire::ordered_send_ended_reply_with_cause(
+            detail,
+        })) => serde_json::to_value(broca_wire::ordered_send_ended_reply_with_detail(
             &submission_id,
             outcome,
             reason,
             cause,
+            detail.as_deref(),
         ))
         .unwrap(),
         StoreReadReply::SendStatus(Err(error)) => panic!("no status of {run}: {error}"),
@@ -227,6 +230,7 @@ async fn a_vault_that_stays_away_is_asked_until_shortly_before_the_deadline() {
                         the run never started",
             "provider_code": "credential_vault_unavailable",
             "cause": "module_reloading",
+            "nothing_ran": true,
         })
     );
     assert_eq!(run["awaits"]["party"], "caller");
@@ -294,7 +298,9 @@ async fn a_repeat_after_reopening_keeps_a_refused_start() {
                 serving.message("m1", "changed").await,
                 SendOutcome::SendIdReuse { differing: "input" }
             );
-            assert_eq!(run_status(&serving, "m1").await["error"], error);
+            let mut projected = error.clone();
+            projected["nothing_ran"] = json!(true);
+            assert_eq!(run_status(&serving, "m1").await["error"], projected);
             assert_eq!(send_status(&serving, "m1").await, expected);
             assert!(serving.asked().is_empty());
             assert_eq!(stored(&fixture).await, before);

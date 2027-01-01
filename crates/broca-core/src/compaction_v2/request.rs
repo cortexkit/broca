@@ -316,9 +316,9 @@ pub async fn prepare_reading_back(
     // Take the newest accepted view after ready, including one that arrived between the
     // step boundary and Setup. A later Setup during a ride or notice cannot promise this.
     let given = if setup.view_in_setup.take() == Some(true) && status != SetupStatus::AlreadyReady {
-        let reached = first_view(state, runtime, journal, &mut setup, &at, read_back).await?;
+        let waiting = waiting_view(state, runtime, journal, &mut setup, &at, read_back).await?;
         view = state.lock().await.shared_view_for_step(at.step);
-        reached
+        waiting.reached
     } else {
         None
     };
@@ -524,40 +524,87 @@ enum RideOutcome {
     Stopped,
 }
 
-/// Apply the first view under the same boundary rules as a ride. Keep any older
-/// messages read back for it only if the step actually adopted that view.
-async fn first_view(
+/// What came of the newest accepted view that no step had applied yet.
+#[derive(Default)]
+struct Waiting {
+    applied: bool,
+    /// The longer transcript the view needed, kept only when the step adopted the view.
+    reached: Option<Reached>,
+}
+
+/// Applies the newest accepted view, when no step has applied it yet, under the same boundary
+/// rules as a ride's answer.
+async fn waiting_view(
     state: &tokio::sync::Mutex<State>,
     runtime: &Runtime,
     journal: &impl Journal,
     setup: &mut cortexkit_role_compaction::setup::SetupRequest,
     at: &At<'_>,
     read_back: &impl ReadBack,
-) -> Result<Option<Reached>, String> {
-    let accepted = state
-        .lock()
-        .await
-        .latest_received()
-        .map(ReceivedView::shared_view);
-    let Some(accepted) = accepted else {
-        return Ok(None);
+) -> Result<Waiting, String> {
+    let accepted = {
+        let state = state.lock().await;
+        let applied = state.applied_identity();
+        state
+            .latest_received()
+            .map(ReceivedView::shared_view)
+            .filter(|latest| applied.as_ref() != Some(&latest.applied()))
     };
+    let Some(accepted) = accepted else {
+        return Ok(Waiting::default());
+    };
+    let identity = accepted.applied();
     let reached = read_back.reach(&accepted).await?;
     let over = reached.as_ref().map_or(*at, |reached| at.over(reached));
     let mut state = state.lock().await;
     apply_ride_answer(&mut state, runtime, journal, setup, &over).await?;
     // A view that the boundary refused leaves the step on its own transcript.
-    Ok(reached.filter(|reached| {
-        state
-            .applied_identity()
-            .is_some_and(|applied| applied.version == reached.view)
-    }))
+    let applied = state.applied_identity().as_ref() == Some(&identity);
+    Ok(Waiting {
+        applied,
+        reached: reached.filter(|_| applied),
+    })
+}
+
+/// Rides for a view. When the answer brings none that the step can use, the newest view the
+/// provider has published goes into this request instead of the next one. Most causes say that the
+/// prompt is written to the cache anew now, so taking the view later would write it a second time;
+/// for the others it's the same one write, a step earlier.
+#[allow(clippy::too_many_arguments)]
+async fn ride(
+    state: &tokio::sync::Mutex<State>,
+    runtime: &Runtime,
+    journal: &impl Journal,
+    plane: &dyn Plane,
+    setup: &mut cortexkit_role_compaction::setup::SetupRequest,
+    at: &At<'_>,
+    opportunity: (Vec<RideCause>, Option<u64>, Option<&[MediaOver]>),
+    read_back: &impl ReadBack,
+) -> Result<(RideOutcome, Option<Reached>), String> {
+    let (outcome, reached) = ask_ride(
+        state,
+        runtime,
+        journal,
+        plane,
+        setup,
+        at,
+        opportunity,
+        read_back,
+    )
+    .await?;
+    if matches!(outcome, RideOutcome::NoView | RideOutcome::Unanswered) {
+        let waiting = waiting_view(state, runtime, journal, setup, at, read_back).await?;
+        if waiting.applied {
+            return Ok((RideOutcome::Applied, waiting.reached));
+        }
+    }
+    Ok((outcome, reached))
 }
 
 /// The ride's outcome, with the transcript its view brought when it applied one that needs more
 /// messages than the step's own transcript holds.
 #[allow(clippy::too_many_arguments)]
-async fn ride(
+async fn ask_ride(
     state: &tokio::sync::Mutex<State>,
     runtime: &Runtime,
     journal: &impl Journal,
@@ -639,7 +686,7 @@ async fn ride(
     Ok((RideOutcome::Applied, reached))
 }
 
-/// Applies at this step's boundary the view a ride answered with, or one that came with Setup.
+/// Applies at this step's boundary the view a ride answered with, or one that was waiting.
 async fn apply_ride_answer(
     state: &mut State,
     runtime: &Runtime,

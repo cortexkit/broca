@@ -6,6 +6,7 @@ use broca_protocol::content::{ContentBlock, Message, Role as StoredRole};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
 use broca_protocol::request::ModelHandle;
+use broca_protocol::tags::ReplyCleaning;
 use broca_protocol::turn_end_stamp::{self, TurnEndStamp};
 use broca_session_store::imported_display::{check_own_send, Member};
 use broca_session_store::record::{
@@ -19,7 +20,7 @@ use cortexkit_role_llm_runner::read::ReplyModel;
 use serde_json::{json, Map, Value};
 
 use super::marks::Marks;
-use super::{counted, Answer, ClosedRow};
+use super::{counted, Answer, ClosedRow, Row};
 use crate::normalize::{frames, host_parts, is_edge, unsupported, with_edges};
 use crate::signatures::hides_words;
 use crate::{ConvertError, NeutralMessage};
@@ -255,6 +256,14 @@ pub(super) fn encode(
     };
     check_own_send(&facts).map_err(|error| unsupported(ordinal, error.to_string()))?;
     Ok(facts)
+}
+
+/// A package carries text already exposed by its source, not the rule that produced it.
+/// Use rule 6 where the old rule would take out a section sign the source left in.
+pub(crate) fn preserve_cleaned_reply(row: &mut Row) {
+    if let Some(rule) = ReplyCleaning::SECTION_SIGNS.when_text_differs_from_legacy(&row.message) {
+        Arc::make_mut(&mut row.facts).reply_cleaning = Some(rule);
+    }
 }
 
 /// The model that wrote the reply `source`, as the fact beside it says.

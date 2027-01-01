@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"fixture-run","conversation_key":"fixture-run","initial_input_bytes":4096,"model":"model-c","provider":"example-subscription"}}

@@ -7,6 +7,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
 };
 
+#[cfg(test)]
 use broca_core::session_refs::session_addr;
 use broca_fetch_plan::{
     is_malformed_workdir, probe_folder, select_folder, FolderDecision, FolderHistory,
@@ -20,19 +21,20 @@ use broca_store::{
     },
     SqliteStore,
 };
+#[cfg(test)]
 use futures::future::BoxFuture;
 use tokio::task::spawn_blocking;
 
 use super::folder_claim::{BindState, Claim};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Start {
+pub(crate) enum Start {
     New,
     Existing,
 }
 
 #[derive(PartialEq, Eq)]
-enum Selected {
+pub(crate) enum Selected {
     Path(PathBuf),
     NoFolderRequired(FolderRevision),
 }
@@ -47,11 +49,15 @@ impl fmt::Debug for Selected {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Refusal {
+pub(crate) enum Refusal {
     Wait,
+    #[cfg(test)]
     Missing,
+    Unusable(PrivateFolder),
     Retry,
-    Ended { epoch: Option<u64> },
+    Ended {
+        epoch: Option<u64>,
+    },
     ParentPending,
     Unverifiable,
     IdentityMismatch,
@@ -70,14 +76,23 @@ impl From<FolderRefusal> for Refusal {
     }
 }
 
-type Lifetime = Arc<ObservationClaim>;
+#[derive(PartialEq, Eq)]
+pub(crate) struct PrivateFolder(pub(crate) PathBuf);
 
-struct ObservationClaim {
-    identity: FolderIdentity,
-    shared: Claim,
+impl fmt::Debug for PrivateFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PrivateFolder(..)")
+    }
 }
 
-struct Ticket {
+pub(crate) type Lifetime = Arc<ObservationClaim>;
+
+pub(crate) struct ObservationClaim {
+    identity: FolderIdentity,
+    pub(super) shared: Claim,
+}
+
+pub(crate) struct Ticket {
     lifetime: Lifetime,
     identity: FolderIdentity,
     row: Option<FolderRecord>,
@@ -145,21 +160,45 @@ enum Point {
     Compare,
     FallbackRead,
     Revoke,
+    #[cfg(test)]
     Confirm,
+    #[cfg(test)]
     Invalidate,
 }
 
+#[cfg(test)]
 type WriteHook = Arc<dyn Fn(Point) -> Result<(), FolderStoreError> + Send + Sync>;
+#[cfg(test)]
 type ProbeHook = Arc<dyn Fn(FolderProbe) -> BoxFuture<'static, FolderProbe> + Send + Sync>;
 
 #[derive(Clone)]
-struct Kernel {
+pub(crate) struct Kernel {
     store_path: OsString,
     store: Arc<SqliteStore>,
+    write_floor: Option<floor::WriteFloor>,
+    #[cfg(test)]
     write_hook: Option<WriteHook>,
+    #[cfg(test)]
     probe_hook: Option<ProbeHook>,
 }
 
+mod floor;
+mod permit;
+pub(crate) use permit::StartPermit;
+
+const FOLLOWS_FOLDER: bool = false;
+
+pub(crate) fn enabled() -> bool {
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    if std::env::var_os("BROCA_TEST_HOOKS_FOLLOWS_FOLDER_V1").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        return true;
+    }
+    FOLLOWS_FOLDER
+}
+
+#[cfg(test)]
 pub(crate) async fn hold_test_ticket(
     path: &std::path::Path,
     store: Arc<SqliteStore>,
@@ -168,6 +207,7 @@ pub(crate) async fn hold_test_ticket(
     let kernel = Kernel {
         store_path: path.as_os_str().to_owned(),
         store,
+        write_floor: None,
         write_hook: None,
         probe_hook: None,
     };
@@ -176,21 +216,40 @@ pub(crate) async fn hold_test_ticket(
 }
 
 impl Kernel {
+    #[cfg(test)]
+    pub(crate) fn count_probes(mut self, count: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        self.probe_hook = Some(Arc::new(move |probe| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { probe })
+        }));
+        self
+    }
+
+    pub(crate) fn new(path: PathBuf, store: Arc<SqliteStore>) -> Self {
+        Self {
+            write_floor: Some(floor::WriteFloor::new(&path)),
+            store_path: path.into_os_string(),
+            store,
+            #[cfg(test)]
+            write_hook: None,
+            #[cfg(test)]
+            probe_hook: None,
+        }
+    }
+
+    #[cfg(test)]
     async fn open(path: PathBuf) -> Result<Self, Refusal> {
         spawn_blocking(move || {
             let store = SqliteStore::open(&path).map_err(|_| Refusal::Retry)?;
-            Ok(Self {
-                store_path: path.into_os_string(),
-                store: Arc::new(store),
-                write_hook: None,
-                probe_hook: None,
-            })
+            let mut kernel = Self::new(path, Arc::new(store));
+            kernel.write_floor = None;
+            Ok(kernel)
         })
         .await
         .map_err(|_| Refusal::Retry)?
     }
 
-    // The test caller has already created the physical session. Claiming is not creation.
+    #[cfg(test)]
     async fn claim(&self, identity: FolderIdentity) -> Result<Lifetime, Refusal> {
         let store_path = self.store_path.clone();
         spawn_blocking(move || {
@@ -201,7 +260,15 @@ impl Kernel {
         .map_err(|_| Refusal::Retry)?
     }
 
-    async fn begin(
+    pub(crate) fn claim_bind(&self, bind: &broca_protocol::BindIdentity) -> Result<Claim, Refusal> {
+        Claim::join(&self.store_path, bind).ok_or(Refusal::Retry)
+    }
+
+    pub(crate) fn identify(&self, shared: Claim, identity: FolderIdentity) -> Lifetime {
+        Arc::new(ObservationClaim { identity, shared })
+    }
+
+    pub(crate) async fn begin(
         &self,
         mut identity: FolderIdentity,
         lifetime: &Lifetime,
@@ -246,7 +313,12 @@ impl Kernel {
     }
 
     fn hit(&self, point: Point) -> Result<(), FolderStoreError> {
-        self.write_hook.as_ref().map_or(Ok(()), |hook| hook(point))
+        #[cfg(test)]
+        if let Some(hook) = &self.write_hook {
+            return hook(point);
+        }
+        let _ = point;
+        Ok(())
     }
 }
 
@@ -315,8 +387,13 @@ impl Kernel {
             let result = if state.retired {
                 Err(Refusal::Retry.into())
             } else {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(kernel, &mut state)))
-                    .unwrap_or(Err(WriteError::Storage))
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(floor) = kernel.write_floor.as_ref().filter(|_| may_write) {
+                        floor.ensure()?;
+                    }
+                    run(kernel, &mut state)
+                }))
+                .unwrap_or(Err(WriteError::Storage))
             };
             if let Some(flight) = &mut flight {
                 if matches!(result, Err(WriteError::Storage)) {
@@ -332,6 +409,7 @@ impl Kernel {
         .map_err(|_| Refusal::Retry)?
     }
 
+    #[cfg(test)]
     async fn invalidate(&self, lifetime: &Lifetime) -> Result<bool, Refusal> {
         let identity = lifetime.identity.clone();
         self.dispatch(lifetime.clone(), true, false, move |kernel, state| {
@@ -348,6 +426,7 @@ impl Kernel {
         .await
     }
 
+    #[cfg(test)]
     async fn confirm(&self, lifetime: &Lifetime, revision: FolderRevision) -> Result<(), Refusal> {
         let identity = lifetime.identity.clone();
         self.dispatch(lifetime.clone(), true, false, move |kernel, state| {
@@ -505,6 +584,7 @@ impl Plan {
 struct Committed {
     decision: FolderDecision,
     revision: Option<FolderRevision>,
+    epoch: u64,
 }
 
 impl Kernel {
@@ -617,15 +697,47 @@ impl Kernel {
         } else {
             plan.decision
         };
-        Ok(Committed { decision, revision })
+        let epoch = plan
+            .answer_stamp
+            .as_ref()
+            .map(|stamp| stamp.epoch)
+            .or_else(|| {
+                ticket
+                    .row
+                    .as_ref()
+                    .and_then(|row| row.value.stamp.as_ref())
+                    .map(|stamp| stamp.epoch)
+            })
+            .unwrap_or(ticket.identity.scope.scope_epoch);
+        Ok(Committed {
+            decision,
+            revision,
+            epoch,
+        })
     }
 
+    #[cfg(test)]
     async fn finish(
         &self,
         ticket: Ticket,
         observation: FolderObservation,
         start: Start,
     ) -> Result<Selected, Refusal> {
+        self.check_start(ticket, observation, start)
+            .await
+            .map(|(selected, _)| selected)
+            .map_err(|error| match error {
+                Refusal::Unusable(_) => Refusal::Missing,
+                error => error,
+            })
+    }
+
+    pub(crate) async fn check_start(
+        &self,
+        ticket: Ticket,
+        observation: FolderObservation,
+        start: Start,
+    ) -> Result<(Selected, StartPermit), Refusal> {
         let plan = Plan::select(&ticket, observation, start);
         let lifetime = ticket.lifetime.clone();
         let identity = ticket.identity.clone();
@@ -642,6 +754,7 @@ impl Kernel {
         let (selected, probe) = match committed.decision {
             FolderDecision::Check(path) => {
                 let probe = probe_folder(&path).await;
+                #[cfg(test)]
                 let probe = match &self.probe_hook {
                     Some(hook) => hook(probe).await,
                     None => probe,
@@ -672,21 +785,60 @@ impl Kernel {
                 || pending != 0
                 || state.generation != generation
                 || state.failure.is_some()
+                || state.uncertain
             {
                 return Err(Refusal::Retry);
             }
             match probe {
-                FolderProbe::Usable => Ok(selected),
-                FolderProbe::Missing => Err(Refusal::Missing),
+                FolderProbe::Usable if fence.closing.load(Ordering::Acquire) => Err(Refusal::Retry),
+                FolderProbe::Usable => {
+                    let permit = StartPermit::insert(lease.clone(), &mut state, committed.epoch);
+                    Ok((selected, permit))
+                }
+                FolderProbe::Missing => match selected {
+                    Selected::Path(path) => Err(Refusal::Unusable(PrivateFolder(path))),
+                    Selected::NoFolderRequired(_) => unreachable!("no directory was needed"),
+                },
                 FolderProbe::Unchecked => Err(Refusal::Retry),
             }
         })
         .await
         .map_err(|_| Refusal::Retry)?
     }
+
+    /// Remember the epoch without trying to open a directory. The caller may only
+    /// return a head once any older permits have finished applying their starts.
+    pub(crate) async fn hear_owner(
+        &self,
+        ticket: Ticket,
+        stamp: AnswerStamp,
+    ) -> Result<(), Refusal> {
+        let plan = Plan::select(&ticket, FolderObservation::Live(stamp), Start::Existing);
+        let accepted = plan.accepted;
+        let lifetime = ticket.lifetime.clone();
+        self.dispatch(
+            lifetime,
+            plan.may_write(),
+            plan.heard_folder(),
+            move |kernel, state| {
+                kernel.commit(&ticket, plan, state)?;
+                if !accepted {
+                    return Err(Refusal::Unverifiable.into());
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
 }
 
+#[cfg(test)]
 mod failure_tests;
+#[cfg(test)]
+mod permit_tests;
+#[cfg(test)]
 mod race_tests;
+#[cfg(test)]
 mod retirement_tests;
+#[cfg(test)]
 mod tests;

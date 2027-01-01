@@ -122,6 +122,10 @@ fn every_field_that_could_hide_a_reference_was_looked_at() {
         "ModelChange.settings.choices",
         // Diagnostic causes, not inputs to the request or routing replay.
         "ModelChange.causes",
+        // What the spending and routing owners answered about a key. None names a setup part.
+        "KeySearch.limited.limit",
+        "KeySearch.grant.auth_selection",
+        "KeySearch.outcome.limit",
     ];
     assert_eq!(
         Record::places(<serde_json::Value as crate::codec::Value>::NAME),

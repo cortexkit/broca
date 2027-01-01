@@ -56,10 +56,15 @@ fn is_over(state_root: &Path, cut_id: &str) -> io::Result<bool> {
 
 /// The hold on the part in the session at `address`, or `None` when no move holds it.
 pub fn read_hold(state_root: &Path, address: &str) -> io::Result<Option<Hold>> {
-    match read_json::<Hold>(&path(state_root, address))? {
+    match stored_hold(state_root, address)? {
         Some(hold) if is_over(state_root, &hold.cut_id)? => Ok(None),
         hold => Ok(hold),
     }
+}
+
+/// Includes a leftover hold that still needs its finished cut to tell readers it is over.
+pub fn stored_hold(state_root: &Path, address: &str) -> io::Result<Option<Hold>> {
+    read_json(&path(state_root, address))
 }
 
 /// Takes `hold` on the part in the session at `address`, durably, or answers the other cut that

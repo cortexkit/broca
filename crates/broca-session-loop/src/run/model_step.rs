@@ -65,7 +65,8 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             crate::compaction::floor_through(writer, &[], opts.render_episodes.signed_floor).await?
         }
     };
-    let mut request = RequestFacts::of(&opts, floor);
+    let paid_credits = attempt::selection_paid_credits(admission.auth_selection.as_ref());
+    let mut request = RequestFacts::of(&opts, floor, seams.keep_warm.as_ref().map(|_| admission));
     request.removed_reasoning = routing.removed.to_vec();
     if writer.records_model_request_facts() {
         request.model_change = Some(broca_core::model_change::ModelRequestFacts::from_prompt(
@@ -78,6 +79,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         request,
         routed_model: routing.routed_model.cloned(),
         service_tier: attempt::TierContext::of(admission, routing.routed_model),
+        paid_credits,
         sent_on_primary: routing.routed_model.is_none()
             && crate::refusal::has_configured_fallback(seams.provider),
     };
@@ -142,27 +144,48 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     // A cancel drops the call while it hasn't returned its stream, so a call slow to answer
     // never holds the run's end back.
     let retrying = retry.is_some();
+    let prepaid_fallback = (!retrying
+        && seams
+            .account_continue
+            .is_some_and(|accounts| accounts.paid_key_enabled()))
+    .then(|| crate::refusal::has_configured_fallback(seams.provider));
+    // A replacement may not replay an answer or a request whose outcome is unknown, even when
+    // a later HTTP attempt of the same step supplies exact proof that its key is empty.
+    let mut prior_work = prepaid_fallback.is_some()
+        && super::attempt::prepaid::prior_work(writer, run_id, step_id, first_attempt).await;
     let continued = retry.as_ref().and_then(|retry| retry.prefill.clone());
     // The provider may edit a credited retry's body. The frozen config cannot reproduce those
     // edits, so a credited retry cannot stand in for the request rebuilt from the log.
     let history_parts = parts.filter(|_| !retrying);
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    crate::billing_evidence::model_step(run_id, step_id);
+    let mark_sent = || {
+        if let Some(budget) = seams
+            .account_continue
+            .and_then(|accounts| accounts.spend_budget())
+        {
+            budget.mark_model_sent();
+        }
+    };
     let mut events = match retry {
         None => tokio::select! {
             biased;
             _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
             _ = optional::stopping(seams), if *optional => return Ok(Err(StepFailure::Restarted)),
-            events = seams
-                .provider
-                .step_with_runtime(StepId(step_id), opts, runtime) => events,
+            events = async {
+                mark_sent();
+                seams.provider.step_with_runtime(StepId(step_id), opts, runtime).await
+            } => events,
         },
         // A retry of the step's refused request on a fallback target; the provider answers
         // `None` when it can't send it there.
         Some(retry) => match tokio::select! {
             biased;
             _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
-            events = seams
-                .provider
-                .credited_retry(StepId(step_id), opts, retry, runtime) => events,
+            events = async {
+                mark_sent();
+                seams.provider.credited_retry(StepId(step_id), opts, retry, runtime).await
+            } => events,
         } {
             Some(events) => events,
             None => return Ok(Err(StepFailure::NotSent)),
@@ -234,6 +257,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         }
         match event {
             Some(NormalizedEvent::Display(display)) => {
+                prior_work |= optional::displayed_output(&display);
                 saw_output(optional, optional::displayed_output(&display));
                 if seams.out.is_some() {
                     for display in reply.take(display) {
@@ -247,6 +271,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 }
             }
             Some(NormalizedEvent::Control(ProviderControl::AssistantMessage { message: m })) => {
+                prior_work = true;
                 saw_output(optional, optional::assembled_output(&m));
                 // Every block the message holds is announced on the ordered lane before the step
                 // goes on to store it, including blocks that never streamed. The words held back
@@ -272,6 +297,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 message = Some(m);
             }
             Some(NormalizedEvent::Control(ProviderControl::ToolArgsTrailingGarbage { cut })) => {
+                prior_work = true;
                 saw_output(optional, true);
                 cuts.push(cut);
             }
@@ -287,6 +313,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 usage_iterations,
                 ..
             })) => {
+                prior_work = true;
                 step_usage = usage;
                 served = Served {
                     raw_finish_reason: raw_finish_reason.filter(|reason| reason.len() <= 64),
@@ -350,6 +377,8 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 break Err(StepFailure::Error(Box::new(error), retries_used, limited));
             }
             Some(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })) => {
+                let can_mark = !prior_work;
+                prior_work |= attempt.sent_at_ms.is_some() && attempt.prepaid_rejection().is_none();
                 saw_output(
                     optional,
                     attempt.content_progress.first_content_at_ms.is_some(),
@@ -373,6 +402,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                     &context,
                     selection,
                     responses_removals.as_deref_mut(),
+                    prepaid_fallback.filter(|_| can_mark),
                 )
                 .await?;
             }
@@ -415,6 +445,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                             &context,
                             selection,
                             responses_removals.as_deref_mut(),
+                            None,
                         )
                         .await?;
                     }
@@ -441,6 +472,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                     &context,
                     selection,
                     responses_removals.as_deref_mut(),
+                    None,
                 )
                 .await?;
             }

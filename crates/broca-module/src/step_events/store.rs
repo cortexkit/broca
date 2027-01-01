@@ -1035,6 +1035,7 @@ mod tests {
             Record::StepEnd(step_end(None, None)),
             facts("m-7", Some(3)),
             Record::AuthRefrozen(AuthRefrozen {
+                replaces: None,
                 run_id: "run".into(),
                 ts_ms: None,
                 auth_selection: routed("account-b"),
@@ -1188,6 +1189,66 @@ mod tests {
 
     fn handle(provider: &str, model: &str) -> broca_protocol::ModelHandle {
         broca_protocol::ModelHandle::new(provider, model)
+    }
+
+    #[test]
+    fn attempt_and_refresh_step_event_bytes_ignore_credit_facts() {
+        use broca_session_store::{codec::Digest, record::Warmed};
+
+        let project = |marked| {
+            let mut start = run_start(handle("provider_a", "a"), Vec::new(), json!({}), None);
+            let routed_ref = cortexkit_role_llm_runner::step_events::account_ref("account", "key");
+            let mut auth = json!({"credential_id":"key","account_decision":{
+                "path":"routed", "routed_ref":routed_ref,
+            }});
+            let mut attempt = attempt(0, "complete", Some(10), 20);
+            let mut warm_billing = json!({"finished_at_ms": 40, "request_body_bytes": 300});
+            if marked {
+                let credits = json!({"paid_credits":true, "provider_paid_credits":false});
+                auth["account_decision"]["paid_credits"] = credits["paid_credits"].clone();
+                attempt.billing = Some(credits.clone().into());
+                warm_billing
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(credits.as_object().unwrap().clone());
+            }
+            start.auth_selection = Some(auth);
+            let mut rig = Rig::new(Default::default(), &[]);
+            let sent = rig.sent(&[
+                Record::RunStart(Box::new(start)),
+                Record::Attempt(attempt),
+                Record::StepEnd(step_end(Some(json!({"input_tokens": 9})), None)),
+                Record::Warmed(Warmed {
+                    run_id: "run".into(),
+                    step_id: 7,
+                    trigger: Some("idle".into()),
+                    request_body_sha256: Digest([0; 32]),
+                    warm_body_sha256: Digest([1; 32]),
+                    usage: broca_protocol::Usage {
+                        input_tokens: Some(11),
+                        ..Default::default()
+                    },
+                    served_account_ref: None,
+                    sent_at_ms: 30,
+                    ttl_ms: None,
+                    expires_at_ms: None,
+                    attempt_id: Some("fedcba9876543210fedcba9876543210".into()),
+                    billing: Some(warm_billing.into()),
+                    ratelimit_headers: None,
+                    reached_cache: Some(true),
+                    requested_cache_ttl_ms: None,
+                }),
+            ]);
+            let [step, warm] = sent.as_slice() else {
+                panic!("expected one attempt and one refresh event, got {sent:?}");
+            };
+            assert_eq!(step.input_tokens, Some(9));
+            assert_eq!(warm.input_tokens, Some(11));
+            assert_eq!(warm.request_body_bytes, Some(300));
+            assert_eq!(warm.warm_up, Some(true));
+            [step, warm].map(|event| serde_json::to_vec(event).unwrap())
+        };
+        assert_eq!(project(true), project(false));
     }
 
     #[test]

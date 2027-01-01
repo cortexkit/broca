@@ -2,6 +2,7 @@
 
 use super::*;
 use broca_protocol::provider::StoppedAttemptUsage;
+use broca_records::{record::AuthSelection, PaidCreditDetails};
 use broca_session_store::codec::Digest;
 use broca_session_store::fold::operations::OutputMeasure;
 use broca_session_store::record::{Attempt, StepEnd};
@@ -253,6 +254,51 @@ pub(super) async fn crash_attempt<W: Writer>(
     }
     let routed =
         (model != &admission.model).then(|| serde_json::json!({"routed_model": model}).into());
+    // A resume can refreeze a choice before the next request starts. Only the choice
+    // already frozen at this step's start can describe the interrupted request.
+    let open_selection = records[..start]
+        .iter()
+        .rev()
+        .find_map(|(_, record)| match record {
+            Record::AuthRefrozen(auth) if &auth.run_id == run_id => {
+                Some(Some(&auth.auth_selection))
+            }
+            Record::RunStart(run) if &run.run_id == run_id => Some(run.auth_selection.as_ref()),
+            _ => None,
+        });
+    let selection = match open_selection {
+        Some(selection) => selection.cloned(),
+        None => {
+            // Rotating the log saves the active run in the new log's checkpoint. Read the one
+            // for StepStart: the run's current state may hold a newer selection.
+            let log = writer.log_before(records[start].0).await?;
+            let run = log
+                .checkpoint
+                .operational
+                .run
+                .as_ref()
+                .filter(|run| &run.run_id == run_id)
+                .ok_or(LoopError::Unsupported(
+                    "recovering a crash attempt without its frozen run",
+                ))?;
+            if let Some(refrozen) = &run.refrozen_auth {
+                Some(refrozen.clone())
+            } else {
+                run.start
+                    .as_ref()
+                    .ok_or(LoopError::Unsupported(
+                        "recovering a crash attempt without its frozen run start",
+                    ))?
+                    .auth_selection
+                    .clone()
+            }
+        }
+    };
+    let selection = decode::<AuthSelection>(selection)?;
+    let billing = attempt::billing_json(attempt::credit_billing(PaidCreditDetails {
+        paid_credits: attempt::selection_paid_credits(selection.as_ref()),
+        provider_paid_credits: None,
+    }));
     Ok(Some(Record::Attempt(Box::new(Attempt {
         run_id: run_id.clone(),
         step_id,
@@ -275,7 +321,7 @@ pub(super) async fn crash_attempt<W: Writer>(
         last_content_at_ms: None,
         transport: None,
         served_account_ref: None,
-        billing: None,
+        billing,
         telemetry: routed,
         reached_cache: None,
         requested_cache_ttl_ms: None,

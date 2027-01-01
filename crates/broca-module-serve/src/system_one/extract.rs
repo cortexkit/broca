@@ -707,7 +707,14 @@ impl Extractor {
         };
         batch.sender = sender.map(|clairic| self.checked(clairic, &batch));
         let items = self
-            .dispatch(&mut batch, hold, outcomes, bodies, estimates)
+            .dispatch(
+                &mut batch,
+                hold,
+                outcomes,
+                bodies,
+                estimates,
+                spend_hold.as_ref(),
+            )
             .await;
         if let Some(tool) = tool {
             tool.spend = batch.spend;
@@ -856,6 +863,7 @@ impl Extractor {
         stored: Vec<StoredOutcome>,
         bodies: Vec<Option<Zeroizing<String>>>,
         estimates: Vec<ItemSpendInput>,
+        spend_hold: Option<&SpendHold>,
     ) -> Result<Vec<ItemResult>, Refusal> {
         let request = batch.request;
         let mut kept = vec![None; request.items.len()];
@@ -938,6 +946,9 @@ impl Extractor {
                 internal_refusal("the batch has no provider client; re-send the batch")
             })?;
             batch.spend = Spend::Unknown;
+            if let Some(hold) = spend_hold {
+                hold.mark_model_sent();
+            }
             let answer = clairic::call(&self.service, &provider, CLAIRIC, &body).await;
             if let Err(failed) = &answer {
                 if batch.tool && failed.error.code == super::classify::COST_UNPRICEABLE {

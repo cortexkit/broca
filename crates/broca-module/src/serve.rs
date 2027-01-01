@@ -846,11 +846,13 @@ pub(crate) fn send_status_reply(
             submission_id,
             reason,
             cause,
+            detail,
         } => {
             return Err(ServeError::spending_refusal_ended(
                 submission_id,
                 reason,
                 cause,
+                detail,
             ))
         }
         crate::actor::SendOutcome::Error(message) => return Err(ServeError::Open(message, None)),
@@ -1336,6 +1338,7 @@ pub enum ServeError {
         outcome: &'static str,
         reason: Option<&'static str>,
         cause: Option<&'static str>,
+        detail: Option<Box<serde_json::Value>>,
     },
     /// A send using the `delivery_order` group was refused by its sender: `code` is
     /// `sender_not_permitted` or `idle_start_not_granted`.
@@ -1474,6 +1477,7 @@ impl ServeError {
             outcome: send::states::NOT_DELIVERED,
             reason: Some(send::REASON_SESSION_MOVED),
             cause: None,
+            detail: None,
         }
     }
 
@@ -1482,12 +1486,14 @@ impl ServeError {
         submission_id: broca_protocol::SubmissionId,
         reason: &'static str,
         cause: Option<&'static str>,
+        detail: Option<Box<serde_json::Value>>,
     ) -> Self {
         Self::SendEnded {
             submission_id: submission_id.0,
             outcome: cortexkit_role_llm_runner::send::states::NOT_DELIVERED,
             reason: Some(reason),
             cause,
+            detail,
         }
     }
 
@@ -1501,6 +1507,7 @@ impl ServeError {
             submission_id: submission_id.0,
             outcome: reason.as_str(),
             cause: None,
+            detail: None,
             reason: match reason {
                 SendEndReason::Superseded { .. }
                 | SendEndReason::Expired
@@ -1976,6 +1983,10 @@ pub trait ServeHandler: Send + Sync {
         false
     }
 
+    fn follows_folder_enabled(&self) -> bool {
+        false
+    }
+
     /// Route a selected turn without ever submitting it as an ordinary queue send.
     async fn send_selected(
         &self,
@@ -2411,6 +2422,17 @@ pub trait ServeHandler: Send + Sync {
         _scope: &broca_protocol::SendScope,
     ) -> Result<broca_wire::HeadResponse, ServeError> {
         self.head(session).await
+    }
+
+    /// Supplies the workdir from the same authenticated route stamp as `scope`.
+    async fn head_for_folder(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+        _workdir: Option<&std::path::Path>,
+    ) -> Result<broca_wire::HeadResponse, ServeError> {
+        self.head_for(session, principal, scope).await
     }
 
     async fn model_change_costs(
@@ -2925,10 +2947,12 @@ fn send_response(outcome: crate::actor::SendOutcome) -> Result<SendResponse, Ser
             submission_id,
             reason,
             cause,
+            detail,
         } => Err(ServeError::spending_refusal_ended(
             submission_id,
             reason,
             cause,
+            detail,
         )),
         SendOutcome::DeliveryRefused {
             code: "invalid_params",
@@ -3029,6 +3053,31 @@ fn replaced_chat_outcome_unknown_is_a_delivery_unknown_error() {
 
 #[async_trait]
 impl ServeHandler for crate::LineageRegistry {
+    fn follows_folder_enabled(&self) -> bool {
+        crate::store_head::folder_observation::enabled()
+    }
+
+    async fn head_for_folder(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+        workdir: Option<&std::path::Path>,
+    ) -> Result<broca_wire::HeadResponse, ServeError> {
+        if self.follows_folder_enabled()
+            && crate::store_head::owner_folder::owner_route(principal, scope).is_some()
+        {
+            if let Some(store) = self.store_runtime() {
+                return crate::store_head::owner_folder::serve(
+                    self, &store, session, principal, scope, workdir,
+                )
+                .await
+                .map_err(|error| self.session_read_error_after_retention(session, error));
+            }
+        }
+        self.head_for(session, principal, scope).await
+    }
+
     async fn check_creating_send_list(
         &self,
         session: &LineageKey,

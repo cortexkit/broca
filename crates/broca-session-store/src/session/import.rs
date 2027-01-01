@@ -369,7 +369,7 @@ impl<B: SessionBackend> Session<B> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
-        super::store_features::reject_imported_step_spend_questions(records)?;
+        super::store_features::reject_imported_step_spend_evidence(records)?;
         let (private, prepaid_refusal) = self.check_private_preparation(records, false, 0).await?;
         if private {
             super::media::check_input_media(records, &media)?;
@@ -637,7 +637,7 @@ impl<B: SessionBackend> Session<B> {
         batch: &[Record],
     ) -> Result<u64, SessionError> {
         // Legacy imports do not compare the supplied batch with the records they prepared.
-        super::store_features::reject_imported_step_spend_questions(batch)?;
+        super::store_features::reject_imported_step_spend_evidence(batch)?;
         super::store_features::reject_spend_resume_marks(
             batch,
             "an import cannot supply a spending-resume mark",

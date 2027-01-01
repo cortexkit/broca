@@ -171,6 +171,10 @@ async fn spend_limit_cold_stop_after_plan_change_only_returns_a_known_hold() {
                 *owner.released.lock().unwrap(),
                 [(RUN.into(), "example-hold".into())]
             );
+            assert_eq!(
+                *owner.release_dispatch.lock().unwrap(),
+                [broca_session_loop::spend_limit::ModelDispatch::NothingSent],
+            );
         } else {
             assert!(owner.released.lock().unwrap().is_empty());
         }
@@ -271,7 +275,13 @@ async fn spend_limit_audit_release_after_cold_natural_end() {
 
 #[tokio::test]
 async fn spend_limit_audit_release_when_restart_pause_expires_outside_run_task() {
-    let mut fixture = Fixture::new("old-restart", Lane::Api, vec![unlimited()]).await;
+    for (name, before_step) in [("before-step", true), ("before-attempt", false)] {
+        check_expired_restart_cut(name, before_step).await;
+    }
+}
+
+async fn check_expired_restart_cut(name: &str, before_step: bool) {
+    let mut fixture = Fixture::new(name, Lane::Api, vec![unlimited()]).await;
     fixture.start().await;
     fixture
         .executor
@@ -282,7 +292,13 @@ async fn spend_limit_audit_release_when_restart_pause_expires_outside_run_task()
         .push_back(held());
     cut_at(
         &mut fixture,
-        |record| matches!(record, Record::StepStart(_)),
+        |record| {
+            if before_step {
+                matches!(record, Record::StepStart(_))
+            } else {
+                matches!(record, Record::Attempt(_))
+            }
+        },
         vec![Record::Pause(Pause {
             run_id: RUN.into(),
             reason: broca_protocol::PauseReason::Restart,
@@ -302,6 +318,10 @@ async fn spend_limit_audit_release_when_restart_pause_expires_outside_run_task()
         Some(broca_protocol::RunFinishReason::Interrupted)
     );
     assert_released(&fixture);
+    assert_eq!(
+        *fixture.executor.budget.release_dispatch.lock().unwrap(),
+        [broca_session_loop::spend_limit::ModelDispatch::Unknown],
+    );
 }
 
 #[tokio::test]
@@ -329,6 +349,57 @@ async fn spend_limit_audit_release_after_open_seals_an_orphan() {
     );
     assert_eq!(fixture.count_sends(), 2);
     assert_released(&fixture);
+}
+
+#[tokio::test]
+async fn stopping_at_the_sign_in_wait_releases_the_unsent_hold() {
+    use broca_session_loop::spend_limit::ModelDispatch;
+    for (name, reopen) in [("live-sign-in", false), ("saved-sign-in", true)] {
+        let mut fixture = Fixture::new(name, Lane::AuthRequired, vec![]).await;
+        fixture.start().await;
+        assert_eq!(
+            fixture.actor.unfinished_run().unwrap().paused,
+            Some(PauseReason::AuthRequired)
+        );
+        assert_eq!(fixture.count_sends(), 0);
+        if reopen {
+            fixture = fixture.reopen().await;
+        }
+        let run = RunId(RUN.into());
+        fixture
+            .actor
+            .budget_for(&run, StoreRunMode::Resume)
+            .await
+            .unwrap()
+            .learn_hold("sign-in-hold".into());
+        let (reply, answer) = oneshot::channel();
+        fixture
+            .actor
+            .handle(LineageCmd::Cancel {
+                run_id: run,
+                at: broca_records::record::RunCancelAt::Now,
+                reply,
+            })
+            .await;
+        assert_eq!(answer.await.unwrap(), CancelOutcome::Ack);
+        fixture.actor.run_current_to_end().await;
+        assert_eq!(fixture.count_sends(), 0);
+        let owner = &fixture.executor.budget;
+        broca_test_support::wait_for(
+            "the sign-in wait's hold to be released",
+            owner.release_answered.notified(),
+            || format!("released holds: {:?}", owner.released.lock().unwrap()),
+        )
+        .await;
+        assert_eq!(
+            *owner.released.lock().unwrap(),
+            [(RUN.into(), "sign-in-hold".into())]
+        );
+        assert_eq!(
+            *owner.release_dispatch.lock().unwrap(),
+            [ModelDispatch::NothingSent]
+        );
+    }
 }
 
 #[tokio::test]
@@ -375,6 +446,11 @@ async fn spend_limit_audit_a_repeated_message_gives_back_the_hold_of_each_try() 
     fixture.start().await;
     assert_eq!(fixture.count_sends(), 1);
     assert_eq!(released(&fixture), holds);
+    use broca_session_loop::spend_limit::ModelDispatch::{NothingSent, Sent};
+    assert_eq!(
+        *fixture.executor.budget.release_dispatch.lock().unwrap(),
+        [NothingSent, Sent]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -407,6 +483,10 @@ async fn spend_limit_audit_release_retry_keeps_the_hold_after_a_failure() {
     );
     assert!(fixture.executor.budget.released.lock().unwrap().is_empty());
     pass_release_retry(owner).await;
+    assert_eq!(
+        *owner.release_dispatch.lock().unwrap(),
+        [broca_session_loop::spend_limit::ModelDispatch::NothingSent; 2],
+    );
     assert_eq!(
         *fixture.executor.budget.released.lock().unwrap(),
         [(RUN.into(), "example-hold".into())]
@@ -544,6 +624,7 @@ async fn spend_limit_recheck_audit_cleanup_finds_a_metered_selection_between_sub
     fixture.start().await;
     let selection_record = |lane, account| {
         Record::AuthRefrozen(AuthRefrozen {
+            replaces: None,
             run_id: RUN.into(),
             ts_ms: Some(START),
             auth_selection: serde_json::to_value(selection(lane, account, RUN)).unwrap(),

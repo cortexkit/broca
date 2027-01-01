@@ -376,6 +376,7 @@ async fn a_store_session_runs_through_the_production_executor() {
     start.send_id = None;
     start.submission_id = None;
     let auth = AuthRefrozen {
+        replaces: None,
         run_id: start.run_id.clone(),
         ts_ms: None,
         auth_selection: serde_json::json!({"credential_id": "apikey:deepseek:other"}),

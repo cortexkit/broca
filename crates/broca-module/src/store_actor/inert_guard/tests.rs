@@ -3,12 +3,13 @@ use broca_records::session_storage::StorageClass;
 use broca_session_loop::parts::MemoryParts;
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
 use broca_session_store::record::Pause;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::super::sign_in_probe_tests::registry_over;
 use super::super::tests::{
     actor_with, bind, deployment, executor, idle, send, text_step, triple, ADDR,
 };
+use super::queue_tests::endings::{paid_start, refusal};
 use super::*;
 use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
 
@@ -16,8 +17,6 @@ use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
 enum Cut {
     Unpaused,
     Restart,
-    NaturalEnd,
-    SignIn { routed: bool, old: bool },
 }
 
 type Backend = &'static MemoryBackend;
@@ -56,46 +55,33 @@ async fn fixture(records: &[(u64, Record)], cut: Cut) -> Backend {
             Record::RunStart(start) if start.run_id == "r2" => {
                 in_second_run = true;
                 let mut start = (**start).clone();
-                start.refuse_spend_limit = Some(true);
-                if let Cut::SignIn { routed, old } = cut {
-                    start.ts_ms = if old {
-                        Some(1)
-                    } else {
-                        broca_core::clock::epoch_millis()
-                    };
-                    start.auth_selection = routed.then(|| {
-                        json!({
-                            "credential_id": "key", "auth_method": "apikey",
-                            "account_decision": {"path": "routed", "admission_id": "admission",
-                                "decision_id": "decision", "conversation_key": "conversation"}
-                        })
-                    });
-                }
+                paid_start(&mut start);
                 Record::RunStart(Box::new(start))
             }
             Record::RunEnd(end) if end.run_id == "r2" => break,
-            Record::StepStart(_) if in_second_run && !matches!(cut, Cut::NaturalEnd) => break,
+            Record::StepStart(_) if in_second_run => {
+                let Record::Attempt(mut attempt) = refusal() else {
+                    unreachable!()
+                };
+                attempt.run_id = "r2".into();
+                session
+                    .append(&[record.clone(), Record::Attempt(attempt)], true)
+                    .await
+                    .unwrap();
+                break;
+            }
             Record::Billed(_) | Record::WriterOpened(_) => continue,
             record => record.clone(),
         };
         session.append(&[record], true).await.unwrap();
     }
-    let pause = match cut {
-        Cut::Restart => Some((PauseReason::Restart, true)),
-        Cut::SignIn { old, .. } => Some((PauseReason::AuthRequired, old)),
-        _ => None,
-    };
-    if let Some((reason, old)) = pause {
+    if matches!(cut, Cut::Restart) {
         session
             .append(
                 &[Record::Pause(Pause {
                     run_id: "r2".into(),
-                    reason,
-                    ts_ms: if old {
-                        Some(1)
-                    } else {
-                        broca_core::clock::epoch_millis()
-                    },
+                    reason: PauseReason::Restart,
+                    ts_ms: Some(1),
                     error: None,
                     account_limit: None,
                     spend_limit: None,
@@ -169,8 +155,7 @@ async fn check_open(cut: Cut, records: &[(u64, Record)], parts: &SharedParts, bi
     let before = read_cold(backend, parts).await;
     let (state, reason) = match cut {
         Cut::Restart => ("paused", Some("restart")),
-        Cut::SignIn { .. } => ("paused", Some("auth_required")),
-        _ => ("active", None),
+        Cut::Unpaused => ("active", None),
     };
     assert_eq!(before["state"], state, "{cut:?}: {before}");
     assert_eq!(before["reason"].as_str(), reason, "{cut:?}: {before}");
@@ -180,15 +165,15 @@ async fn check_open(cut: Cut, records: &[(u64, Record)], parts: &SharedParts, bi
         .unwrap();
     let next_seq = session.next_seq();
     assert_eq!(session.operations.run.as_ref().unwrap().run_id, "r2");
-    if let Cut::SignIn { routed, .. } = cut {
-        assert_eq!(
-            crate::store_open::recovery::sign_in_move_routed(
-                session.operations.run.as_ref().unwrap(),
-                parts,
-            ),
-            routed
-        );
-    }
+    assert_eq!(
+        session
+            .operations
+            .run
+            .as_ref()
+            .unwrap()
+            .pending_prepaid_admission_id(),
+        Some("admission")
+    );
     assert_eq!(session.operations.billing_owed.len(), 1);
     assert_eq!(
         crate::store_open::recovery::recovery_owed(
@@ -201,15 +186,6 @@ async fn check_open(cut: Cut, records: &[(u64, Record)], parts: &SharedParts, bi
     assert!(!crate::store_actor::recovery_changes_reads(
         &session.operations
     ));
-    if matches!(cut, Cut::NaturalEnd) {
-        assert!(session
-            .operations
-            .run
-            .as_ref()
-            .unwrap()
-            .natural_end
-            .is_some());
-    }
     let runner = Arc::new(NoDispatch);
     let registry = registry_over(&format!("held-guard-{cut:?}-{bill}"), runner.clone());
     registry.enable_restart_resumes();
@@ -255,20 +231,11 @@ async fn check_open(cut: Cut, records: &[(u64, Record)], parts: &SharedParts, bi
 }
 
 #[tokio::test]
-async fn held_guard_preserves_running_restart_and_natural_end_status() {
+async fn paid_key_held_guard_preserves_running_and_restart_status() {
     let parts = SharedParts::new(Box::new(MemoryParts::default()));
     let records = history(&parts).await;
-    for cut in [Cut::Unpaused, Cut::Restart, Cut::NaturalEnd] {
+    for cut in [Cut::Unpaused, Cut::Restart] {
         check_open(cut, &records, &parts, false).await;
-    }
-}
-
-#[tokio::test]
-async fn held_guard_leaves_sign_in_paused_without_admission_or_expiry() {
-    let parts = SharedParts::new(Box::new(MemoryParts::default()));
-    let records = history(&parts).await;
-    for (routed, old) in [(false, false), (true, false), (false, true), (true, true)] {
-        check_open(Cut::SignIn { routed, old }, &records, &parts, false).await;
     }
 }
 

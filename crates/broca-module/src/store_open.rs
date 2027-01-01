@@ -121,6 +121,7 @@ pub struct StoreRuntime {
     state_root: PathBuf,
     outgoing_receipts: Option<Arc<Snapshot>>,
     run_index: Option<Arc<SqliteStore>>,
+    folder_kernel: Option<crate::store_head::folder_observation::Kernel>,
     /// The mode of the sessions this runtime creates.
     new_sessions: Cipher,
     deployment: Arc<DeploymentKey>,
@@ -428,6 +429,7 @@ impl StoreRuntime {
             state_root: state_root.to_path_buf(),
             outgoing_receipts: None,
             run_index: None,
+            folder_kernel: None,
             new_sessions,
             deployment,
             keys_loaded: tokio::sync::watch::Sender::new(()),
@@ -687,13 +689,37 @@ impl StoreRuntime {
         self.state_root.join("run-index.db")
     }
 
+    pub(crate) fn folder_kernel(&self) -> Option<&crate::store_head::folder_observation::Kernel> {
+        self.folder_kernel.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_folder_observation_for_test(
+        mut self,
+        count: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        let path = self.run_index_path();
+        let index = Arc::new(SqliteStore::open(&path).unwrap());
+        self.folder_kernel = Some(
+            crate::store_head::folder_observation::Kernel::new(path, index.clone())
+                .count_probes(count),
+        );
+        self.run_index = Some(index);
+        self
+    }
+
     /// Retire the local folder permission before changing the session head.
     /// The caller must keep its session lease or move cut exclusion until the guard drops.
     pub(crate) fn retire_folder_evidence(
         &self,
         bind: &BindIdentity,
     ) -> Result<RetirementGuard<'_>, RetirementError> {
-        RetirementGuard::retire(self.run_index.as_deref(), &self.run_index_path(), bind)
+        RetirementGuard::retire(
+            self.run_index.as_deref(),
+            &self.run_index_path(),
+            bind,
+            self.folder_kernel.is_some(),
+        )
     }
 
     #[cfg(feature = "test-clock")]
@@ -2225,6 +2251,9 @@ impl StoreRuntime {
         // A send's attachments are uploaded beside the session, under the state root, whichever
         // storage keeps it.
         .with_uploads(broca_core::media_uploads::Uploads::at(&self.state_root));
+        if let Some(kernel) = self.folder_kernel() {
+            actor = actor.with_folder_observation(kernel.clone());
+        }
         #[cfg(feature = "test-clock")]
         if self
             .state_root
@@ -2422,6 +2451,14 @@ impl StoreRuntimeSetup {
             .with_part_folders(self.part_folders.clone())
             .with_omp_agent_folders(self.omp_agent_folders.clone());
         runtime.run_index = self.run_index.clone();
+        if crate::store_head::folder_observation::enabled() {
+            runtime.folder_kernel = self.run_index.as_ref().map(|store| {
+                crate::store_head::folder_observation::Kernel::new(
+                    runtime.run_index_path(),
+                    store.clone(),
+                )
+            });
+        }
         if let Some(billing) = &self.billing {
             runtime = runtime.with_billing(billing.clone());
         }

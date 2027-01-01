@@ -2,7 +2,7 @@
 
 use super::*;
 use broca_records::floor::{PREPAID_REFUSAL_FEATURE, SELECTED_TURN_FEATURE};
-use broca_session_loop::inert::marked_send;
+use broca_session_loop::inert::{blocks_send, marked_send};
 use broca_session_store::fold::operations::Pending;
 
 pub(super) mod decision;
@@ -51,7 +51,7 @@ impl FirstToDrain {
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) fn runs_selected_turns(&self) -> bool {
-        crate::registry::SELECTED_TURN_ENABLED
+        crate::registry::selected_turn_enabled()
             || self
                 .registry
                 .as_ref()
@@ -135,7 +135,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if send.is_selected_turn() {
                     return PendingOriginal::Held;
                 }
-                if folded_mode || (block_mode && send.refuse_spend_limit == Some(true)) {
+                if folded_mode || (block_mode && blocks_send(send.refuse_spend_limit)) {
                     return PendingOriginal::Marked;
                 }
                 if selected

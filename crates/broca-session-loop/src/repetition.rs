@@ -28,7 +28,9 @@ pub(crate) fn freeze_warning_rules(mut config: Value) -> Value {
     config
 }
 
-pub(crate) fn remove_warning_rules(config: &mut Value) {
+/// A provider that refreshes the cache needs only the provider's render
+/// settings, not the run loop's version of the repetition warnings.
+pub fn remove_warning_rules(config: &mut Value) {
     if let Some(config) = config.as_object_mut() {
         config.remove(WARNING_RULES);
     }

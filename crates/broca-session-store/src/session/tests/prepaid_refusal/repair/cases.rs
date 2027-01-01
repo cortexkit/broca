@@ -133,6 +133,7 @@ fn refreeze(key: &str, decision: &str) -> Record {
     selection["resolved_credential_id"] = json!(key);
     selection["account_decision"]["decision_id"] = json!(decision);
     Record::AuthRefrozen(AuthRefrozen {
+        replaces: None,
         run_id: "r".into(),
         ts_ms: None,
         auth_selection: selection,

@@ -493,6 +493,19 @@ impl ReplyCleaning {
         cortexkit_compaction_view::clean::clean_reply_for_plan(self.0, text)
             .expect("a reply cleaning rule is a supported plan version")
     }
+
+    /// Omit the stored rule when exposing this reply with the legacy rule gives the same text.
+    pub fn when_text_differs_from_legacy(self, message: &Message) -> Option<Self> {
+        (self != Self::LEGACY
+            && message.role == Role::Assistant
+            && message.content.iter().any(|block| match block {
+                ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
+                    text.contains('§') && self.clean(text).text != Self::LEGACY.clean(text).text
+                }
+                _ => false,
+            }))
+        .then_some(self)
+    }
 }
 
 impl Default for ReplyCleaning {
@@ -1417,6 +1430,33 @@ mod tests {
                     Some(expected)
                 );
             }
+        }
+    }
+
+    /// A rule is stored only for a reply that the two rules show differently. Any other chat stays
+    /// readable for a program that knows the older rule alone.
+    #[test]
+    fn a_reply_names_its_rule_only_where_the_rules_differ() {
+        let message =
+            |role, text: &str| Message::new(role, vec![ContentBlock::Text { text: text.into() }]);
+        let rule = ReplyCleaning::SECTION_SIGNS;
+        for (role, text, expected) in [
+            (Role::Assistant, "see § 433 BGB", Some(rule)),
+            (Role::Assistant, "no sign at all", None),
+            // Only a number: both rules leave nothing.
+            (Role::Assistant, "§12§", None),
+            (Role::User, "see § 433 BGB", None),
+        ] {
+            let message = message(role, text);
+            assert_eq!(
+                rule.when_text_differs_from_legacy(&message),
+                expected,
+                "{text}"
+            );
+            assert_eq!(
+                ReplyCleaning::LEGACY.when_text_differs_from_legacy(&message),
+                None
+            );
         }
     }
 

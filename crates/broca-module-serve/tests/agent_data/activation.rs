@@ -14,6 +14,10 @@ use broca_session_store::{
 use contract::errors::{DriverAction, ErrorBody, RefusalCode};
 use std::path::Path;
 
+#[cfg(feature = "test-clock")]
+#[path = "forget_finished.rs"]
+mod forget_finished;
+
 /// A receiver that imported a cut of two finished sessions, with the cut's params and a mover's
 /// connection to it. The sessions are in ref order, the order an activation reaches them, so the
 /// second is the last one an activation installs.

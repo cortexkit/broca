@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod admission;
 #[path = "spend_limit_writer_audit.rs"]
 mod audit;
+#[path = "spend_limit_writer_tests/declined.rs"]
+mod declined;
 #[path = "pause_handoff_tests.rs"]
 mod pause_handoff;
 #[path = "spend_limit_writer_tests/spend_check_exact.rs"]
@@ -43,6 +45,7 @@ struct Budget {
     requests: Mutex<Vec<VerdictRequest>>,
     purposes: Mutex<Vec<Question>>,
     released: Mutex<Vec<(String, String)>>,
+    release_dispatch: Mutex<Vec<broca_session_loop::spend_limit::ModelDispatch>>,
     release_answered: tokio::sync::Notify,
     release_refused: tokio::sync::Notify,
     release_lookups: Mutex<VecDeque<BudgetReply>>,
@@ -163,7 +166,10 @@ impl BudgetOwner for Budget {
             .pop_front()
             .expect("scripted verdict")
     }
-    async fn release(&self, run_id: &str, hold_id: String) -> bool {
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        let run_id = release.run_id;
+        let hold_id = release.hold_id.to_owned();
+        self.release_dispatch.lock().unwrap().push(release.dispatch);
         if self
             .release_failures
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -221,6 +227,8 @@ struct Executor {
     rechecks: AtomicUsize,
     /// Routing keeps refusing the continuation at its spending limit on every check.
     hold_continuation: std::sync::atomic::AtomicBool,
+    decline_continuation: std::sync::atomic::AtomicBool,
+    decline_admission: Mutex<Option<StoreRunMode>>,
     /// Asked for another account, routing says on every check that the run's model list is
     /// withdrawn.
     list_withdrawn: std::sync::atomic::AtomicBool,
@@ -321,6 +329,7 @@ struct Accounts<'a> {
     recheck: bool,
     admission_pause: Option<SpendLimitPause>,
     payer_fence: Option<broca_session_loop::payer_fence::PayerFence>,
+    declined: Option<broca_protocol::SpendDeclined>,
 }
 
 #[async_trait::async_trait]
@@ -335,6 +344,18 @@ impl AccountContinue<Model> for Accounts<'_> {
         self.executor.refusals.lock().unwrap().push(refusals);
         if self.recheck && self.executor.list_withdrawn.load(Ordering::SeqCst) {
             Answer::End(Box::new(list_withdrawn()))
+        } else if self.recheck
+            && self
+                .executor
+                .decline_continuation
+                .swap(false, Ordering::SeqCst)
+        {
+            Answer::Hold(broca_protocol::error::AccountContinueAnswer {
+                routing_code: "spend_limit_reached".into(),
+                until_ms: Some(RESET),
+                reason: None,
+                spend_limit: Some(Box::new(declined::detail())),
+            })
         } else if self.recheck && !self.executor.hold_continuation.load(Ordering::SeqCst) {
             Answer::Move(Box::new(Move {
                 selection: self.executor.selection("next-sign-in"),
@@ -370,6 +391,9 @@ impl AccountContinue<Model> for Accounts<'_> {
     }
     fn spend_at_admission(&self) -> Option<&SpendLimitPause> {
         self.admission_pause.as_ref()
+    }
+    fn spend_declined_at_admission(&self) -> Option<&broca_protocol::SpendDeclined> {
+        self.declined.as_ref()
     }
     fn recheck_spend_limit(&self) -> bool {
         self.recheck
@@ -446,8 +470,16 @@ impl RunExecutor for Executor {
         } else {
             0
         };
-        let waiting_at_admission = matches!(self.lane, Lane::Admission) && (fresh || checks == 1);
-        let auth = (!waiting_at_admission).then(|| self.selection("first-sign-in"));
+        let declined = self
+            .decline_admission
+            .lock()
+            .unwrap()
+            .take_if(|wanted| *wanted == mode)
+            .and_then(|_| broca_protocol::SpendDeclined::from_answer(&declined::detail()));
+        let waiting_at_admission =
+            declined.is_none() && matches!(self.lane, Lane::Admission) && (fresh || checks == 1);
+        let auth =
+            (!waiting_at_admission && declined.is_none()).then(|| self.selection("first-sign-in"));
         control.auth_selection = auth.clone();
         let budget = spend_budget.unwrap();
         if let Some(hold) = self.refused_with_hold.lock().unwrap().take() {
@@ -463,6 +495,7 @@ impl RunExecutor for Executor {
             budget: &budget,
             recheck,
             payer_fence: writer.payer_fence().cloned(),
+            declined,
             admission_pause: waiting_at_admission.then(|| SpendLimitPause {
                 detail: SpendLimitReached::new(limit(21 + checks as u64))
                     .with_causes(serde_json::json!([{"code":"private-cause"}])),
@@ -654,6 +687,8 @@ impl Fixture {
             requests: Default::default(),
             rechecks: AtomicUsize::new(0),
             hold_continuation: Default::default(),
+            decline_continuation: Default::default(),
+            decline_admission: Default::default(),
             list_withdrawn: Default::default(),
             recheck_waited: Mutex::new(None),
             walls: Default::default(),
@@ -814,16 +849,17 @@ impl Fixture {
             panic!("expected a session head")
         };
         let value = serde_json::to_value(head.reply).unwrap();
-        if let Some(dir) = std::env::var_os("BROCA_SPEND_LIMIT_WRITER_SAMPLE_DIR") {
-            let dir = std::path::PathBuf::from(dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join(format!("{name}.head.json")),
-                format!("{value:#}\n"),
-            )
-            .unwrap();
-        }
+        save_sample(&format!("{name}.head"), &value);
         value
+    }
+}
+
+/// Writes an answer to a file for the programs that read it, when a folder is named for them.
+fn save_sample(name: &str, value: &Value) {
+    if let Some(dir) = std::env::var_os("BROCA_SPEND_LIMIT_WRITER_SAMPLE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.json")), format!("{value:#}\n")).unwrap();
     }
 }
 
@@ -1396,6 +1432,10 @@ async fn spend_limit_writer_continuation_rebuilds_its_quota_question_after_reope
     assert_eq!(
         *fixture.executor.budget.released.lock().unwrap(),
         [(RUN.into(), "example-hold".into())]
+    );
+    assert_eq!(
+        *fixture.executor.budget.release_dispatch.lock().unwrap(),
+        [broca_session_loop::spend_limit::ModelDispatch::Sent],
     );
 }
 

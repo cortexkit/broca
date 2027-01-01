@@ -4,7 +4,7 @@
 use broca_session_store::fold::operations::{Operations, Resolution, Run};
 
 use broca_session_loop::freeze::keeps_run;
-use broca_session_loop::inert::{dispatch, guarded_send, interruptible, MarkedRun};
+use broca_session_loop::inert::{dispatch, guarded_send, held_run, interruptible, MarkedRun};
 use broca_session_loop::run::only_ends;
 
 use crate::executor::StoreRunMode;
@@ -20,6 +20,18 @@ use crate::executor::StoreRunMode;
 /// A read of the session that no actor holds predicts the run's end from this same decision
 /// (`store_status`). A marked run can be left alone or end, but never seals or continues.
 pub(crate) fn recovery_mode(operations: &Operations) -> Option<StoreRunMode> {
+    if let Some(run) = operations
+        .run
+        .as_ref()
+        .filter(|run| crate::paid_key::recovering(run))
+    {
+        return match run.paused {
+            Some(
+                broca_protocol::PauseReason::AccountLimit | broca_protocol::PauseReason::SpendLimit,
+            ) => None,
+            _ => Some(StoreRunMode::Resume),
+        };
+    }
     match dispatch(operations).marked_run() {
         Some(MarkedRun::Held) => return None,
         Some(MarkedRun::Ending) => return Some(StoreRunMode::Resume),
@@ -66,7 +78,7 @@ pub(crate) fn pause_interrupt_waits(operations: &Operations) -> bool {
 /// a freeze keeps it.
 pub(super) fn waits_on_hold(run: &Run, kept: bool) -> bool {
     use broca_protocol::PauseReason;
-    !run.is_marked()
+    !held_run(run)
         && matches!(run.resolution(), Resolution::ProviderHeld(waiting) if !waiting.is_empty())
         && (kept || !only_ends(run))
         && !(kept

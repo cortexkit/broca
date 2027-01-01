@@ -141,6 +141,7 @@ fn an_error_end_names_the_provider_model_credential_class_code_status_and_step()
         &[
             start("r1", false),
             Record::AuthRefrozen(AuthRefrozen {
+                replaces: None,
                 run_id: "r1".into(),
                 ts_ms: None,
                 auth_selection: json!({"credential_id": "oauth:anthropic:acct2"}),

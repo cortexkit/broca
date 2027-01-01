@@ -2602,6 +2602,7 @@ impl Scenario {
             retention_policy: None,
             title: None,
             on_restart: None,
+            refuse_spend_limit: false,
             keep_warm: warm_script().map(|_| broca_protocol::request::KeepWarm::Auto),
             scope: None,
             send_id: None,

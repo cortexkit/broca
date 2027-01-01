@@ -2,9 +2,10 @@ use super::*;
 use cortexkit_role_llm_runner_conformance::RecordingRoutingPeer;
 use futures::{SinkExt, StreamExt};
 
-const ROUTER: &str = "conformance-routing";
-const VAULT: &str = broca_module_serve::consumer_routes::CREDENTIALS_MODULE_ID;
+pub(super) const ROUTER: &str = "conformance-routing";
+pub(super) const VAULT: &str = broca_module_serve::consumer_routes::CREDENTIALS_MODULE_ID;
 const MODEL: &str = "conformance-routed-account";
+pub(super) const SPENDING_FIXTURE_OWNER: &str = "conformance-spending";
 
 #[test]
 fn only_routed_cases_get_a_runner_and_a_restart_stops_only_its_own() {
@@ -36,6 +37,7 @@ fn only_routed_cases_get_a_runner_and_a_restart_stops_only_its_own() {
     let rig = Path::new("/scratch/suite/fork_answer_survives_restart");
     assert!(started_under(
         &rig.join("routed-accounts/cf-fork_answer_survives_restart-78/broca-state"),
+        None,
         rig
     ));
     // The suite's own runners, and another case's, live elsewhere.
@@ -44,8 +46,15 @@ fn only_routed_cases_get_a_runner_and_a_restart_stops_only_its_own() {
         "/scratch/suite/fork_answer_ask_id_replays/routed-accounts/cf-x/broca-state",
         "/scratch/suite/fork_answer_survives_restart/broca-state",
     ] {
-        assert!(!started_under(Path::new(other), rig), "{other}");
+        assert!(!started_under(Path::new(other), None, rig), "{other}");
     }
+    let short = Path::new("/tmp/bup-1-b-2/broca-state");
+    assert!(started_under(short, Some(rig), rig));
+    assert!(!started_under(
+        short,
+        Some(Path::new("/scratch/suite/different")),
+        rig
+    ));
 }
 
 /// A scripted turn as a Google Code Assist stream: one SSE event per part, each wrapping a
@@ -129,6 +138,14 @@ pub(super) fn send_fields(
     }
     if first {
         fields["system"] = json!(format!("{SESSION_MARKER}{session}"));
+        if refusal_fixture(session) && session.starts_with("cf-on_spend_limit_refuse_mid_run-") {
+            fields["tools"] = json!([{
+                "name": SCRIPTED_TOOL,
+                "description": "Answers each call with its scripted result.",
+                "input_schema": {"type": "object"},
+                "module": TOOL_MODULE,
+            }]);
+        }
     }
     fields.as_object().unwrap().clone()
 }
@@ -139,7 +156,8 @@ pub(super) async fn session_live(
     session: &str,
 ) -> Result<Option<Arc<Live>>, HarnessError> {
     let step_fixture = step_events::fixture_session(session);
-    if !needs_vault_runner(session) {
+    let billing_fixture = subject.shared.billing.get(session).is_some();
+    if !needs_vault_runner(session) && !billing_fixture {
         return Ok(None);
     }
     if !session
@@ -156,7 +174,12 @@ pub(super) async fn session_live(
     }
     // Mock model calls have no billable attempt records. Step-event fixtures use the native
     // provider and its test vault so their events join to real durable attempt identities.
-    if step_fixture || spending_fixture(session) {
+    if step_fixture
+        || spending_fixture(session)
+        || selected_turn::session(session)
+        || refusal_fixture(session)
+        || billing_fixture
+    {
         let peer = RecordingRoutingPeer::new("apikey", fixture("apikey")?)
             .map_err(|error| HarnessError::new(error.to_string()))?;
         subject
@@ -168,12 +191,29 @@ pub(super) async fn session_live(
     }
     // A separate daemon keeps the production vault/routing path real without changing the
     // unrelated mock-provider cases. The session route owns the daemon, not this weak cache.
-    let root = main
+    let rig_root = main
         .state_root
         .parent()
-        .ok_or_else(|| HarnessError::new("runner fixture has no parent"))?
-        .join("routed-accounts")
-        .join(session);
+        .ok_or_else(|| HarnessError::new("runner fixture has no parent"))?;
+    let root = rig_root.join("routed-accounts").join(session);
+    #[cfg(unix)]
+    let billing = subject.shared.billing.get(session);
+    #[cfg(unix)]
+    let live = match billing
+        .as_ref()
+        .and_then(|fixture| fixture.upgrade.as_ref())
+    {
+        Some(upgrade) => {
+            let mut live = subject
+                .start_configured_inner(upgrade.root(), Some(session), true, Some(upgrade))
+                .await?;
+            live.routed_parent = Some(rig_root.to_owned());
+            live._billing_upgrade = Some(upgrade.clone());
+            Arc::new(live)
+        }
+        None => Arc::new(subject.start_configured(&root, Some(session)).await?),
+    };
+    #[cfg(not(unix))]
     let live = Arc::new(subject.start_configured(&root, Some(session)).await?);
     instances.insert(session.into(), Arc::downgrade(&live));
     Ok(Some(live))
@@ -189,19 +229,45 @@ pub(super) fn needs_vault_runner(session: &str) -> bool {
         || session.contains("account_route")
         || step_events::fixture_session(session)
         || spending_fixture(session)
+        || selected_turn::session(session)
+        || refusal_fixture(session)
         || fork_answer::routed_session(session)
         || card_withdrawal::routing_session(session)
 }
 
-pub(super) fn spending_fixture(session: &str) -> bool {
-    cfg!(all(debug_assertions, feature = "test-answer-check"))
-        && session.starts_with("cf-spend-on-reminder-")
+fn refusal_fixture(session: &str) -> bool {
+    [
+        "cf-on_spend_limit_refuse_before_start-",
+        "cf-on_spend_limit_refuse_mid_run-",
+        "cf-on_spend_limit_absent_pauses-",
+    ]
+    .iter()
+    .any(|prefix| session.starts_with(prefix))
 }
 
-/// Whether a routed-account runner whose state root is `state_root` was started for a session of
-/// the rig at `rig_root` ([`session_live`] starts it under `<rig_root>/routed-accounts`).
-pub(super) fn started_under(state_root: &Path, rig_root: &Path) -> bool {
-    state_root.starts_with(rig_root.join("routed-accounts"))
+pub(super) fn spending_fixture(session: &str) -> bool {
+    [
+        "cf-spend-on-reminder-",
+        "cf-spend_declined_first_step-",
+        "cf-spend_declined_mid_run-",
+        "cf-spend_declined_next_send-",
+        "cf-spend_declined_receipt-",
+    ]
+    .iter()
+    .any(|prefix| session.starts_with(prefix))
+}
+
+/// A daemon that can upgrade uses a short socket path outside the calling rig's folder. Keep
+/// its owning root explicit for teardown; ordinary routed fixtures use their directory layout.
+pub(super) fn started_under(
+    state_root: &Path,
+    routed_parent: Option<&Path>,
+    rig_root: &Path,
+) -> bool {
+    match routed_parent {
+        Some(parent) => parent == rig_root,
+        None => state_root.starts_with(rig_root.join("routed-accounts")),
+    }
 }
 
 /// Stops the routed-account runners started for sessions of the rig at `rig_root`, as restarting
@@ -215,7 +281,9 @@ pub(super) async fn stop_under(subject: &BrocaSubject, rig_root: &Path) {
         .lock()
         .await
         .retain(|_, instance| match instance.upgrade() {
-            Some(live) if started_under(&live.state_root, rig_root) => {
+            Some(live)
+                if started_under(&live.state_root, live.routed_parent.as_deref(), rig_root) =>
+            {
                 stopped.push(live);
                 false
             }
@@ -272,16 +340,20 @@ pub(super) fn seed_catalog(
         "route.reasoning_wire_ids":{"high":format!("{PLAN_MODEL_PREFIX}{session}")},
         "route.reasoning_default":"high"
     });
+    if selected_turn::session(session) {
+        selected_turn::seed_catalog(&mut value, model_url, session);
+    }
     std::fs::write(path, serde_json::to_vec(&value)?)
 }
 
 pub(super) fn configure(
     root: &Path,
     model_url: &str,
+    session: &str,
     daemon: &mut Value,
     settings: &mut Value,
 ) -> Result<(), HarnessError> {
-    configure_native(root, model_url, daemon, settings)?;
+    configure_native(root, model_url, Some(session), daemon, settings)?;
     settings["account_selection"] = json!({"routing_module":ROUTER});
     Ok(())
 }
@@ -289,6 +361,7 @@ pub(super) fn configure(
 pub(super) fn configure_native(
     root: &Path,
     model_url: &str,
+    session: Option<&str>,
     daemon: &mut Value,
     settings: &mut Value,
 ) -> Result<(), HarnessError> {
@@ -297,14 +370,25 @@ pub(super) fn configure_native(
         .unwrap()
         .remove("BROCA_PROVIDER_BASE_URL");
     let methods = root.join("routed-auth-methods.json");
+    let selected = session.filter(|session| selected_turn::session(session));
+    let openai = if selected.is_some() {
+        "apikey"
+    } else {
+        "chatgpt"
+    };
     std::fs::write(
         &methods,
-        br#"{"defaults":{"anthropic":"oauth","openai":"chatgpt","google":"antigravity"}}"#,
+        json!({"defaults":{"anthropic":"oauth","openai":openai,"google":"antigravity"}})
+            .to_string(),
     )
     .map_err(|error| HarnessError::new(error.to_string()))?;
     daemon["modules"]["broca"]["env"]["BROCA_AUTH_METHODS_PATH"] = json!(methods);
     settings["providers"] = json!({"anthropic":{"base_url":model_url.trim_end_matches("/v1")},
         "openai":{"base_url":model_url}, "google":{"base_url":model_url}});
+    if let Some(session) = selected {
+        settings["providers"]["openai"]["base_url"] =
+            json!(selected_turn::model_url(model_url, session));
+    }
     Ok(())
 }
 
@@ -415,6 +499,11 @@ impl Router {
             // the requested tier, so its description must declare that contract.
             let describe = cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)
                 .with_capability(cortexkit_role_routing::capabilities::SERVICE_TIER);
+            let describe = if refusal_fixture(&self.session) {
+                describe.with_capability(cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD)
+            } else {
+                describe
+            };
             return Ok(json!({"result":describe}));
         }
         let peer = self
@@ -428,6 +517,16 @@ impl Router {
         let method = request["method"]
             .as_str()
             .ok_or_else(|| HarnessError::new("routing request has no method"))?;
+        if selected_turn::session(&self.session) {
+            if let Some(refusal) = selected_turn::routing_refusal(
+                &self.shared,
+                &self.session,
+                method,
+                &request["params"],
+            ) {
+                return Ok(json!({"error":refusal}));
+            }
+        }
         // Forward the received parameters intact; identity comes from the daemon's bind,
         // never from caller.runner or any other request member.
         let params = request["params"].clone();
@@ -451,7 +550,11 @@ impl Router {
                 if let Some(admission) = reply.get_mut("result").and_then(Value::as_object_mut) {
                     admission.insert(
                         "budget_hold".into(),
-                        json!({"hold_id":"fixture-admission-hold", "expires_at_ms": 4_102_444_800_000_u64}),
+                        json!({
+                            "hold_id": "fixture-admission-hold",
+                            "expires_at_ms": 4_102_444_800_000_u64,
+                            "owner": SPENDING_FIXTURE_OWNER,
+                        }),
                     );
                 }
             }
@@ -462,7 +565,9 @@ impl Router {
     fn reply(&self, result: Result<Value, HarnessError>) -> subc_client_rs::HandlerOutcome {
         use subc_client_rs::HandlerOutcome;
         let result = result.and_then(|answer| {
-            if card_withdrawal::routing_session(&self.session) {
+            if card_withdrawal::routing_session(&self.session)
+                || selected_turn::session(&self.session)
+            {
                 if let Some(error) = answer.get("error") {
                     let error: subc_protocol::ErrorBody = serde_json::from_value(error.clone())
                         .map_err(|error| {
@@ -513,8 +618,21 @@ impl subc_client_rs::ModuleHandler for Router {
         let route = ctx.route_handle();
         let result = serde_json::from_slice(&body)
             .map_err(|error| HarnessError::new(error.to_string()))
-            .and_then(|request| self.request((route.channel, route.epoch), &request));
-        self.reply(result)
+            .and_then(|request: Value| {
+                let answer = self.request((route.channel, route.epoch), &request)?;
+                Ok((request, answer))
+            });
+        match result {
+            Ok((request, answer)) => {
+                if let Some(refusal) =
+                    spend_refuse::routing_answer(&self.shared, &self.session, &request)
+                {
+                    return refusal;
+                }
+                self.reply(Ok(answer))
+            }
+            Err(error) => self.reply(Err(error)),
+        }
     }
 }
 
@@ -551,6 +669,7 @@ fn credentials() -> Vec<Value> {
 /// as a gateway's root, which stands in for Anthropic's.
 struct Vault {
     gateway_root: String,
+    rows: Vec<Value>,
     budget_only: bool,
 }
 
@@ -596,26 +715,19 @@ impl Vault {
     fn new(model_url: &str) -> Self {
         Self {
             gateway_root: model_url.trim_end_matches("/v1").to_owned(),
+            rows: credentials(),
             budget_only: false,
-        }
-    }
-
-    fn rows(&self) -> Vec<Value> {
-        if self.budget_only {
-            vec![card_withdrawal::budget_credential()]
-        } else {
-            credentials()
         }
     }
 
     fn request(&self, request: &Value) -> Result<Value, HarnessError> {
         match request["method"].as_str() {
-            Some("credential.list_scoped") => Ok(json!({"result":{"credentials":self.rows(),
+            Some("credential.list_scoped") => Ok(json!({"result":{"credentials":self.rows,
                 "grants":1,"grant_tuples":[],"view":"routed-fixture"}})),
             Some("credential.get_scoped") => {
                 let row = self
-                    .rows()
-                    .into_iter()
+                    .rows
+                    .iter()
                     .find(|row| row["id"] == request["params"]["credential_id"])
                     .ok_or_else(|| HarnessError::new("fixture credential not found"))?;
                 let mut reply = json!({"result":{"payload":credential_payload(row["id"].as_str().unwrap()),
@@ -700,9 +812,15 @@ pub(super) async fn register(
         )
         .await?,
     );
+    let mut vault = Vault::new(model_url);
+    if selected_turn::session(session) {
+        // The selected send leaves authentication to the runner. Offer only API keys so a
+        // subscription credential cannot take precedence over the account the peer serves.
+        vault.rows.retain(|row| row["auth_method"] == "apikey");
+    }
     services
         .0
-        .push(register_service(connection, vault_manifest(), Vault::new(model_url)).await?);
+        .push(register_service(connection, vault_manifest(), vault).await?);
     Ok(services)
 }
 
@@ -729,6 +847,7 @@ pub(super) async fn register_budget(
 ) -> Result<Services, HarnessError> {
     let mut services = Services(vec![]);
     let mut vault = Vault::new(model_url);
+    vault.rows = vec![card_withdrawal::budget_credential()];
     vault.budget_only = true;
     services
         .0
@@ -1184,7 +1303,7 @@ mod tests {
                 .unwrap();
         let mut daemon = json!({"modules":{"broca":{"env":{}}}});
         let mut settings = json!({});
-        configure(&root, &model_url, &mut daemon, &mut settings).unwrap();
+        configure(&root, &model_url, "persona", &mut daemon, &mut settings).unwrap();
         let overrides =
             broca_module_serve::provider_overrides::ProviderOverrides::parse(&settings.to_string())
                 .unwrap();
@@ -1578,7 +1697,14 @@ mod tests {
         let mut daemon =
             json!({"modules":{"broca":{"env":{"BROCA_PROVIDER_BASE_URL":"http://wrong.invalid"}}}});
         let mut settings = json!({});
-        configure(&root, "http://127.0.0.1:7/v1", &mut daemon, &mut settings).unwrap();
+        configure(
+            &root,
+            "http://127.0.0.1:7/v1",
+            "provider-overrides",
+            &mut daemon,
+            &mut settings,
+        )
+        .unwrap();
         assert!(daemon["modules"]["broca"]["env"]
             .get("BROCA_PROVIDER_BASE_URL")
             .is_none());

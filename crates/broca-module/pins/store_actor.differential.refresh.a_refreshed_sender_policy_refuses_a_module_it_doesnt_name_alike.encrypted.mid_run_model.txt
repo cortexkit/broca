@@ -1,0 +1,34 @@
+== the answers
+[
+    "active",
+    "Accepted { run_in_progress: false, applies_from_next_run: true, model_from: None }",
+]
+== the baselines
+[
+    "Ok({\"state\":\"ready\",\"baseline\":{\"items\":[],\"composition_digest\":\"7eb0315e39b8fe5a206e065e76a8d260dbba65e29006d56dfa68be7655f2ec02\",\"tool_names\":[\"read\"],\"accepted_generation\":0,\"applied_generation\":0,\"rungs\":{\"tools\":[\"on_prefix_rebuild\",\"on_next_view\",\"immediately\"],\"system_text\":[\"on_prefix_rebuild\",\"on_next_view\",\"immediately\"]},\"session_capabilities\":{\"mid_run_apply\":true,\"mid_run_model\":true}}}) | Err(ScopeRefused(OwnerMismatch(FirstPrincipal { first: Reserved { module_id: \"prefrontal-core\" }, presented_principal: Some(Reserved { module_id: \"occipital\" }) })))",
+    "Ok({\"state\":\"ready\",\"baseline\":{\"items\":[],\"composition_digest\":\"7eb0315e39b8fe5a206e065e76a8d260dbba65e29006d56dfa68be7655f2ec02\",\"tool_names\":[\"read\"],\"accepted_generation\":1,\"applied_generation\":0,\"pending\":{\"generation\":1,\"policy\":\"immediately\"},\"rungs\":{\"tools\":[\"on_prefix_rebuild\",\"on_next_view\",\"immediately\"],\"system_text\":[\"on_prefix_rebuild\",\"on_next_view\",\"immediately\"]},\"session_capabilities\":{\"mid_run_apply\":true,\"mid_run_model\":true}}}) | Err(ScopeRefused(OwnerMismatch(FirstPrincipal { first: Reserved { module_id: \"prefrontal-core\" }, presented_principal: Some(Reserved { module_id: \"occipital\" }) })))",
+]
+== the runs
+[
+    (
+        "r1",
+        Some(
+            "plan-1",
+        ),
+        "m",
+    ),
+]
+== the refreshes applied
+[]
+== Reserved { module_id: "occipital" }
+DeliveryRefused {
+    code: "scope_owner_mismatch",
+    field: "delivery",
+    message: "the session's plan does not name module occipital as a sender",
+}
+== Reserved { module_id: "stranger" }
+DeliveryRefused {
+    code: "scope_owner_mismatch",
+    field: "delivery",
+    message: "the session's plan does not name module stranger as a sender",
+}

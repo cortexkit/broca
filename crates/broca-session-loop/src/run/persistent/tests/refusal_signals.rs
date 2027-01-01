@@ -142,7 +142,7 @@ async fn assert_signal(ran: &mut Ran, wakes: bool) {
 }
 
 #[tokio::test]
-async fn refusal_order_sleep_only_wakes_for_readable_ordinary_originals() {
+async fn refusal_order_sleep_wakes_for_readable_originals_including_refusal_mode() {
     for selected in [false, true] {
         for bound in [false, true] {
             for interrupt in [false, true] {
@@ -153,7 +153,11 @@ async fn refusal_order_sleep_only_wakes_for_readable_ordinary_originals() {
                     Original::Missing,
                 ] {
                     let mut ran = sleep_candidate(selected, bound, interrupt, original).await;
-                    assert_signal(&mut ran, original == Original::Ordinary).await;
+                    assert_signal(
+                        &mut ran,
+                        matches!(original, Original::Ordinary | Original::Marked),
+                    )
+                    .await;
                 }
             }
         }

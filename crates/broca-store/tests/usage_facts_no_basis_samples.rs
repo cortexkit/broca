@@ -120,6 +120,7 @@ fn step(seq: u64, input_tokens: u64, output_tokens: u64) -> BillingRecord {
             speed_used: None,
             fallback: Default::default(),
             usage_owned_by_attempt: false,
+            credit_details: Default::default(),
         },
     }
 }
@@ -138,6 +139,7 @@ fn finished(seq: u64) -> BillingRecord {
 fn attempt(seq: u64, outcome: &str, answered: bool) -> AttemptEvidence {
     AttemptEvidence {
         service_tiers: None,
+        credit_details: Default::default(),
         seq,
         step_id: 1,
         attempt: 1,
@@ -273,6 +275,7 @@ fn capture(dir: &Path) -> BTreeMap<&'static str, Vec<u8>> {
                 BillingRecord {
                     seq: 340,
                     event: BillingEvent::Warmed {
+                        source_payer: None,
                         admission_id: None,
                         run_id: warmed.clone(),
                         step_id: StepId(1),
@@ -284,6 +287,7 @@ fn capture(dir: &Path) -> BTreeMap<&'static str, Vec<u8>> {
                         },
                         sent_at_ms: 1_790_000_000_340,
                         envelope: None,
+                        credit_details: Default::default(),
                         trigger: None,
                     },
                 },

@@ -58,6 +58,7 @@ pub(super) async fn late_warm(actor: &mut StoreActor<LocalBackend>, run: &str) {
             cached_input_tokens: Some(1_000),
             ..Default::default()
         },
+        provider_paid_credits: None,
         served_account_ref: None,
         ratelimit_headers: Vec::new(),
         http_status: 200,
@@ -79,6 +80,8 @@ pub(super) async fn late_warm(actor: &mut StoreActor<LocalBackend>, run: &str) {
             reservation: Some(broca_session_loop::spend_limit::Reservation::without_hold(
                 "warm-recovered".into(),
             )),
+            credit_details: Default::default(),
+            source_payer: None,
             finished_at_ms: sent.sent_at_ms,
             request_body_bytes: sent.request_body_bytes,
             request_facts: Default::default(),

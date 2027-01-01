@@ -78,8 +78,12 @@ impl LiveLoopExecutor {
                 Arc::new(BudgetPayerSource(budget)),
             )));
         }
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        let send = fence.observed_handoff(linked, &req.run_id.0);
+        #[cfg(not(all(debug_assertions, feature = "test-hooks")))]
+        let send = fence.handoff(linked);
         Ok(RunPayer {
-            send: Some(fence.handoff(linked)),
+            send: Some(send),
             fence: Some(fence),
         })
     }

@@ -37,9 +37,10 @@ impl Client {
             }
             .map_err(unavailable)?;
             let route = self.route(&owner.module).await?;
-            Ok(Some((route, body, self.model_ticket(&owner)?)))
+            let unused = owner.releases_unused && guard.dispatch == ModelDispatch::NothingSent;
+            Ok(Some((route, body, self.model_ticket(&owner)?, unused)))
         };
-        let (route, body, ticket) = tokio::select! {
+        let (route, body, ticket, unused) = tokio::select! {
             biased;
             () = guard.cancel.cancelled() => return Some(BudgetReply::Unavailable),
             () = tokio::time::sleep_until(deadline) => return Some(timed_out(self)),
@@ -85,7 +86,7 @@ impl Client {
                                 decode_verdict_reply(&bytes)
                             {
                                 if known.as_ref() != Some(&hold) {
-                                    return_hold(&conn, route, hold, bound).await;
+                                    return_hold(&conn, route, hold, bound, unused).await;
                                 }
                             }
                         }
@@ -115,9 +116,14 @@ pub(super) async fn return_hold(
     route: RouteHandle,
     hold: String,
     bound: Duration,
+    unused: bool,
 ) {
     let release = async {
-        let body = encode_call(wire::RELEASE, ReleaseRequest::new(hold)).map_err(unavailable)?;
+        let mut request = ReleaseRequest::new(hold);
+        if unused {
+            request = request.with_nothing_sent();
+        }
+        let body = encode_call(wire::RELEASE, request).map_err(unavailable)?;
         decode_call(
             conn.route_unary_reply(&route, body, bound).await,
             decode_release_reply,

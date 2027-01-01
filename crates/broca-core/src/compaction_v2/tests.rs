@@ -1943,6 +1943,9 @@ mod border;
 #[path = "statement_seq_tests.rs"]
 mod statement_seq;
 
+#[path = "waiting_view_tests.rs"]
+mod waiting_view;
+
 /// Setup, notices and rides carry the session's signed floor only to a provider whose catalog
 /// entry declares `compaction-signed-floor/v1`, read again at every Setup.
 #[tokio::test]

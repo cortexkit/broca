@@ -31,12 +31,14 @@ fn run(admission_id: Option<&str>) -> (Vec<BillingRecord>, Vec<AttemptEvidence>)
         auth_selection: selection("second", admission_id),
     };
     let warmed = BillingEvent::Warmed {
+        source_payer: None,
         admission_id: None,
         run_id: RunId("run".into()),
         step_id: StepId(2),
         usage: usage(4, 1),
         sent_at_ms: 180,
         envelope: None,
+        credit_details: Default::default(),
         trigger: None,
     };
     let records = vec![

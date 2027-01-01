@@ -317,12 +317,26 @@ async fn compared(
     steps: &[Step],
 ) -> (Module, Vec<String>, Vec<(String, Option<String>, String)>) {
     let (store_answers, store_baselines) = drive(&store, first, steps).await;
-    broca_test_support::pin!("the answers", store_answers);
+    pin_refresh_mode("the answers", &store_answers);
     broca_test_support::pin!("the baselines", store_baselines);
     let (runs, applied) = store_runs(&store).await;
     broca_test_support::pin!("the runs", runs);
     broca_test_support::pin!("the refreshes applied", applied);
     (store, store_answers, runs)
+}
+
+/// The trial can change the refresh receipt and the head, not what the ordinary runner pins.
+fn pin_refresh_mode(label: &str, value: &dyn std::fmt::Debug) {
+    if crate::model_change::changes_model_in_a_run() {
+        broca_test_support::pins::expect_variant(
+            env!("CARGO_MANIFEST_DIR"),
+            "mid_run_model",
+            label,
+            value,
+        );
+    } else {
+        broca_test_support::pins::expect(env!("CARGO_MANIFEST_DIR"), label, value);
+    }
 }
 
 pub(super) fn first_plan() -> broca_records::record::PlanManifest {
@@ -382,7 +396,7 @@ async fn the_baseline_reports_accepted_pending_and_applied_changes_alike() {
     )
     .await;
     let (_, baselines) = drive(&store, &first_plan(), &steps).await;
-    broca_test_support::pin!("the baselines", baselines);
+    pin_refresh_mode("the baselines", &baselines);
     // The baseline the owner read, from its `Ok(<reply JSON>)`.
     let owner = |read: &str| -> Value {
         let owner = read.split(" | ").next().unwrap();

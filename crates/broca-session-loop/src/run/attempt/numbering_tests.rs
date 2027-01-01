@@ -9,7 +9,10 @@ use broca_core::stub_plane::StubToolPlane;
 use broca_protocol::content::{AssistantMessage, ContentBlock};
 use broca_protocol::provider::{AttemptOutcome, NormalizedEvent, ProviderControl};
 use broca_protocol::request::{CallOptions, ModelHandle};
-use broca_protocol::{BindIdentity, FinishReason, MessageId, RunFinishReason, SubmissionRequest};
+use broca_protocol::{
+    AttemptTierObservation, BindIdentity, FinishReason, MessageId, RunFinishReason,
+    SubmissionRequest, Usage,
+};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
 use broca_session_store::head::SessionTriple;
 use broca_session_store::keys::{Cipher, DeploymentKey};
@@ -23,6 +26,8 @@ use crate::parts::MemoryParts;
 const NOW: u64 = 1_800_000_000_000;
 const RUN: &str = "r1";
 
+mod credits;
+
 /// What the provider answers to one call of the loop. Each call sends two requests: the first
 /// fails, and the second gets this answer.
 #[derive(Clone, Copy)]
@@ -32,6 +37,7 @@ enum Reply {
     /// The model refuses, so the loop sends the step to the fallback model.
     Refused,
     Answer,
+    CreditReports(Option<bool>, Option<bool>),
 }
 
 struct Model {
@@ -61,14 +67,19 @@ impl Provider for Model {
                 .unwrap(),
                 retries_used: 1,
             },
-            Reply::Refused | Reply::Answer => ProviderControl::Finished {
-                usage: Default::default(),
-                finish_reason: match reply {
-                    Reply::Refused => FinishReason::ContentFilter,
-                    _ => FinishReason::Stop,
-                },
-                retries_used: 1,
-            },
+            Reply::Refused | Reply::Answer | Reply::CreditReports(..) => {
+                ProviderControl::Finished {
+                    usage: Usage {
+                        input_tokens: matches!(reply, Reply::CreditReports(..)).then_some(21),
+                        ..Default::default()
+                    },
+                    finish_reason: match reply {
+                        Reply::Refused => FinishReason::ContentFilter,
+                        _ => FinishReason::Stop,
+                    },
+                    retries_used: 1,
+                }
+            }
         };
         let message = AssistantMessage {
             message_id: MessageId("m".into()),
@@ -76,8 +87,22 @@ impl Provider for Model {
                 text: "Words.".into(),
             }],
         };
-        let sent = |nth: u32, outcome| ProviderControl::AttemptFinished {
-            attempt: attempt(runtime.first_attempt + nth, outcome),
+        let sent = |nth: u32, outcome| {
+            let mut attempt = attempt(runtime.first_attempt + nth, outcome);
+            if let Reply::CreditReports(first, last) = reply {
+                let statement = if nth == 0 { first } else { last };
+                attempt.tier_observation = statement.map(|value| {
+                    Box::new(AttemptTierObservation {
+                        service_tier_used: None,
+                        speed_used: None,
+                        provider_paid_credits: Some(value),
+                    })
+                });
+                if nth == 1 {
+                    attempt.cache_evidence = Some(Box::new(json!({"provider_paid_credits": true})));
+                }
+            }
+            ProviderControl::AttemptFinished { attempt }
         };
         let events = [
             Some(sent(0, AttemptOutcome::HttpError)),
@@ -103,6 +128,11 @@ impl Provider for Model {
         true
     }
 
+    fn render_config_blob(&self) -> Value {
+        serde_json::to_value(broca_provider::families::openai_responses_chatgpt_frozen_config("m"))
+            .unwrap()
+    }
+
     fn structured_output_grammar_rejection(&self, _: &broca_protocol::ProviderError) -> bool {
         true
     }
@@ -123,31 +153,37 @@ fn attempt(ordinal: u32, outcome: AttemptOutcome) -> ModelAttempt {
 }
 
 /// One stored chat.
-struct Chat {
-    session: Session<MemoryBackend>,
+struct Chat<'a> {
+    session: Session<&'a MemoryBackend>,
     parts: MemoryParts,
 }
 
-impl Chat {
-    async fn new(parts: MemoryParts) -> Self {
-        let session = Session::create(
-            MemoryBackend::default(),
-            SessionAddr("5e55105e55105e55".into()),
-            SessionTriple {
-                project_root: "/synthetic".into(),
-                harness: "ordinals".into(),
-                session: "s1".into(),
-            },
-            &DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
-            false,
-        )
-        .await
-        .unwrap();
+fn address() -> SessionAddr {
+    SessionAddr("5e55105e55105e55".into())
+}
+
+fn triple() -> SessionTriple {
+    SessionTriple {
+        project_root: "/synthetic".into(),
+        harness: "ordinals".into(),
+        session: "s1".into(),
+    }
+}
+
+fn key() -> DeploymentKey {
+    DeploymentKey::new(1, &[7; 32]).creating(Cipher::None)
+}
+
+impl<'a> Chat<'a> {
+    async fn new(backend: &'a MemoryBackend, parts: MemoryParts) -> Self {
+        let session = Session::create(backend, address(), triple(), &key(), false)
+            .await
+            .unwrap();
         Self { session, parts }
     }
 
     /// Runs the chat's turn on a provider with `replies`: a new one, or the one the chat holds.
-    async fn run(&mut self, has_fallback: bool, replies: &[Reply]) {
+    async fn run(&mut self, has_fallback: bool, replies: &[Reply], auth: Option<AuthSelection>) {
         let model = Model {
             replies: Mutex::new(replies.iter().copied().collect()),
             has_fallback,
@@ -197,6 +233,7 @@ impl Chat {
             );
             let control = broca_core::RunControl {
                 cancel: Some(Default::default()),
+                auth_selection: auth,
                 ..Default::default()
             };
             let operations = Writer::operations(&self.session);
@@ -224,14 +261,14 @@ impl Chat {
     }
 
     /// The chat as the next process finds it when this one ended right after its last request.
-    async fn cut_after_its_last_request(self) -> Self {
+    async fn cut_after_its_last_request(self, backend: &'a MemoryBackend) -> Self {
         let mut records = self.records().await;
         let last = records
             .iter()
             .rposition(|record| matches!(record, Record::Attempt(_)))
             .expect("a request was sent");
         records.truncate(last + 1);
-        let mut cut = Self::new(self.parts).await;
+        let mut cut = Self::new(backend, self.parts).await;
         cut.session.append(&records, true).await.unwrap();
         cut
     }
@@ -240,12 +277,13 @@ impl Chat {
 #[tokio::test]
 async fn a_step_sent_again_in_another_form_or_to_a_fallback_counts_its_requests_on() {
     for (has_fallback, first) in [(false, Reply::FormRefused), (true, Reply::Refused)] {
-        let mut chat = Chat::new(MemoryParts::default()).await;
-        chat.run(has_fallback, &[first, Reply::Answer]).await;
+        let (backend, cut) = (MemoryBackend::default(), MemoryBackend::default());
+        let mut chat = Chat::new(&backend, MemoryParts::default()).await;
+        chat.run(has_fallback, &[first, Reply::Answer], None).await;
         assert_eq!(chat.ordinals().await, [0, 1, 2, 3], "{has_fallback}");
 
-        let mut chat = chat.cut_after_its_last_request().await;
-        chat.run(has_fallback, &[Reply::Answer]).await;
+        let mut chat = chat.cut_after_its_last_request(&cut).await;
+        chat.run(has_fallback, &[Reply::Answer], None).await;
         assert_eq!(chat.ordinals().await, [0, 1, 2, 3, 4, 5], "{has_fallback}");
     }
 }

@@ -1765,46 +1765,55 @@ async fn a_retry_of_an_earlier_run_is_answered_from_its_end() {
 /// second run starts.
 #[tokio::test]
 async fn a_sign_in_pause_resumes_on_its_retry() {
-    let (commands, served, _) = actor(executor(
-        vec![auth_failure(), text_step("a1", "hello")],
-        None,
-    ))
-    .await;
-    assert!(matches!(
-        keyed(&commands, "k1", "first").await,
-        SendOutcome::Active { .. }
-    ));
-    idle(&commands).await;
-    assert_eq!(
-        send(&commands, "r2", "second").await,
-        SendOutcome::RunPaused {
-            run_id: RunId("r-k1".into()),
-            reason: broca_protocol::PauseReason::AuthRequired,
-        }
-    );
-    assert_eq!(
-        keyed(&commands, "k1", "first").await,
-        SendOutcome::Active {
-            run_id: RunId("r-k1".into()),
-            delivered: Some(turn_receipt(&RunId("r-k1".into()))),
-        }
-    );
-    idle(&commands).await;
-    drop(commands);
-    let session = served.await.unwrap();
-    let run = session.operations().run.as_ref().unwrap();
-    assert_eq!(run.run_id, "r-k1");
-    assert_eq!(run.paused, None);
-    assert_eq!(
-        run.finished,
-        Some(broca_protocol::RunFinishReason::Completed)
-    );
-    assert_eq!(texts(&session).await, ["first", "hello"]);
-    assert_eq!(
-        starts(&session).await,
-        1,
-        "the resume started no second run"
-    );
+    for refuse in [false, true] {
+        let (commands, served, _) = actor(executor(
+            vec![auth_failure(), text_step("a1", "hello")],
+            None,
+        ))
+        .await;
+        let mut first = request("first");
+        first.refuse_spend_limit = refuse;
+        let key = SendKey::SendId("k1".into());
+        assert!(matches!(
+            send_with(&commands, "r-k1", first.clone(), key.clone()).await,
+            SendOutcome::Active { .. }
+        ));
+        idle(&commands).await;
+        assert_eq!(
+            send(&commands, "r2", "second").await,
+            SendOutcome::RunPaused {
+                run_id: RunId("r-k1".into()),
+                reason: broca_protocol::PauseReason::AuthRequired,
+            }
+        );
+        assert_eq!(
+            send_with(&commands, "r-k1", first, key).await,
+            SendOutcome::Active {
+                run_id: RunId("r-k1".into()),
+                delivered: Some(turn_receipt(&RunId("r-k1".into()))),
+            }
+        );
+        idle(&commands).await;
+        drop(commands);
+        let session = served.await.unwrap();
+        let run = session.operations().run.as_ref().unwrap();
+        assert_eq!(run.run_id, "r-k1");
+        assert_eq!(run.paused, None);
+        assert_eq!(
+            run.start.as_ref().unwrap().refuse_spend_limit,
+            refuse.then_some(true)
+        );
+        assert_eq!(
+            run.finished,
+            Some(broca_protocol::RunFinishReason::Completed)
+        );
+        assert_eq!(texts(&session).await, ["first", "hello"]);
+        assert_eq!(
+            starts(&session).await,
+            1,
+            "the resume started no second run"
+        );
+    }
 }
 
 /// A send joining or retrying a running run cannot change that run's routing decision.

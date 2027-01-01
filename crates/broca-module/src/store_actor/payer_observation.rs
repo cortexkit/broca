@@ -111,6 +111,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )
         .await;
         self.settle_billing_lock().await;
+        if matches!(decided, PayerObservationStatus::Matched) && self.linked_payer() {
+            self.wake_waiting_payer_on_owner_bind();
+        }
         decided.into()
     }
 

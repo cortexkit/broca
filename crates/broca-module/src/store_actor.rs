@@ -214,6 +214,7 @@ pub struct StoreActor<B: SessionBackend> {
     cache_evidence: Option<broca_core::provider::CacheEvidenceSource>,
     restart_shapes: Option<Arc<restart_shapes::RestartShapes>>,
     executor: Arc<dyn RunExecutor>,
+    folder_kernel: Option<crate::store_head::folder_observation::Kernel>,
     /// The setup parts store. The actor stores a queued send's tool list in it while the active
     /// run holds its own handle.
     parts: SharedParts,
@@ -455,6 +456,7 @@ enum Exit {
 
 /// The run the session is running.
 struct ActiveRun {
+    folder_permit: Option<crate::store_head::folder_observation::StartPermit>,
     restart_from_seq: Option<u64>,
     /// The pause this task was started specifically to cancel, not a Stop it received later.
     cancelling_pause: Option<broca_protocol::PauseReason>,
@@ -737,6 +739,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             recovery_index: None,
             recovery_registered: false,
             run: None,
+            folder_kernel: None,
             one_shot_runs: Default::default(),
             one_shot_submissions: Default::default(),
             awaiting_probe: Vec::new(),
@@ -3907,6 +3910,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|start| start.run_id == active.run_id.0);
         if started {
             active.started = true;
+            if let Some(permit) = active.folder_permit.take() {
+                permit.applied();
+            }
             active.deferred_spending = None;
             if let Some(wait) = active.list_wait.take() {
                 wait.leave_line();
@@ -4044,12 +4050,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let completed = result.is_ok();
         // The loop can write a pause before it returns, even if its final result is an error.
         // Stop or an accepted interrupt at that boundary wins over any pause continuation.
-        let pause_owes_end = self.unfinished_run().is_some_and(|run| {
-            run.run_id == active.run_id.0 && (run.paused.is_some() || run.is_marked())
-        }) && (self
+        let pause_owes_end = self
             .unfinished_run()
-            .is_some_and(|run| run.cancel.is_some())
-            || self.runnable_pause_interrupt().await);
+            .is_some_and(|run| run.run_id == active.run_id.0 && inert_guard::may_prepare_stop(run))
+            && (self
+                .unfinished_run()
+                .is_some_and(|run| run.cancel.is_some())
+                || self.runnable_pause_interrupt().await);
         let spend_paused = result.as_ref().is_ok_and(|finished| {
             matches!(
                 finished.paused,
@@ -4320,6 +4327,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.finish_sign_in_check(sign_in_outcome).await;
         // The run's end, if it wrote one, is durable now: a run's last batch ends with a
         // barrier, and the run's task has returned.
+        if let Some(store) = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.store_runtime())
+        {
+            crate::store_head::keep_terminal_dispatch(
+                &self.session,
+                &active.run_id.0,
+                store.heads(),
+            )
+            .await;
+        }
         if !retry {
             self.release_finished_budget(&active.run_id).await;
         }
@@ -4707,6 +4726,7 @@ mod selected_turn;
 #[cfg(test)]
 mod selected_turn_tests;
 pub(crate) use recovery_decision::{pause_interrupt_waits, recovery_changes_reads, recovery_mode};
+mod follows_folder;
 mod input_transform;
 mod queued_send_wait;
 mod restart;

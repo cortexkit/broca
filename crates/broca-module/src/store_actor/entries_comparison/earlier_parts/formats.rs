@@ -19,6 +19,7 @@ use cortexkit_role_llm_runner::sealed::{
 
 use super::unreadable::broken;
 use super::*;
+use crate::chat_parts::formats::KEEPS_REPLY_TEXT;
 use crate::harness_move::{MoveAnswer, MoveCaller, MoveRefusal, MoveRequest};
 
 const THEIRS: &str = "thalamus-harness";
@@ -219,7 +220,13 @@ fn the_described_formats_are_those_a_part_opens_with() {
             let own = part.store != THEIRS;
             // Only a session that begins after another one's messages may name these.
             let of_archives = [SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2];
-            let described: Vec<String> = formats[&part.store].clone();
+            // Of the import and not of the files, so no part names it.
+            let of_files = |name: &&String| *name != KEEPS_REPLY_TEXT;
+            let described: Vec<String> = formats[&part.store]
+                .iter()
+                .filter(of_files)
+                .cloned()
+                .collect();
             let possible = |name: &String| !own || !of_archives.contains(&name.as_str());
             let all: Vec<String> = described.iter().filter(|n| possible(n)).cloned().collect();
             let open = async || {

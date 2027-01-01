@@ -9,6 +9,7 @@ use super::{fresh_state, RunFacts, SettledRuns};
 fn completed(n: u64, text: String) -> RunFacts {
     RunFacts {
         admission_error_detail: None,
+        nothing_ran: false,
         wait: Default::default(),
         state: fresh_state(RunIndexState::Completed),
         model_started: true,
@@ -79,6 +80,7 @@ fn errored(text: String) -> RunFacts {
     state.undelivered_steers = Some(vec![text]);
     RunFacts {
         admission_error_detail: None,
+        nothing_ran: false,
         wait: Default::default(),
         state,
         model_started: false,

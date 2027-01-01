@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"sample-renewed-extra","conversation_key":"fixture-run","expected_pin":{"generation":1,"id":"pin_6ab842d0fa411e4eb741e471"},"initial_input_bytes":4096,"mode":"renew","model":"model-c","provider":"example-subscription"}}

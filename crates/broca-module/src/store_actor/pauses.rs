@@ -3,6 +3,7 @@
 //! restart waits for that run to resume.
 
 use broca_protocol::{BindPrincipal, Delivery, ErrorClass, PauseReason, RunId};
+use broca_session_loop::inert::held_run;
 use broca_session_loop::queue;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{Resolution, Run};
@@ -19,7 +20,7 @@ use crate::actor::SendOutcome;
 use crate::executor::{StoreRunError, StoreRunMode};
 
 pub(super) fn resume_failure_ends_run(run: &Run, error: &StoreRunError) -> bool {
-    if run.is_marked() {
+    if held_run(run) {
         false
     } else if super::held::has_saved_held_result(run) {
         // A generic config error, ambiguous credentials or an unclassified loop failure
@@ -102,7 +103,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn record_person_pause_stop(&mut self, person: bool) -> bool {
         let Some(run) = self
             .unfinished_run()
-            .filter(|run| person && !run.is_marked() && run.cancel_reason.is_none())
+            .filter(|run| person && !held_run(run) && run.cancel_reason.is_none())
         else {
             return true;
         };
@@ -124,7 +125,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             && !self.freeze_keeps_run()
             && self.executor.spending_cards().is_some()
             && self.unfinished_run().is_some_and(|run| {
-                !run.is_marked()
+                !held_run(run)
                     && run.paused != Some(PauseReason::ToolHeld)
                     && if run.cancel.is_some() {
                         matches!(

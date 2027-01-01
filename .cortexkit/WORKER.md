@@ -22,7 +22,8 @@ them. Start with `CONTRIBUTING.md` and the public contracts under `docs/`.
   and end a job whose result you no longer need (`ck motor cancel <job> --any`).
 - A small request starts sooner: at most 8 vCPUs, 12 GB, a timeout of one hour and no `net` also fit
   the overflow machines. The crates in `Cargo.lock` are there without `net`. Don't cancel a
-  waiting job to send it again: it loses its place in the line.
+  waiting job to send it again: it loses its place in the line. In busy hours a job
+  waits for an hour or more; keep it in line, work on what doesn't need it, and don't ask about it.
 - Windows-only behaviour runs on `runon: "windows"`. `cfg(windows)` code is checked on Linux with
   clippy and `--target x86_64-pc-windows-gnu`.
 - Windows deletes, renames and replaces no file that is still open, and copies none that is

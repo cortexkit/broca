@@ -1,0 +1,30 @@
+== the answers
+[
+    "active",
+    "Accepted { run_in_progress: false, applies_from_next_run: true, model_from: None }",
+    "PlanRefused(PendingPlanModelMismatch { generation: 1, mismatch: PlanModelMismatch { provider: \"fixture\", plan_model: Object {\"id\": String(\"m2\"), \"provider\": String(\"stub\")}, send_model: Object {\"id\": String(\"m\"), \"provider\": String(\"stub\")} } })",
+    "active",
+]
+== the baselines
+sha256:44cbb87d783709c5e340a9f539b5c51a648008645851d274b419c172ed39ccf9 (2865 bytes)
+== the runs
+[
+    (
+        "r1",
+        Some(
+            "plan-1",
+        ),
+        "m",
+    ),
+    (
+        "r3",
+        Some(
+            "plan-pinned",
+        ),
+        "m2",
+    ),
+]
+== the refreshes applied
+[
+    1,
+]

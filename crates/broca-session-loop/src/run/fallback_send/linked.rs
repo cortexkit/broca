@@ -11,7 +11,9 @@ impl FallbackSend<'_> {
         opts: &CallOptions,
         scope: &SessionScope,
     ) -> Result<Result<bool, Withheld>, LoopError> {
-        use spend_limit::linked::{before_question, check_error, unconfirmed, wait, was_pending};
+        use spend_limit::linked::{
+            before_question, check_error, needs_payer_retry, unconfirmed, wait,
+        };
         use spend_limit::CheckError;
         fn withheld(error: CheckError) -> Result<Result<bool, Withheld>, LoopError> {
             match error {
@@ -20,6 +22,7 @@ impl FallbackSend<'_> {
                     Ok(Err(Withheld::Payer(error)))
                 }
                 CheckError::PayerWaitInterrupted => Ok(Err(Withheld::Interrupted)),
+                CheckError::Declined(_) => Ok(Err(Withheld::Payer(unconfirmed()))),
             }
         }
         let budget = seams
@@ -69,7 +72,7 @@ impl FallbackSend<'_> {
                 .await
             {
                 Ok(allowed) => return Ok(Ok(allowed)),
-                Err(error) if was_pending(&error) => {
+                Err(error) if needs_payer_retry(&error) => {
                     if let Err(error) =
                         before_question(writer, scope, &source, &mut wait, true).await
                     {

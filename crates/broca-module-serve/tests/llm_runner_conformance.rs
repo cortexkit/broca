@@ -23,8 +23,13 @@ mod adopt_import;
 #[path = "llm_runner_conformance/daemon_evidence.rs"]
 mod daemon_evidence;
 mod delivery_rig;
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+#[path = "llm_runner_conformance/folder_handover.rs"]
+mod folder_handover;
 #[path = "common/head_cut.rs"]
 mod native_head_cut;
+#[path = "llm_runner_conformance/selected_turn.rs"]
+mod selected_turn;
 #[path = "common/send_reply.rs"]
 mod send_reply;
 #[path = "llm_runner_conformance/service_tier_reader.rs"]
@@ -179,6 +184,7 @@ fn caller_module_nonce<'a>(
         }
         HEAD_SENDER_MODULE => owner_nonce.with_file_name("head-sender.nonce"),
         STRANGER_MODULE => owner_nonce.with_file_name("stranger.nonce"),
+        billing_scopes::PARENT_MODULE => owner_nonce.with_file_name("parent.nonce"),
         "magic-context" => owner_nonce.with_file_name("reader.nonce"),
         _ => return Err(HarnessError::new("unknown conformance module principal")),
     };
@@ -363,17 +369,33 @@ mod plan_notes;
 #[path = "llm_runner_conformance/tool_routes.rs"]
 mod tool_routes;
 
-#[cfg(all(debug_assertions, feature = "test-answer-check"))]
+#[cfg(all(debug_assertions, feature = "test-clock"))]
 #[path = "llm_runner_conformance/answer_check.rs"]
 mod answer_check;
 #[path = "llm_runner_conformance/around_message.rs"]
 mod around_message;
 #[path = "llm_runner_conformance/attachment_report.rs"]
 mod attachment_report;
+#[path = "llm_runner_conformance/billing_budget.rs"]
+mod billing_budget;
 #[path = "llm_runner_conformance/billing_capability.rs"]
 mod billing_capability;
+#[path = "llm_runner_conformance/billing_fixture.rs"]
+mod billing_fixture;
+#[path = "llm_runner_conformance/billing_held_tool.rs"]
+mod billing_held_tool;
+#[path = "llm_runner_conformance/billing_observe.rs"]
+mod billing_observe;
 #[path = "llm_runner_conformance/billing_report.rs"]
 mod billing_report;
+#[cfg(all(debug_assertions, feature = "test-hooks", feature = "test-clock"))]
+#[path = "llm_runner_conformance/billing_restart.rs"]
+mod billing_restart;
+#[path = "llm_runner_conformance/billing_scopes.rs"]
+mod billing_scopes;
+#[cfg(unix)]
+#[path = "llm_runner_conformance/billing_upgrade.rs"]
+mod billing_upgrade;
 #[path = "llm_runner_conformance/block_order.rs"]
 mod block_order;
 #[path = "llm_runner_conformance/boundary_cancel.rs"]
@@ -418,6 +440,8 @@ mod send_promote;
 mod session_class;
 #[path = "llm_runner_conformance/signed_floor.rs"]
 mod signed_floor;
+#[path = "llm_runner_conformance/spend_refuse.rs"]
+mod spend_refuse;
 #[path = "llm_runner_conformance/step_events.rs"]
 mod step_events;
 #[path = "llm_runner_conformance/step_hooks.rs"]
@@ -504,8 +528,13 @@ struct Armed {
 
 #[derive(Default)]
 struct Shared {
+    selected_turn_routing: Mutex<HashMap<String, selected_turn::Routing>>,
     billing_owner: std::sync::OnceLock<bool>,
+    selected_turn_advertised: std::sync::OnceLock<bool>,
     card_withdrawal: card_withdrawal::Fixtures,
+    service_billing_scope: std::sync::OnceLock<bool>,
+    billing: billing_fixture::Fixtures,
+    billing_held_tools: billing_held_tool::HeldTools,
     route_calls: Mutex<tool_routes::ObservedCalls>,
     fork_head_keys: Mutex<HashMap<String, String>>,
     fork_asks: Mutex<fork_answer::PendingAsks>,
@@ -599,8 +628,9 @@ struct Shared {
     /// The scripted hook providers and the sessions whose plans have them.
     step_hooks: Mutex<step_hooks::State>,
     stop_all: Mutex<stop_all::State>,
-    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+    #[cfg(all(debug_assertions, feature = "test-clock"))]
     answer_check_budgets: Mutex<Vec<answer_check::BudgetService>>,
+    spend_refusals: Mutex<spend_refuse::Fixtures>,
 }
 
 /// One held call's two edges: the tool provider has received it, and the suite has released it.
@@ -1143,7 +1173,12 @@ async fn serve_model_request(
     } else {
         None
     };
-    let session = if let Some(session) = tier_session.or(warm_session).or(plan_note_session) {
+    let selected_session = selected_turn::request_session(&headers);
+    let session = if let Some(session) = selected_session
+        .or(tier_session)
+        .or(warm_session)
+        .or(plan_note_session)
+    {
         Some(session)
     } else if let Some(session) = model.strip_prefix(PLAN_MODEL_PREFIX) {
         shared
@@ -1221,6 +1256,7 @@ async fn serve_model_request(
             .and_then(|script| script.turns.get(turn_index).cloned())
     });
     if let Some(session) = &session {
+        billing_observe::receive(&shared, session, &buffer[..body_start]);
         if shared
             .routed_account_peers
             .lock()
@@ -1969,6 +2005,12 @@ struct Live {
     connections: tokio::sync::Mutex<HashMap<String, Arc<SubcConnection>>>,
     _routed_services: Option<routed_accounts::Services>,
     card_budget: Option<Arc<card_withdrawal::BudgetSlot>>,
+    _billing_services: Option<billing_fixture::Services>,
+    #[cfg(unix)]
+    billing_after_upgrade: tokio::sync::Mutex<Option<billing_upgrade::Peers>>,
+    #[cfg(unix)]
+    _billing_upgrade: Option<Arc<held_late_results::DaemonUpgradeRig>>,
+    routed_parent: Option<PathBuf>,
     /// This rig's place among the daemons fixtures build against, released when it drops.
     _fixture: Option<FixtureRegistration>,
 }
@@ -2246,8 +2288,12 @@ struct BrocaSubject {
     /// switch also adds `tool_routes` to `role.describe`, so a check of the released describe
     /// bytes turns it off.
     test_tool_routes: bool,
-    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
-    answer_check: bool,
+    /// Starts a runner that only reads a message sent again on a chosen model, as the version
+    /// before this ability does.
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    only_reads_selected_turns: bool,
+    #[cfg(all(debug_assertions, feature = "test-clock"))]
+    test_spend_declined: bool,
     reserved_reader: bool,
     quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
@@ -2277,8 +2323,10 @@ impl BrocaSubject {
             backup_classes: None,
             process_kills_disabled: false,
             test_tool_routes: true,
-            #[cfg(all(debug_assertions, feature = "test-answer-check"))]
-            answer_check: false,
+            #[cfg(all(debug_assertions, feature = "test-hooks"))]
+            only_reads_selected_turns: false,
+            #[cfg(all(debug_assertions, feature = "test-clock"))]
+            test_spend_declined: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -2437,6 +2485,20 @@ impl BrocaSubject {
             }
         });
         let mut config = config;
+        let billing = routed_session.and_then(|session| self.shared.billing.get(session));
+        if billing.is_some() {
+            billing_scopes::configure_parent(root, &mut config)?;
+        }
+        #[cfg(unix)]
+        let explicit_billing_sync = billing.is_some() && upgrade.is_some();
+        #[cfg(not(unix))]
+        let explicit_billing_sync = false;
+        if explicit_billing_sync {
+            billing_scopes::configure_explicit_sync(root, &mut config);
+        }
+        if billing.is_some() {
+            billing_fixture::configure_runner(&state_root, &mut config)?;
+        }
         let scopes = if self.quick_session_direct {
             quick_session_direct::configure_callers(&mut config, &self.project_root)
         } else if root.join("at-epoch-five").exists() {
@@ -2466,21 +2528,35 @@ impl BrocaSubject {
         // The daemons here have no deployment-key vault, so every session is stored plain: the
         // harness reads its records from disk (`stored_log`).
         settings["session_storage"] = json!({"encryption": "off"});
-        if routed {
-            routed_accounts::configure(root, &self.model_url, &mut config, &mut settings)?;
+        if let Some(session) = routed_session {
+            routed_accounts::configure(root, &self.model_url, session, &mut config, &mut settings)?;
         } else if card_budget.is_some() {
-            routed_accounts::configure_native(root, &self.model_url, &mut config, &mut settings)?;
+            routed_accounts::configure_native(
+                root,
+                &self.model_url,
+                None,
+                &mut config,
+                &mut settings,
+            )?;
         }
         std::fs::write(&broca_config, serde_json::to_vec(&settings).unwrap())
             .map_err(|error| fail(error.to_string()))?;
         config["modules"]["broca"]["env"]["BROCA_CONFIG_PATH"] = json!(broca_config);
-        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
-        answer_check::configure(self, &state_root, &mut config)?;
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        answer_check::configure(&state_root, &mut config)?;
         #[cfg(all(debug_assertions, feature = "test-clock"))]
         card_withdrawal::gate_first_generation(root, &state_root, &mut config);
         #[cfg(all(debug_assertions, feature = "test-clock"))]
         if self.test_tool_routes {
             config["modules"]["broca"]["env"]["BROCA_TEST_TOOL_ROUTES"] = json!("1");
+        }
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        if self.only_reads_selected_turns {
+            config["modules"]["broca"]["env"]["BROCA_TEST_HOOKS_SELECTED_TURN_V1"] = json!("0");
+        }
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        if root.join("follow-folders").is_file() {
+            config["modules"]["broca"]["env"]["BROCA_TEST_HOOKS_FOLLOWS_FOLDER_V1"] = json!("1");
         }
         #[cfg(all(debug_assertions, feature = "test-clock"))]
         {
@@ -2542,6 +2618,10 @@ impl BrocaSubject {
             }
             sleep(Duration::from_millis(25)).await;
         }
+        #[cfg(unix)]
+        if let Some(upgrade) = upgrade {
+            upgrade.check_local_socket(&connection_file)?;
+        }
         let tools = self.start_tool_provider(&connection_file).await?;
         step_hooks::serve_installed(&self.shared, &connection_file).await?;
         let route_target = if broca_protocol::TOOL_ROUTES_SERVED
@@ -2593,7 +2673,15 @@ impl BrocaSubject {
             connection_file.clone(),
             shared_fixtures && !routed && card_budget.is_none(),
         );
-        publish_scope_fixtures(&scope_sync, &scope_events, &scopes).await?;
+        if explicit_billing_sync {
+            billing_scopes::sync_owner(root, "owner", &scopes, 1).await?;
+        } else {
+            publish_scope_fixtures(&scope_sync, &scope_events, &scopes).await?;
+        }
+        let billing_budget = match &billing {
+            Some(billing) => Some(billing.start(root, &connection_file).await?),
+            None => None,
+        };
         Ok(Live {
             daemon: Mutex::new(Some(daemon)),
             connection_file,
@@ -2608,6 +2696,12 @@ impl BrocaSubject {
             connections: tokio::sync::Mutex::new(HashMap::new()),
             _routed_services: routed_services,
             card_budget,
+            _billing_services: billing_budget,
+            #[cfg(unix)]
+            billing_after_upgrade: Default::default(),
+            #[cfg(unix)]
+            _billing_upgrade: None,
+            routed_parent: None,
             _fixture: fixture,
         })
     }
@@ -2865,8 +2959,8 @@ impl Harness for BrocaSubject {
             });
             points
         };
-        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
-        let points = answer_check::declare_points(self, points);
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        let points = answer_check::declare_points(points);
         points
     }
 
@@ -2885,7 +2979,7 @@ impl Harness for BrocaSubject {
         point: &KillPoint,
         trigger: Trigger<'_>,
     ) -> Result<KillReport, HarnessError> {
-        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
         if answer_check::CUTS.contains(&point.as_str()) {
             return self.kill_answer_check(handle, point, trigger).await;
         }
@@ -3184,14 +3278,19 @@ impl RunnerRoute for BrocaRoute {
     /// adapter does too, within the shared hang guard. Every other answer, and that refusal once
     /// the guard has passed, goes to the case unchanged.
     async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
+        let app = billing_fixture::app_route(self);
+        let route = app.as_ref().unwrap_or(self);
         let deadline = Instant::now() + broca_test_support::EVENT_HANG_GUARD;
         loop {
-            let reply = self.request_once(method, params.clone()).await?;
+            let reply = route.request_once(method, params.clone()).await?;
             match &reply {
                 Reply::Error(error) if is_still_starting(error) && Instant::now() < deadline => {
                     sleep(Duration::from_millis(20)).await;
                 }
-                _ => return Ok(reply),
+                _ => {
+                    record_exchange(&self.session.session, method, &params, &reply);
+                    return Ok(reply);
+                }
             }
         }
     }
@@ -3232,6 +3331,27 @@ impl RunnerRoute for BrocaRoute {
         let _ = self.connection.route_close(&route).await;
         Ok(outcome)
     }
+}
+
+/// With `BROCA_KIT_RECORD_DIR` set, adds one request and its answer to the session's file there, as
+/// one JSON line, for the programs that read these answers. A case's name is part of its session's.
+fn record_exchange(session: &str, method: &str, params: &Value, reply: &Reply) {
+    use std::io::Write as _;
+    let Some(dir) = std::env::var_os("BROCA_KIT_RECORD_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut line = json!({"method": method, "params": params});
+    match reply {
+        Reply::Error(error) => line["error"] = json!(error),
+        Reply::Response(answer) => line["reply"] = answer.clone(),
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{session}.jsonl")))
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
 }
 
 /// Whether `error` is a transient refusal that a runner gives only in its first moments: to session
@@ -3347,6 +3467,19 @@ impl BrocaRoute {
             Ok(response) => {
                 let value: Value = serde_json::from_slice(&response)
                     .map_err(|e| RouteFailure::new(format!("an undecodable response: {e}")))?;
+                if method == "session.send"
+                    && self
+                        .subject
+                        .shared
+                        .billing
+                        .get(&self.session.session)
+                        .is_some()
+                {
+                    eprintln!(
+                        "billing fixture send {}: {}",
+                        self.session.session, value["result"]
+                    );
+                }
                 if let Some(run_id) = &polled_run {
                     self.observe_run_result(run_id, &value["result"]).await;
                 }
@@ -3416,6 +3549,10 @@ impl BrocaSubject {
     /// The fixture's own members for a send, before `send_fields` puts the cache key where the
     /// contract takes it.
     fn fixture_send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
+        if selected_turn::session(session) {
+            // The opening fixture supplies the plan. Later sends must follow its choice.
+            return Map::new();
+        }
         if let Some(fields) = card_withdrawal::send_fields(session, first) {
             return fields;
         }
@@ -3628,6 +3765,34 @@ fn place_cache_once(fields: &mut Map<String, Value>, first: bool, planned: bool)
 
 #[async_trait]
 impl LlmRunnerSubject for BrocaSubject {
+    async fn selected_turn_fixture(
+        &self,
+        session: &str,
+        old_send_id: &str,
+        old_send: cortexkit_role_llm_runner_conformance::SelectedTurnOldSend,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SelectedTurnFixture>, HarnessError>
+    {
+        selected_turn::fixture(self, session, old_send_id, old_send)
+            .await
+            .map(Some)
+    }
+
+    async fn stage_selected_turn(
+        &self,
+        session: &str,
+        stage: cortexkit_role_llm_runner_conformance::SelectedTurnStage,
+    ) -> Result<(), HarnessError> {
+        selected_turn::stage(self, session, stage).await
+    }
+
+    async fn selected_turn_wrote_send(
+        &self,
+        session: &str,
+        send_id: &str,
+    ) -> Result<bool, HarnessError> {
+        selected_turn::wrote_send(self, session, send_id).await
+    }
+
     async fn stop_with_zero_drain(&self, handle: Live) -> Result<(), HarnessError> {
         handle.stop_broca_with_zero_drain().await?;
         drop(handle);
@@ -3860,6 +4025,14 @@ impl LlmRunnerSubject for BrocaSubject {
         session: &str,
         peer: cortexkit_role_llm_runner_conformance::CardWithdrawalBudgetPeer,
     ) -> Result<bool, HarnessError> {
+        if let Some(fixture) = self.shared.billing.get(session) {
+            fixture.budget.install_scripted_peer(peer)?;
+            return Ok(true);
+        }
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if routed_accounts::spending_fixture(session) {
+            return self.install_answer_check_budget(session, peer).await;
+        }
         self.shared.card_withdrawal.install(session, peer)
     }
 
@@ -4190,6 +4363,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::PlanView,
             // role.describe declares turn_end_word; its cases need a plan and raw model capture.
             Capability::TurnEndWord,
+            Capability::AnswerCheck,
             // The cut cases render model-visible part numbers from a compaction plan.
             // The refusal and owner cases use ordinary routes.
             Capability::TagRead,
@@ -4221,9 +4395,13 @@ impl LlmRunnerSubject for BrocaSubject {
         if self.test_tool_routes {
             capabilities.insert(Capability::ToolRoutesFixture);
         }
-        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
-        if self.answer_check {
-            capabilities.insert(Capability::AnswerCheck);
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if self.test_spend_declined {
+            capabilities.insert(Capability::SpendDeclined);
+        }
+        // role.describe declares the group from the same switch.
+        if broca_session_loop::spend_refuse::ends_at_spend_limit() {
+            capabilities.insert(Capability::OnSpendLimit);
         }
         if broca_core::delivery_order::RIDES_V2_WRITER_ENABLED {
             capabilities.insert(Capability::Notices);
@@ -4254,6 +4432,15 @@ impl LlmRunnerSubject for BrocaSubject {
         }
         if self.shared.billing_owner.get().copied().unwrap_or(false) {
             capabilities.insert(Capability::BillingOwner);
+        }
+        if self
+            .shared
+            .selected_turn_advertised
+            .get()
+            .copied()
+            .unwrap_or(false)
+        {
+            capabilities.insert(Capability::SelectedTurn);
         }
         capabilities
     }
@@ -4395,6 +4582,30 @@ impl LlmRunnerSubject for BrocaSubject {
         ))
     }
 
+    async fn arrange_billing_scope(
+        &self,
+        session: &str,
+        scope: cortexkit_role_llm_runner_conformance::BillingScope,
+    ) -> Result<bool, HarnessError> {
+        self.arrange_billing_fixture(session, scope).await
+    }
+
+    async fn billing_owner_activity(
+        &self,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::BillingOwnerActivity>, HarnessError>
+    {
+        self.billing_activity(session).await
+    }
+
+    async fn billing_unscoped_routes(
+        &self,
+        handle: &Live,
+        session: &str,
+    ) -> Result<Option<[BrocaRoute; 3]>, HarnessError> {
+        self.open_billing_unscoped_routes(handle, session).await
+    }
+
     async fn session_route(
         &self,
         handle: &Live,
@@ -4421,6 +4632,7 @@ impl LlmRunnerSubject for BrocaSubject {
             private_live
         };
         let handle = private_live.as_deref().unwrap_or(handle);
+        let stamp = billing_fixture::route_stamp(&self.shared, session, stamp).await;
         let connection = self.connection(handle, &stamp).await?;
         self.shared
             .session_roots
@@ -4430,6 +4642,14 @@ impl LlmRunnerSubject for BrocaSubject {
         self.shared
             .evidence_session(session, &handle.state_root, None);
         let identity = self.raw_bind_identity(session);
+        billing_fixture::await_recovery_before_scoped_open(
+            self,
+            handle,
+            &connection,
+            &identity,
+            &stamp,
+        )
+        .await?;
         let started = Instant::now();
         let route = match &stamp.scope {
             Some(scope) => self.open_scope(&connection, &identity, scope).await?,
@@ -4494,6 +4714,30 @@ impl LlmRunnerSubject for BrocaSubject {
         }
         if let Some(model) = plan_notes::model_for_session(session) {
             return plan_notes::send_fields(model, first);
+        }
+        if self.shared.billing.get(session).is_some() {
+            if !first {
+                let mut fields = self.fixture_send_fields(session, false);
+                fields.retain(|name, _| matches!(name.as_str(), "auth" | "model"));
+                return fields;
+            }
+            // The held tool is a real routed tool. A routed account fixture alone supplies
+            // model and authentication fields, not the plan that admits its tool catalog.
+            let mut members = Map::new();
+            if billing_fixture::parent_case(session) {
+                members.insert("readers".into(), json!([SENDER_MODULE]));
+                members.insert(
+                    "senders".into(),
+                    json!([{"module": SENDER_MODULE, "idle_start": true}]),
+                );
+            }
+            let mut fields = self.send_fields_with_plan(session, true, &members).unwrap();
+            if session == billing_held_tool::NATIVE_SESSION
+                || session.starts_with("cf-billing_owner_changed_while_down-")
+            {
+                fields.insert("on_restart".into(), json!("resume"));
+            }
+            return fields;
         }
         if first && cache_policy_session(session) {
             // A cache-policy case sends a refused creating send and then a corrected one under
@@ -4579,6 +4823,9 @@ impl LlmRunnerSubject for BrocaSubject {
                 "composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),
                 "composition":composition,
             });
+            if self.shared.billing.get(session).is_some() {
+                plan["model"] = fields["model"].clone();
+            }
             if plan_view_session(session)
                 || reply_method::session(session)
                 || members.contains_key("answer_check")
@@ -4987,6 +5234,9 @@ impl LlmRunnerSubject for BrocaSubject {
                 if adopt_import::session(session) {
                     observation.model = Some(adopt_import::observe_model(&request)?);
                 }
+                if selected_turn::session(session) {
+                    observation.model = Some(selected_turn::observe_model(&request)?);
+                }
                 if let Some(model) = card_withdrawal::observed_model(session, &request) {
                     observation.model = Some(model);
                 }
@@ -5232,6 +5482,7 @@ impl LlmRunnerSubject for BrocaSubject {
 
     async fn install_script(&self, session: &str, script: Script) -> Result<(), HarnessError> {
         *self.shared.default_text_module.lock().unwrap() = None;
+        billing_held_tool::install(&self.shared, session, &script);
         // A fork's asks extend the same head, and a cut hides earlier assistant messages.
         // Neither can index the script by counting the assistant messages in each request.
         // A stopped reply is dropped from the transcript too, so its case numbers turns by
@@ -5312,10 +5563,27 @@ impl LlmRunnerSubject for BrocaSubject {
         false
     }
 
+    #[cfg(feature = "test-clock")]
+    fn delivery_clock_now_ms(&self) -> Option<u64> {
+        let parent_case = self
+            .shared
+            .case_evidence
+            .lock()
+            .unwrap()
+            .active_name()
+            .is_some_and(|case| case.starts_with("billing_owner_parent_"));
+        if parent_case {
+            broca_core::clock::epoch_millis()
+        } else {
+            None
+        }
+    }
+
     async fn kill_runner(&self, handle: &Live) -> Result<bool, HarnessError> {
         if self.process_kills_disabled || skip_crash_kills() {
             return Ok(false);
         }
+        self.kill_billing_runner(handle).await?;
         Ok(handle.stop(true))
     }
 
@@ -5454,18 +5722,18 @@ impl LlmRunnerSubject for BrocaSubject {
         Ok(())
     }
 
-    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+    #[cfg(all(debug_assertions, feature = "test-clock"))]
     async fn deny_tool_call(&self, session: &str, arguments: &Value) -> Result<bool, HarnessError> {
         self.arm_answer_check_denial(session, arguments)
     }
 
-    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
-    async fn install_card_withdrawal_budget_peer(
+    async fn prepare_spend_limit(
         &self,
         session: &str,
-        peer: cortexkit_role_llm_runner_conformance::CardWithdrawalBudgetPeer,
+        point: cortexkit_role_llm_runner_conformance::SpendLimitPoint,
+        limit: &Value,
     ) -> Result<bool, HarnessError> {
-        self.install_answer_check_budget(session, peer).await
+        spend_refuse::prepare(self, session, point, limit).await
     }
 
     async fn dispatched_schema_pin(
@@ -5639,6 +5907,9 @@ impl LlmRunnerSubject for BrocaSubject {
     }
 
     async fn await_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
+        if let Some(result) = billing_held_tool::await_durable(self, arguments).await {
+            return result;
+        }
         let gate = self
             .shared
             .holds
@@ -5658,6 +5929,9 @@ impl LlmRunnerSubject for BrocaSubject {
     }
 
     async fn release_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
+        if let Some(result) = billing_held_tool::release(&self.shared, arguments) {
+            return result;
+        }
         let gate = self
             .shared
             .holds
@@ -6324,6 +6598,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         )
         .chain(include_str!("golden/llm_runner_010101.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_010125.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_follows_folder.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -6360,8 +6635,32 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         })
         .chain(tool_result_cut::pins())
         .chain(stopped_reply::pins())
+        .chain(selected_turn::pins())
         .chain(card_withdrawal::pins())
         .collect()
+}
+
+#[test]
+fn follows_folder_conformance_pins_the_undeclared_group() {
+    use std::collections::BTreeMap;
+
+    let response = serde_json::to_value(broca_wire::role::broca_role_describe("test")).unwrap();
+    let describe = cortexkit_role_llm_runner::describe::check_describe(&response).unwrap();
+    assert!(!describe.declares(cortexkit_role_llm_runner::capabilities::FOLLOWS_FOLDER));
+    let expected = CaseOutcome::Inapplicable {
+        reason: "missing groups: follows_folder".into(),
+    };
+    let pins: BTreeMap<_, _> = expected_native_case_pins()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("follows_folder_"))
+        .collect();
+    let cases: BTreeMap<_, _> = cortexkit_role_llm_runner_conformance::CASES
+        .iter()
+        .filter(|case| case.name.starts_with("follows_folder_"))
+        .map(|case| (case.name, expected.clone()))
+        .collect();
+    assert_eq!(cases.len(), 19);
+    assert_eq!(pins, cases);
 }
 
 #[test]
@@ -6443,7 +6742,9 @@ fn check_native_case_pins(
     for case in cases {
         if let CaseOutcome::Failed { reason } = &case.outcome {
             // Pinned cases were already matched against the complete outcome above.
-            if !pins.iter().any(|(name, _)| *name == case.case) {
+            if !pins.iter().any(|(name, _)| *name == case.case)
+                && !billing_report::published_card_failure(case)
+            {
                 mismatches.push(format!("{}: unexpected failure: {reason}", case.case));
             }
         }
@@ -6567,6 +6868,8 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
     for (prefix, count) in [
         ("adopt_import_", 5),
         ("wait_for_account_", 12),
+        ("selected_turn_", 21),
+        ("follows_folder_", 19),
         // Changing the model during a turn is optional, but every case must have a verdict.
         ("mid_run_model_", 17),
     ] {
@@ -6585,8 +6888,9 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
     assert_eq!(adopt_import::pins().count(), 5);
     assert_eq!(
         cases.len(),
-        263 + send_promote::pins().count()
+        282 + send_promote::pins().count()
             + stopped_reply::pins().count()
+            + selected_turn::pins().count()
             + card_withdrawal::pins().count()
     );
     assert_eq!(pins.len(), cases.len(), "duplicate native case pin");
@@ -7245,7 +7549,7 @@ async fn conformance_suite_passes() {
     let mut subject = BrocaSubject::new(&scratch).await;
     #[cfg(feature = "test-clock")]
     attach_notice_bus(&mut subject, &scratch).await;
-    subject.read_billing_capability(&scratch).await;
+    subject.read_switched_capabilities(&scratch).await;
     let work_dir = scratch.join("suite");
     std::fs::create_dir_all(&work_dir).unwrap();
     let shared = subject.shared.clone();
@@ -7275,7 +7579,18 @@ async fn conformance_suite_passes() {
     }
     if let Some(prefix) = case_prefix {
         assert!(!report.cases.is_empty(), "no kit cases start with {prefix}");
-        assert!(!failed, "{}", report.render());
+        if prefix == "selected_turn_" {
+            selected_turn::check_cases(&report.cases);
+        }
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        if prefix == "answer_check_" {
+            answer_check::check_cases(&report.cases, skip_crash_kills()).unwrap();
+        }
+        if prefix == "billing_owner_" {
+            billing_report::check(&subject, &report);
+        } else {
+            assert!(!failed, "{}", report.render());
+        }
         drop(subject);
         broca_test_support::remove_rig_dir(&scratch);
         return;
@@ -7291,6 +7606,8 @@ async fn conformance_suite_passes() {
         report.render(),
         pinned.err().unwrap_or_default()
     );
+    #[cfg(all(debug_assertions, feature = "test-clock"))]
+    answer_check::check_cases(&report.cases, skip_crash_kills()).unwrap();
     check_routed_account_cases(&report.cases).unwrap();
     check_head_selection_cases(&report.cases).unwrap();
     for name in [
@@ -8318,8 +8635,10 @@ mod held_call_tests {
             backup_classes: None,
             process_kills_disabled: true,
             test_tool_routes: false,
-            #[cfg(all(debug_assertions, feature = "test-answer-check"))]
-            answer_check: false,
+            #[cfg(all(debug_assertions, feature = "test-hooks"))]
+            only_reads_selected_turns: false,
+            #[cfg(all(debug_assertions, feature = "test-clock"))]
+            test_spend_declined: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]

@@ -44,6 +44,8 @@ enum Script {
     CredentialUnavailable,
     AccountError,
     AccountLimit(u64),
+    Reply(ProviderReply),
+    HeldReply(Arc<Semaphore>, ProviderReply),
     Attributed(String),
     Answer(String),
     Status(u16, Option<u64>),
@@ -125,12 +127,14 @@ impl ClassifierProvider for StandIn {
                 provider_code: Some("insufficient_quota".into()),
                 may_have_spent: false,
                 reported: None,
+                credential_refusal_proof: None,
             },
             Some(Script::AccountLimit(wait)) => ProviderReply::WorkersAiError {
                 status: 429,
                 code: Some(3036),
                 retry_after_ms: Some(wait),
                 reported: None,
+                credential_refusal_proof: None,
             },
             Some(Script::Attributed(body)) => ProviderReply::AttributedAnswer {
                 body: body.into_bytes(),
@@ -146,13 +150,12 @@ impl ClassifierProvider for StandIn {
                 status,
                 retry_after_ms,
             },
+            Some(Script::Reply(reply)) => reply,
             Some(Script::Held(gate, body)) => {
-                self.held.fetch_add(1, Ordering::SeqCst);
-                self.entered.notify_waiters();
-                let _permit = gate.acquire().await.unwrap();
-                self.held.fetch_sub(1, Ordering::SeqCst);
-                ProviderReply::Answered(body.into_bytes())
+                self.held_reply(gate, ProviderReply::Answered(body.into_bytes()))
+                    .await
             }
+            Some(Script::HeldReply(gate, reply)) => self.held_reply(gate, reply).await,
             Some(Script::TimedHeld(gate, body)) => {
                 self.held.fetch_add(1, Ordering::SeqCst);
                 self.entered.notify_waiters();
@@ -169,6 +172,16 @@ impl ClassifierProvider for StandIn {
             }
             Some(Script::Panic) => panic!("the stand-in provider panicked on purpose"),
         }
+    }
+}
+
+impl StandIn {
+    async fn held_reply(&self, gate: Arc<Semaphore>, reply: ProviderReply) -> ProviderReply {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_waiters();
+        let _permit = gate.acquire().await.unwrap();
+        self.held.fetch_sub(1, Ordering::SeqCst);
+        reply
     }
 }
 

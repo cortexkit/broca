@@ -180,11 +180,12 @@ impl CutStore {
         }
     }
     pub fn path(&self, cut_id: &str) -> PathBuf {
-        self.root
-            .join("agent-data/cuts")
-            .join(format!("{cut_id}.json"))
+        self.directory().join(format!("{cut_id}.json"))
     }
-    fn load(&self, cut_id: &str) -> Result<CutState, ErrorBody> {
+    pub(crate) fn directory(&self) -> PathBuf {
+        self.root.join("agent-data/cuts")
+    }
+    pub(crate) fn load(&self, cut_id: &str) -> Result<CutState, ErrorBody> {
         let path = self.path(cut_id);
         broca_records::move_fence::read_json(&path)
             .map(|s| s.unwrap_or_default())
@@ -194,21 +195,30 @@ impl CutStore {
         broca_records::move_fence::atomic_json(&self.root, &self.path(cut_id), state)
             .map_err(unavailable)
     }
-    async fn lock(
-        &self,
-        cut_id: &str,
-    ) -> Result<(OwnedMutexGuard<()>, Box<dyn broca_core::LeaseHandle>), ErrorBody> {
-        let lock = {
-            let mut locks = self.locks.lock().unwrap();
-            locks.retain(|_, lock| lock.strong_count() != 0);
-            let lock = locks
-                .get(cut_id)
-                .and_then(Weak::upgrade)
-                .unwrap_or_else(|| Arc::new(AsyncMutex::new(())));
-            locks.insert(cut_id.to_owned(), Arc::downgrade(&lock));
-            lock
+    fn gate(&self, cut_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.locks.lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = locks
+            .get(cut_id)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| Arc::new(AsyncMutex::new(())));
+        locks.insert(cut_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) fn try_lock(&self, cut_id: &str) -> Result<Option<CutLock>, ErrorBody> {
+        let Ok(guard) = self.gate(cut_id).try_lock_owned() else {
+            return Ok(None);
         };
-        let guard = lock.lock_owned().await;
+        match broca_core::lease::acquire_cut(&self.root, cut_id) {
+            Ok(lease) => Ok(Some((guard, lease))),
+            Err(broca_core::LeaseError::Held { .. }) => Ok(None),
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
+    async fn lock(&self, cut_id: &str) -> Result<CutLock, ErrorBody> {
+        let guard = self.gate(cut_id).lock_owned().await;
         loop {
             match broca_core::lease::acquire_cut(&self.root, cut_id) {
                 Ok(lease) => return Ok((guard, lease)),
@@ -521,7 +531,7 @@ impl CutStore {
     /// fence cannot read makes that fence fail closed. Only an unreadable cuts directory fails
     /// the whole pass.
     pub async fn reconcile_boot(&self, artifacts: &dyn CutArtifacts) -> Result<(), ErrorBody> {
-        let dir = self.root.join("agent-data/cuts");
+        let dir = self.directory();
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -595,6 +605,8 @@ impl CutStore {
             .await
     }
 }
+
+pub(crate) type CutLock = (OwnedMutexGuard<()>, Box<dyn broca_core::LeaseHandle>);
 
 #[cfg(test)]
 mod tests;

@@ -27,6 +27,7 @@ use crate::store_import::{
     ApplyViewCommand, ImportCommand, ImportRoots, InstallViewCommand, StoreCommand, StoreOutcome,
 };
 
+mod adopt;
 #[path = "import_border_tests.rs"]
 mod border;
 #[path = "import_inline_tests.rs"]

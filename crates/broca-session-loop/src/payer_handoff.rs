@@ -44,6 +44,16 @@ impl HandoffClaim for PayerClaim {
     fn claim(self: Box<Self>) -> Result<(), ProviderError> {
         (*self).claim().map_err(provider_error)
     }
+
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    fn claim_observed_http(
+        mut self: Box<Self>,
+        attempt: u32,
+    ) -> Result<Option<String>, ProviderError> {
+        let evidence = self.evidence.take();
+        (*self).claim().map_err(provider_error)?;
+        Ok(evidence.map(|evidence| evidence.record(attempt)))
+    }
 }
 
 const LOCAL_FAILURE: &str = "The payer check did not authorize this model send.";

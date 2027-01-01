@@ -6,6 +6,8 @@ use broca_protocol::{BindPrincipal, SendScope};
 use cortexkit_role_llm_runner::head_selection::{self, PlanModelProblem};
 use subc_protocol::ErrorBody;
 
+mod folder;
+
 /// The outer error refuses the send before its plan's model is looked at: that model comes from the
 /// model list, which must be one the send may use.
 pub(super) async fn creating_plan_selection<H: ServeHandler + ?Sized>(
@@ -59,6 +61,7 @@ pub(super) enum SendPlanRefusal {
     Plan(broca_fetch_plan::Refusal),
     ApproveRequiresScope,
     WorkerPresetRequiresScope,
+    FolderUnavailable,
 }
 
 impl From<broca_fetch_plan::Refusal> for SendPlanRefusal {
@@ -75,6 +78,10 @@ impl SendPlanRefusal {
             }
             Self::ApproveRequiresScope => approve_scope_error(),
             Self::WorkerPresetRequiresScope => worker_scope_error(),
+            Self::FolderUnavailable => ErrorBody::new(
+                cortexkit_role_llm_runner::errors::TRANSIENT,
+                "The session's current folder could not be confirmed. Try again.",
+            ),
         }
     }
 }
@@ -102,10 +109,13 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
     session: &broca_module::LineageKey,
     params: &serde_json::Value,
     plan: &serde_json::Value,
-    scope: Option<&broca_protocol::SessionScope>,
+    (scope, principal): (
+        Option<&broca_protocol::SessionScope>,
+        Option<&BindPrincipal>,
+    ),
     model: Option<&crate::wire::ModelParams>,
     check_new_yield: impl FnOnce(&[broca_fetch_plan::PlanSender], Option<&str>) -> Result<(), String>,
-) -> Result<broca_module::actor::SendPlan, SendPlanRefusal> {
+) -> Result<(broca_module::actor::SendPlan, Option<u64>), SendPlanRefusal> {
     // A plan item's `output_refs` member is refused unless the admitter can freeze sessions
     // that opt into output references (llm-runner §9.13: a runner without the group refuses it).
     let output_refs = if handler
@@ -218,11 +228,14 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
         {
             // After a refresh, the original plan may no longer be either current or pending.
             // Let the actor check drift against the right plan after resolving the sender's key.
-            Ok(broca_module::actor::SendPlan {
-                identity: parsed.identity.clone(),
-                manifest: None,
-                model_check: Some(std::sync::Arc::new(parsed)),
-            })
+            Ok((
+                broca_module::actor::SendPlan {
+                    identity: parsed.identity.clone(),
+                    manifest: None,
+                    model_check: Some(std::sync::Arc::new(parsed)),
+                },
+                None,
+            ))
         }
         broca_module::serve::PlanState::Admitted { frozen } => {
             // While a change is pending, a send whose plan is the effective plan or the latest
@@ -241,11 +254,14 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
             } else {
                 broca_fetch_plan::check_later_plan(frozen.as_deref(), &parsed.identity)?;
             }
-            Ok(broca_module::actor::SendPlan {
-                identity: parsed.identity.clone(),
-                manifest: None,
-                model_check: model.is_none().then(|| std::sync::Arc::new(parsed)),
-            })
+            Ok((
+                broca_module::actor::SendPlan {
+                    identity: parsed.identity.clone(),
+                    manifest: None,
+                    model_check: model.is_none().then(|| std::sync::Arc::new(parsed)),
+                },
+                None,
+            ))
         }
         broca_module::serve::PlanState::NotAdmitted | broca_module::serve::PlanState::Unknown => {
             check_new_yield(&parsed.senders, scope_owner.as_deref())
@@ -256,12 +272,25 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
                 }
                 .into());
             };
-            let admitted = admitter.admit(&parsed, session, scope).await?;
-            Ok(broca_module::actor::SendPlan {
-                identity: parsed.identity.clone(),
-                manifest: Some(std::sync::Arc::new(admitted.manifest)),
-                model_check: model.is_none().then(|| std::sync::Arc::new(parsed)),
-            })
+            let checked = match scope {
+                Some(scope)
+                    if handler.follows_folder_enabled() && principal == Some(&scope.owner) =>
+                {
+                    folder::first_plan_scope(admitter.as_ref(), scope).await?
+                }
+                _ => None,
+            };
+            let admitted = admitter
+                .admit(&parsed, session, checked.as_ref().or(scope))
+                .await?;
+            Ok((
+                broca_module::actor::SendPlan {
+                    identity: parsed.identity.clone(),
+                    manifest: Some(std::sync::Arc::new(admitted.manifest)),
+                    model_check: model.is_none().then(|| std::sync::Arc::new(parsed)),
+                },
+                checked.map(|scope| scope.scope_epoch),
+            ))
         }
     }
 }

@@ -1,4 +1,4 @@
-use broca_session_loop::inert::{dispatch, has_marked_send, MarkedRun};
+use broca_session_loop::inert::{dispatch, has_marked_send, held_run, MarkedRun};
 use broca_session_loop::Finished;
 use broca_session_store::fold::operations::{Operations, Run};
 
@@ -10,7 +10,8 @@ mod queue_tests;
 mod tests;
 
 pub(super) fn may_prepare_stop(run: &Run) -> bool {
-    run.finished.is_none() && (run.paused.is_some() || run.is_marked())
+    run.finished.is_none()
+        && (run.paused.is_some() || held_run(run) || run.pending_prepaid_admission_id().is_some())
 }
 
 /// A warm sends on behalf of the latest run. Unlike resume, warming stays disallowed even

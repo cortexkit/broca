@@ -2,6 +2,7 @@
 //! both display lanes, while the stored message keeps the model's own.
 
 use super::*;
+use broca_session_loop::compaction::writes_reply_cleaning_6;
 
 const WRITTEN: [&str; 4] = ["§574", "81§ The entry", " in §3§ doesn't exist", " yet.\n"];
 
@@ -107,9 +108,15 @@ fn stored(outcome: &Outcome) -> Vec<String> {
         .collect()
 }
 
+/// `text` as a run that starts now serves it.
 fn served(text: &str) -> String {
     use broca_protocol::tags::{exposed_model_text, ReplyCleaning};
-    exposed_model_text(Some(ReplyCleaning::LEGACY), text).into_owned()
+    let rule = if writes_reply_cleaning_6() {
+        ReplyCleaning::SECTION_SIGNS
+    } else {
+        ReplyCleaning::LEGACY
+    };
+    exposed_model_text(Some(rule), text).into_owned()
 }
 
 /// A reply that copied its number, split inside it, and another number later: each lane is
@@ -232,10 +239,15 @@ async fn words_held_back_at_a_cut_are_shown() {
         [delta(0, "as in §12"), delta(0, ".5")],
         last,
     )]);
+    let shown = if writes_reply_cleaning_6() {
+        "as in §12.5"
+    } else {
+        "as in 12.5"
+    };
     for ordered in [false, true] {
         let (plain, announced, _) = watched(&scenario, ordered).await;
         for events in [&plain, &announced] {
-            assert_eq!(words(events), [(0, "as in 12.5".to_owned())].into());
+            assert_eq!(words(events), [(0, shown.to_owned())].into());
             assert_eq!(resets(events), 0, "{events:?}");
         }
     }

@@ -1,6 +1,17 @@
 use super::*;
 use std::time::Duration;
 
+#[cfg(feature = "test-clock")]
+pub(super) fn use_admitted_test_provider(
+    executor: &LiveLoopExecutor,
+    mut resolved: broca_catalog::live::ProviderResolution,
+) -> broca_catalog::live::ProviderResolution {
+    if let Some(provider) = executor.admitted_test_provider.lock().unwrap().take() {
+        resolved.provider = provider;
+    }
+    resolved
+}
+
 /// The catalog the resolver reads is one process-wide slot, and libtest runs this binary's tests
 /// on parallel threads. A test that installs its own catalog holds the catalog test lock for as
 /// long as it keeps this guard, so another test's install can't replace that catalog between
@@ -36,6 +47,8 @@ include!("../recorded_resume_tests.rs");
 mod anthropic_restart;
 mod google_selection;
 mod media_admission;
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+mod model_change_costs;
 mod model_list_id;
 mod model_list_levels;
 mod model_resolution_refusals;
@@ -99,6 +112,12 @@ mod vault_spending;
 mod signed_out {
     use super::*;
     include!("../signed_out_tests.rs");
+    include!("../choice_mark_tests.rs");
+    #[cfg(feature = "test-clock")]
+    mod durable_credit {
+        use super::*;
+        include!("../durable_credit_tests.rs");
+    }
     include!("../signed_out_own_auth_tests.rs");
     include!("../signed_out_window_tests.rs");
     include!("../missing_sign_in_tests.rs");
@@ -1916,6 +1935,7 @@ fn only_an_answer_waiting_for_a_saved_reset_asks_again() {
                 "waiting_for": waiting_for}),
             ),
             None,
+            false,
         )
     };
     let Answer::AskAgain {

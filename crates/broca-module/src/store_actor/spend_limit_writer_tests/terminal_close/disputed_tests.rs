@@ -13,6 +13,7 @@ async fn disputed_pause(label: &str) -> (Fixture, Cards) {
     fixture
         .actor
         .budget_for(&run_id, StoreRunMode::RecheckSpendLimit)
+        .await
         .unwrap()
         .dispute_placement();
     assert!(fixture.actor.budget_disputed(&run_id));

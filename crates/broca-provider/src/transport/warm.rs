@@ -2,6 +2,38 @@
 
 use super::*;
 
+fn warm_payment_proof(
+    url: &str,
+    context: AccountLimitContext,
+    status: u16,
+    reply: &failure::ErrorReply,
+) -> Option<broca_protocol::provider::EmptyBalanceProof> {
+    empty_balance::prove(
+        &reqwest::Url::parse(url).ok()?,
+        Some(context.family),
+        status,
+        reply,
+        context.subscription_auth,
+    )
+}
+
+struct WarmRequest {
+    http: HttpRequest,
+    // The local fake provider supplies these out of band, one for each physical response.
+    #[cfg(test)]
+    statements: std::vec::IntoIter<Option<bool>>,
+}
+
+impl From<HttpRequest> for WarmRequest {
+    fn from(http: HttpRequest) -> Self {
+        Self {
+            http,
+            #[cfg(test)]
+            statements: Vec::new().into_iter(),
+        }
+    }
+}
+
 /// Send one prepared warm request and read its answer.
 ///
 /// A warm to `api.anthropic.com` has the same wire shape as the step it warms: a compressed
@@ -22,7 +54,7 @@ pub(super) async fn send_warm(
             send_warm_journaled(
                 client,
                 clock,
-                request,
+                request.into(),
                 family,
                 served_account_ref,
                 Some(hook),
@@ -41,6 +73,19 @@ pub(super) async fn send_warm_legacy(
     family: impl Into<AccountLimitContext>,
     served_account_ref: Option<String>,
 ) -> Result<broca_core::WarmSent, broca_core::WarmFailure> {
+    send_warm_without_journal(client, clock, request.into(), family, served_account_ref).await
+}
+
+async fn send_warm_without_journal(
+    client: &ProviderHttpClient,
+    clock: &Clock,
+    request: WarmRequest,
+    family: impl Into<AccountLimitContext>,
+    served_account_ref: Option<String>,
+) -> Result<broca_core::WarmSent, broca_core::WarmFailure> {
+    #[cfg(test)]
+    let mut statements = request.statements;
+    let request = request.http;
     let classification = family.into();
     let family = classification.family;
     let warm_body_sha256 = lower_hex(&Sha256::digest(&request.body));
@@ -70,7 +115,7 @@ pub(super) async fn send_warm_legacy(
     };
     let exchange = async {
         let mut gzip = encode_request_gzip(client, anthropic_api_host, &identity).await;
-        let (sent_at_ms, status, header_map, body) = loop {
+        let (sent_at_ms, status, header_map, body, provider_paid_credits) = loop {
             #[cfg(feature = "test-harness")]
             if let Some(body) = &client.warm_reply {
                 break (
@@ -78,6 +123,7 @@ pub(super) async fn send_warm_legacy(
                     reqwest::StatusCode::OK,
                     reqwest::header::HeaderMap::new(),
                     body.to_vec(),
+                    None,
                 );
             }
             client.ask_warm_check().await?;
@@ -103,6 +149,10 @@ pub(super) async fn send_warm_legacy(
             let body =
                 read_warm_body_legacy(response, &failed, client.warm_quota_observer.as_deref())
                     .await?;
+            #[cfg(test)]
+            let provider_paid_credits = statements.next().flatten();
+            #[cfg(not(test))]
+            let provider_paid_credits = None;
             if gzip.is_some() {
                 if let Some(rejection) = request_gzip::classify_rejection(
                     status.as_u16(),
@@ -114,7 +164,7 @@ pub(super) async fn send_warm_legacy(
                     continue;
                 }
             }
-            break (sent_at_ms, status, header_map, body);
+            break (sent_at_ms, status, header_map, body, provider_paid_credits);
         };
         let retry_after_secs = parse_retry_after_header(&header_map);
         let headers = response_headers(&header_map);
@@ -133,11 +183,13 @@ pub(super) async fn send_warm_legacy(
             .collect();
         if !status.is_success() {
             let code = status.as_u16();
-            let text = String::from_utf8_lossy(&body);
-            log_opencode_go_refusal(&request.headers, code, &headers, &text);
+            let reply = failure::ErrorReply::from_bytes(body);
+            let proof = warm_payment_proof(&request.url, classification, code, &reply);
+            let text = &reply.text;
+            log_opencode_go_refusal(&request.headers, code, &headers, text);
             let error = classify_http_error_in_family(
                 code,
-                &text,
+                text,
                 retry_after_secs,
                 None,
                 Some(family),
@@ -147,12 +199,11 @@ pub(super) async fn send_warm_legacy(
                 classification,
                 code,
                 &headers,
-                &text,
+                text,
                 UNIX_EPOCH + Duration::from_millis(clock.now_ms()),
                 error,
             );
-            let error = opencode_payment_required(&request.url, code, error);
-            let error = empty_balance(&request.url, code, error);
+            let error = empty_balance::classify(proof, error);
             return Err(broca_core::WarmFailure::Provider(Box::new(error)));
         }
         let usage = match family {
@@ -174,6 +225,7 @@ pub(super) async fn send_warm_legacy(
             warm_body_sha256,
             sent_at_ms,
             usage,
+            provider_paid_credits: warm_usage_statement(usage, provider_paid_credits),
             served_account_ref,
             ratelimit_headers,
             http_status: status.as_u16(),
@@ -187,12 +239,15 @@ pub(super) async fn send_warm_legacy(
 async fn send_warm_journaled(
     client: &ProviderHttpClient,
     clock: &Clock,
-    request: HttpRequest,
+    request: WarmRequest,
     family: impl Into<AccountLimitContext>,
     served_account_ref: Option<String>,
     hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
     policy: Option<broca_core::cache_warm::WarmSendPolicy>,
 ) -> Result<broca_core::WarmSent, broca_core::WarmFailure> {
+    #[cfg(test)]
+    let mut statements = request.statements;
+    let request = request.http;
     let classification = family.into();
     let family = classification.family;
     use broca_records::record::{AttemptEnvelope, AttemptSent, BillingAttemptOutcome as Outcome};
@@ -230,7 +285,7 @@ async fn send_warm_journaled(
         .unwrap_or_default();
     let exchange = async {
         let mut gzip = encode_request_gzip(client, anthropic_api_host, &identity).await;
-        let (sent_at_ms, status, header_map, body) = loop {
+        let (sent_at_ms, status, header_map, body, provider_paid_credits) = loop {
             send_index += 1;
             envelope = AttemptEnvelope::default();
             client.ask_warm_check().await?;
@@ -313,6 +368,10 @@ async fn send_warm_journaled(
             )
             .await?;
             warm_billing_usage(&body, family, &mut envelope);
+            #[cfg(test)]
+            let provider_paid_credits = statements.next().flatten();
+            #[cfg(not(test))]
+            let provider_paid_credits = None;
             if gzip.is_some() {
                 if let Some(rejection) = request_gzip::classify_rejection(
                     status.as_u16(),
@@ -331,7 +390,7 @@ async fn send_warm_journaled(
                     continue;
                 }
             }
-            break (sent_at_ms, status, header_map, body);
+            break (sent_at_ms, status, header_map, body, provider_paid_credits);
         };
         let retry_after_secs = parse_retry_after_header(&header_map);
         let headers = response_headers(&header_map);
@@ -351,11 +410,13 @@ async fn send_warm_journaled(
         if !status.is_success() {
             envelope.outcome = Outcome::HttpError;
             let code = status.as_u16();
-            let text = String::from_utf8_lossy(&body);
-            log_opencode_go_refusal(&request.headers, code, &headers, &text);
+            let reply = failure::ErrorReply::from_bytes(body);
+            let proof = warm_payment_proof(&request.url, classification, code, &reply);
+            let text = &reply.text;
+            log_opencode_go_refusal(&request.headers, code, &headers, text);
             let error = classify_http_error_in_family(
                 code,
-                &text,
+                text,
                 retry_after_secs,
                 None,
                 Some(family),
@@ -365,12 +426,11 @@ async fn send_warm_journaled(
                 classification,
                 code,
                 &headers,
-                &text,
+                text,
                 UNIX_EPOCH + Duration::from_millis(clock.now_ms()),
                 error,
             );
-            let error = opencode_payment_required(&request.url, code, error);
-            let error = empty_balance(&request.url, code, error);
+            let error = empty_balance::classify(proof, error);
             return Err(broca_core::WarmFailure::Provider(Box::new(error)));
         }
         let usage = match family {
@@ -393,6 +453,7 @@ async fn send_warm_journaled(
             warm_body_sha256: warm_body_sha256.clone(),
             sent_at_ms,
             usage,
+            provider_paid_credits: warm_usage_statement(usage, provider_paid_credits),
             served_account_ref: served_account_ref.clone(),
             ratelimit_headers,
             http_status: status.as_u16(),
@@ -421,6 +482,16 @@ async fn send_warm_journaled(
         .map_err(|error| broca_core::WarmFailure::Provider(Box::new(error)))?;
     }
     result
+}
+
+// WarmSent reports only the final response's usage. Any measured refusal in the journal
+// is accounted for separately, so its statement must not qualify the retry's usage.
+fn warm_usage_statement(usage: broca_protocol::Usage, statement: Option<bool>) -> Option<bool> {
+    if usage == broca_protocol::Usage::default() {
+        None
+    } else {
+        statement
+    }
 }
 
 /// Retain reported usage even on an HTTP refusal. An absent usage object remains unknown,
@@ -516,4 +587,104 @@ async fn read_warm_body(
         tap.finish(&body);
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{send_check::Journal, ScriptResponse, ScriptedServer};
+    use super::*;
+
+    async fn assert_retry_statement(journaled: bool) {
+        const REFUSED_WITH_USAGE: &[u8] = br#"{"usage":{"input_tokens":7}}"#;
+        const RETRY_WITH_USAGE: &[u8] = br#"{"usage":{"input_tokens":1}}"#;
+        let body = format!(
+            r#"{{"model":"claude-test","prompt":"{}"}}"#,
+            "n".repeat(20_000)
+        );
+        for (refusal, reply, retry_statement, final_tokens, expected_statement) in [
+            (b"{}".as_slice(), RETRY_WITH_USAGE, None, Some(1), None),
+            (REFUSED_WITH_USAGE, RETRY_WITH_USAGE, None, Some(1), None),
+            (
+                REFUSED_WITH_USAGE,
+                RETRY_WITH_USAGE,
+                Some(false),
+                Some(1),
+                Some(false),
+            ),
+            (REFUSED_WITH_USAGE, b"{}".as_slice(), Some(true), None, None),
+        ] {
+            let server = ScriptedServer::start(vec![
+                ScriptResponse::Http {
+                    status: 415,
+                    headers: vec![],
+                    body: refusal,
+                },
+                ScriptResponse::Http {
+                    status: 200,
+                    headers: vec![],
+                    body: reply,
+                },
+            ])
+            .await;
+            let address: std::net::SocketAddr =
+                server.url.strip_prefix("http://").unwrap().parse().unwrap();
+            let client = ProviderHttpClient::resolving_anthropic_api_to(address, true);
+            let request = WarmRequest {
+                http: HttpRequest {
+                    method: crate::wire::HttpMethod::Post,
+                    url: format!("http://api.anthropic.com:{}/v1/messages", address.port()),
+                    headers: vec![],
+                    body: body.as_bytes().to_vec(),
+                },
+                statements: vec![Some(true), retry_statement].into_iter(),
+            };
+            let clock = Clock::default();
+            let family = crate::spec::WireFamilyId::AnthropicMessages;
+            let sent = if journaled {
+                let journal = Journal::new(&Default::default());
+                let sent = send_warm_journaled(
+                    &client,
+                    &clock,
+                    request,
+                    family,
+                    None,
+                    Some(journal.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+                let closes = journal.closes();
+                assert_eq!(closes.len(), 2);
+                assert_eq!(closes[0].outcome, BillingAttemptOutcome::CompressionRefused);
+                assert_eq!(closes[1].outcome, BillingAttemptOutcome::Complete);
+                if refusal == REFUSED_WITH_USAGE {
+                    assert_eq!(closes[0].usage.unwrap().input_tokens, Some(7));
+                }
+                sent
+            } else {
+                send_warm_without_journal(&client, &clock, request, family, None)
+                    .await
+                    .unwrap()
+            };
+            let writes = server.request_bodies();
+            assert_eq!(writes.len(), 2);
+            assert!(
+                writes[0].starts_with(&[0x1f, 0x8b]),
+                "compressed first send"
+            );
+            assert_eq!(writes[1], body.as_bytes(), "uncompressed retry");
+            assert_eq!(sent.usage.input_tokens, final_tokens);
+            assert_eq!(sent.provider_paid_credits, expected_statement);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_warm_retry_does_not_inherit_the_refused_statement() {
+        assert_retry_statement(false).await;
+    }
+
+    #[tokio::test]
+    async fn journaled_warm_retry_does_not_inherit_the_refused_statement() {
+        assert_retry_statement(true).await;
+    }
 }

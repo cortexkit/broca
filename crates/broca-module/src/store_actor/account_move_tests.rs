@@ -90,6 +90,7 @@ impl Provider for Walls {
                     limit_window: Some("seven_day".into()),
                 }),
                 model_retired: None,
+                empty_balance_proof: None,
             }),
         };
         let error = serde_json::from_value(json!({

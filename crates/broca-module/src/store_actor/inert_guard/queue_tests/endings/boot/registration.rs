@@ -184,13 +184,6 @@ async fn marked_registration_survives_rebuild_actor_close_and_install() {
     let disk = DiskRig::new(false).await;
     let registry = disk.registry();
 
-    let (_, mut blocked) = Rig::new(Cipher::None).await;
-    let mut records = queued(&mut blocked, MARKED, true, None);
-    records.extend(queued(&mut blocked, ORDINARY, false, None));
-    append(&mut blocked, &records).await;
-    let blocked = disk.seed("blocked", &blocked, false).await;
-    assert!(!disk.registered(&blocked));
-
     let (_, mut held) = fixture(Cut::Unpaused).await;
     let records = queued(&mut held, ORDINARY, false, None);
     append(&mut held, &records).await;
@@ -209,7 +202,7 @@ async fn marked_registration_survives_rebuild_actor_close_and_install() {
     let pass = disk.seed("pass", &pass, true).await;
     assert!(disk.registered(&pass));
 
-    for (key, changes) in [(&blocked, false), (&held, false), (&pass, true)] {
+    for (key, changes) in [(&held, false), (&pass, true)] {
         assert_eq!(
             crate::store_actor::recovery_changes_reads(&disk.view(key).await.operations),
             changes
@@ -218,18 +211,14 @@ async fn marked_registration_survives_rebuild_actor_close_and_install() {
     let first = sweep(&registry).await;
     assert_eq!(
         (first.inspected, first.recovered, first.retired),
-        (3, 1, 0),
+        (2, 1, 0),
         "{first:?}"
     );
     assert_eq!(first.opened_for.get("queued_sends"), Some(&1));
     let index = CLASS.store_root(&disk.root.0);
     let candidates = recovery_index::candidates(&index).unwrap().unwrap();
-    for key in [&blocked, &held, &pass] {
-        assert!(candidates.contains(&addr(key)));
-    }
-    for key in [&blocked, &held] {
-        assert_eq!(registry.slot_state(key), None);
-    }
+    assert!(candidates.contains(&addr(&held)));
+    assert_eq!(registry.slot_state(&held), None);
 
     // The installed marked send can only join a running turn, so the ordinary starter runs.
     let actor = registry.actor_for(&pass).await.unwrap();
@@ -247,11 +236,12 @@ async fn marked_registration_survives_rebuild_actor_close_and_install() {
     status(&actor).await;
     assert!(registry.stop_and_seal().await);
     assert!(disk.registered(&held));
+    assert!(!disk.registered(&pass));
     let reboot = disk.registry();
     let next = sweep(&reboot).await;
     assert_eq!(
         (next.inspected, next.recovered, next.retired),
-        (3, 0, 0),
+        (1, 0, 0),
         "{next:?}"
     );
 
@@ -355,113 +345,74 @@ async fn marked_registration_billing_only_sweep_does_not_wait_for_routes() {
     assert!(reboot.stop_and_seal().await);
 }
 
-#[cfg(feature = "test-clock")]
 #[tokio::test]
-async fn marked_registration_boot_counts_only_the_ordinary_deadline() {
+async fn marked_registration_boot_ends_due_waits_and_keeps_future_deadlines() {
     const FUTURE: u64 = 4_102_444_800_000;
-    const CLOCK_STEP_SECS: u64 = 600;
     let disk = DiskRig::new(false).await;
     let registry = disk.registry();
-    let mut inert = Vec::new();
-    for (name, expires, vault) in [
-        ("past-expiry", Some(1), None),
-        ("future-expiry", Some(FUTURE), None),
-        ("past-vault", None, Some(1)),
-        ("future-vault", None, Some(FUTURE)),
+    let mut keys = Vec::new();
+    for (name, at, vault) in [
+        ("past-expiry", 1, false),
+        ("future-expiry", FUTURE, false),
+        ("past-vault", 1, true),
+        ("future-vault", FUTURE, true),
     ] {
         let (_, mut actor) = Rig::new(Cipher::None).await;
-        let order = expires.map(|at| json!({"modes":["idle_start"], "expires_at_ms": at}));
-        let mut records = queued(&mut actor, MARKED, true, order);
-        if let Some(first) = vault {
+        let mut order = json!({"modes":["tool_result"]});
+        if !vault {
+            order["expires_at_ms"] = json!(at);
+        }
+        let mut records = queued(&mut actor, MARKED, true, Some(order));
+        if vault {
             let Record::SendWaiting(mut wait) = vault_wait(MARKED) else {
                 unreachable!()
             };
-            wait.first_refused_ms = first;
-            wait.at_ms = first;
+            wait.first_refused_ms = at;
+            wait.at_ms = at;
             records.push(Record::SendWaiting(wait));
         }
         append(&mut actor, &records).await;
-        inert.push(disk.seed(name, &actor, false).await);
-    }
-
-    // A send that cannot start a run waits with or without a marked starter. An ordinary starter
-    // behind the marked one also waits, but its expiry still ends it at the same point.
-    let expires = broca_core::clock::epoch_millis().unwrap() + CLOCK_STEP_SECS * 1000;
-    let mut expiring = Vec::new();
-    for (name, marked, mode) in [
-        ("future-control", false, "tool_result"),
-        ("future-behind-marked", true, "tool_result"),
-        ("future-blocked-starter", true, "idle_start"),
-    ] {
-        let (_, mut actor) = Rig::new(Cipher::None).await;
-        let mut records = if marked {
-            queued(&mut actor, MARKED, true, None)
-        } else {
-            Vec::new()
-        };
-        records.extend(queued(
-            &mut actor,
-            ORDINARY,
-            false,
-            Some(json!({"modes":[mode], "expires_at_ms": expires})),
-        ));
-        append(&mut actor, &records).await;
-        let key = disk.seed(name, &actor, false).await;
-        let view = disk.view(&key).await;
-        assert!(!crate::store_actor::recovery_changes_reads(
-            &view.operations
-        ));
-        assert!(!recovery::opening_drains(
-            &view.operations,
-            Some(expires - 1)
-        ));
-        assert!(recovery::opening_drains(&view.operations, Some(expires)));
-        expiring.push((key, marked));
+        keys.push((disk.seed(name, &actor, false).await, at, vault));
     }
     let first = sweep(&registry).await;
-    assert_eq!((first.recovered, first.retired), (3, 0), "{first:?}");
-    assert_eq!(first.opened_for.get("queued_sends"), Some(&3));
-    for key in inert {
-        assert_eq!(registry.slot_state(&key), None);
-        assert!(disk.registered(&key));
-        assert!(!crate::store_actor::recovery_changes_reads(
-            &disk.view(&key).await.operations
-        ));
-    }
+    assert_eq!((first.recovered, first.retired), (4, 0), "{first:?}");
+    assert_eq!(first.opened_for.get("queued_sends"), Some(&4));
     assert!(registry.stop_and_seal().await);
-    for (key, marked) in &expiring {
-        assert_eq!(
-            disk.view(key).await.operations.queue.len(),
-            1 + usize::from(*marked)
-        );
-    }
-    broca_core::clock::pretend_sleep(Duration::from_secs(CLOCK_STEP_SECS));
-    for (key, _) in &expiring {
-        assert!(crate::store_actor::recovery_changes_reads(
-            &disk.view(key).await.operations
-        ));
-    }
-    let reboot = disk.registry();
-    let second = sweep(&reboot).await;
-    assert_eq!(
-        second.opened_for.get("queued_sends"),
-        Some(&3),
-        "{second:?}"
-    );
-    assert!(reboot.stop_and_seal().await);
-    for (key, marked) in expiring {
+    for (key, at, vault) in keys {
         let view = disk.view(&key).await;
-        assert_eq!(view.operations.queue.len(), usize::from(marked));
+        let pending = at == FUTURE;
+        assert_eq!(disk.registered(&key), pending, "{}", key.session);
+        assert_eq!(view.operations.queue.len(), usize::from(pending));
         let records = view.open_log_records().await.unwrap();
         let ends: Vec<_> = records
             .iter()
             .filter_map(|(_, record)| match record {
-                Record::SendEnded(end) => Some((end.submission_id.as_str(), end.reason.as_ref())),
+                Record::SendEnded(end) if end.submission_id == MARKED => end.reason.as_ref(),
+                Record::Retraction(end) if end.submission_id == MARKED => {
+                    end.ended.as_ref().map(|end| &end.reason)
+                }
                 _ => None,
             })
             .collect();
-        assert_eq!(ends, [(ORDINARY, Some(&json!({"kind":"expired"})))]);
+        if pending {
+            assert!(ends.is_empty());
+        } else {
+            let kind = if vault {
+                "credential_vault_unavailable"
+            } else {
+                "expired"
+            };
+            assert_eq!(ends, [&json!({"kind":kind})]);
+        }
     }
+    let reboot = disk.registry();
+    let second = sweep(&reboot).await;
+    assert_eq!(
+        (second.inspected, second.recovered, second.retired),
+        (2, 2, 0),
+        "{second:?}"
+    );
+    assert!(reboot.stop_and_seal().await);
     assert!(disk.runner.provider.inner.calls().is_empty());
 }
 

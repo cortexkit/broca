@@ -379,6 +379,9 @@ async fn repeat_respects_sender_ids_and_keeps_an_ordinary_follower_idempotent() 
         )
         .await
         .unwrap();
+    // The selected original still prevents reuse of the send ID, but the actor cannot start a send
+    // on a checkpoint whose queue does not identify it as a selected turn.
+    session.operations.queue[0].selected_turn = None;
     session.seal(None, 1).await.unwrap();
     let mut actor = StoreActor::new(bind(), session, runner.clone(), Box::new(parts.clone()));
     let before = SendState::of(&actor, &runner, &hooks);

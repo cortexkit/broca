@@ -18,6 +18,7 @@ use crate::record::{
 use crate::session::{Carry, Session, SessionError};
 
 mod publication;
+mod replaced_placement;
 mod transitions;
 
 cipher_tests!(
@@ -94,6 +95,7 @@ fn cancel() -> Record {
 
 fn auth(value: Value) -> Record {
     Record::AuthRefrozen(AuthRefrozen {
+        replaces: None,
         run_id: RUN.into(),
         ts_ms: None,
         auth_selection: value,

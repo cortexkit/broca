@@ -10,6 +10,7 @@ use crate::account_routing::{RoutingClient, SubcRoutingTransport, ADMISSION_BUDG
 /// Replace this local name with the contract crate's constant once broca pins a release
 /// that defines the replay guarantee for admissions whose runs have moved accounts.
 pub const ACCOUNT_CONTINUE_RESUME: &str = "account_continue_resume";
+pub(crate) const ACCOUNT_CONTINUE_BILLING: &str = "account_continue_billing";
 
 /// Whether routing explicitly declares an optional operation group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +80,14 @@ impl RoutingCapabilities {
         let fresh = state.cached.as_ref().is_some_and(|cached| {
             let max_age = if cached.describe.is_some() {
                 KNOWN_MAX_AGE
+            } else if broca_session_loop::spend_refuse::ends_at_spend_limit()
+                && matches!(
+                    name,
+                    cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD
+                        | ACCOUNT_CONTINUE_BILLING
+                )
+            {
+                Duration::ZERO
             } else {
                 UNKNOWN_MAX_AGE
             };

@@ -137,3 +137,31 @@ pub(crate) fn running<'a>(
         effective: model,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broca_session_store::fold::operations::{ModelWait, Operations};
+
+    #[test]
+    fn a_finished_run_never_shows_a_retained_model_wait() {
+        use crate::store_media::tests::{end, start};
+
+        let mut operations = Operations::default();
+        operations.apply(&start("r1", vec![])).unwrap();
+        let wait = ModelWait {
+            from: ModelMoment::NextRun,
+            since_ms: 12,
+        };
+        let run = operations.run.as_mut().unwrap();
+        run.model_wait = Some(wait.clone());
+        assert_eq!(visible_wait(run).is_some(), changes_model_in_a_run());
+
+        operations.apply(&end("r1")).unwrap();
+        let run = operations.run.as_mut().unwrap();
+        assert!(run.model_wait.is_none(), "the fold also clears the choice");
+        // Check the reader's finished-run guard independently of the fold's cleanup.
+        run.model_wait = Some(wait);
+        assert!(visible_wait(run).is_none());
+    }
+}

@@ -175,6 +175,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         submission_id: id.clone(),
                         reason: projection.reason,
                         cause: projection.cause,
+                        detail: projection.detail,
                     }),
                 ))
             }

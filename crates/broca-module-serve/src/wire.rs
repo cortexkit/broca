@@ -98,6 +98,7 @@ impl SendParamsExt for SendParams {
             directives,
             session_class,
             on_restart,
+            on_spend_limit,
             retention,
             // Decoded and checked by the serve handler, which sets the request's policy.
             retention_policy: _,
@@ -226,7 +227,10 @@ impl SendParamsExt for SendParams {
             content,
             directives,
             on_restart,
+            refuse_spend_limit: broca_session_loop::spend_refuse::ends_at_spend_limit()
+                && on_spend_limit == Some(cortexkit_role_llm_runner::send::OnSpendLimit::Refuse),
             scope: Default::default(),
+            first_plan_folder_epoch: None,
             project_id: None,
             principal: None,
             // The variant rides beside the model handle, never inside it: the handle is the
@@ -407,6 +411,7 @@ mod tests {
             title: None,
             client_message_id: None,
             on_restart: None,
+            on_spend_limit: None,
             retention: None,
             retention_policy: None,
             conversation_key: None,

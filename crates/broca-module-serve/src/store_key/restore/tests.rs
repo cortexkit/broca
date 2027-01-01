@@ -11,6 +11,7 @@ struct Vault {
     visible: Vec<u16>,
     locked: bool,
     unavailable: Option<u16>,
+    unreachable: Option<u16>,
     reads: Mutex<Vec<String>>,
     announced: bool,
     states: BTreeMap<u16, Result<OwnRecordState, VaultError>>,
@@ -49,6 +50,11 @@ impl DeploymentKeySource for Vault {
         assert!(self.visible.iter().any(|num| id == credential_id(*num)));
         if self.unavailable.is_some_and(|num| id == credential_id(num)) {
             return VaultGet::replied(Err(VaultError::NotFound));
+        }
+        if self.unreachable.is_some_and(|num| id == credential_id(num)) {
+            return VaultGet::replied(Err(VaultError::Unavailable {
+                code: "store_error".into(),
+            }));
         }
         VaultGet::replied(Ok(VaultToken {
             token: "08".repeat(32),
@@ -244,4 +250,20 @@ async fn locked_vault_proves_nothing_until_it_opens() {
     let keys = snapshot(&vault, &needs).await.unwrap();
     assert!(keys.absent.covers(&[30]));
     assert!(keys.deployment.has_key(12));
+}
+
+#[tokio::test]
+async fn a_vault_read_failure_blocks_restore_even_with_confirmed_absence() {
+    let vault = Vault {
+        visible: vec![12, 13],
+        unreachable: Some(13),
+        announced: true,
+        states: [(30, Ok(OwnRecordState::Absent))].into(),
+        ..Vault::default()
+    };
+    let needs = KeyRequirements::from([vec![12], vec![30]]);
+    assert_eq!(
+        snapshot(&vault, &needs).await.err(),
+        Some(AccessError::Listing)
+    );
 }

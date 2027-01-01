@@ -68,6 +68,7 @@ impl AttemptTrace {
                 Box::new(AttemptTierObservation {
                     service_tier_used: evidence.service_tier_used.clone(),
                     speed_used: evidence.speed_used.clone(),
+                    provider_paid_credits: None,
                 })
             })
         })

@@ -63,7 +63,7 @@ fn refuse_cancelled(fixture: &Fixture, original: &RunEnd) {
     });
 }
 
-fn track_accounting<B: SessionBackend + Send + Sync + 'static>(
+async fn track_accounting<B: SessionBackend + Send + Sync + 'static>(
     actor: &mut StoreActor<B>,
 ) -> Arc<broca_store::SqliteStore> {
     let index = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
@@ -72,6 +72,7 @@ fn track_accounting<B: SessionBackend + Send + Sync + 'static>(
     });
     actor
         .budget_for(&RunId(RUN.into()), StoreRunMode::Resume)
+        .await
         .unwrap()
         .learn_hold(HOLD.into());
     index
@@ -118,7 +119,7 @@ async fn check_held_facts<B: SessionBackend>(session: &Session<B>) {
 #[tokio::test]
 async fn spending_terminal_retry_keeps_serving_until_shutdown_with_held_cleanup_stalled() {
     let (mut fixture, mut calls) = held_fixture("retry-stalled-held", true).await;
-    let billing = track_accounting(&mut fixture.actor);
+    let billing = track_accounting(&mut fixture.actor).await;
     let mut cards = Cards::install(&fixture, false).await;
     let original = cancelled_end();
     let before = fixture.actor.session.next_seq();
@@ -233,7 +234,7 @@ async fn spending_terminal_retry_held_close_out_classifies_pre_writer_errors_wit
             fixture.executor.clone(),
             Box::new(fixture.parts.clone()),
         );
-        let billing = track_accounting(&mut actor);
+        let billing = track_accounting(&mut actor).await;
         let original = cancelled_end();
         refuse_cancelled(&fixture, &original);
         assert_eq!(

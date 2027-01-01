@@ -80,6 +80,7 @@ async fn recorded_request_rebuild_checks_prepaid_refusals_in_sealed_history() {
     intact
         .append(
             &[Record::AuthRefrozen(AuthRefrozen {
+                replaces: None,
                 run_id: run.into(),
                 ts_ms: None,
                 auth_selection: routed_key("second"),

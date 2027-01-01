@@ -17,6 +17,7 @@ fn ended() -> ServeError {
         outcome: "not_delivered",
         reason: Some("selection_changed"),
         cause: None,
+        detail: None,
     }
 }
 

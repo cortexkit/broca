@@ -4,8 +4,8 @@ use crate::store_actor::import_tests::{core, install_view, scope, Source};
 use crate::store_import::{seed_run_id, StoreOutcome};
 
 const IMPORT_ID: &str = "imp-tagged";
-const RAW: [&str; 2] = ["§42§ Kept.", "§999§ Renumbered."];
-const CLEAN: [&str; 2] = ["Kept.", "Renumbered."];
+const RAW: [&str; 2] = ["§42§ Kept.", "§999§ § 433 BGB, renumbered."];
+const CLEAN: [&str; 2] = ["Kept.", "433 BGB, renumbered."];
 
 async fn import(store: &Side) -> Source {
     let export = json!({
@@ -96,6 +96,10 @@ async fn stored_reply(store: &Side) -> (Vec<u8>, String, Value, u64) {
     let reply = &entries[0];
     let facts = reply.state.facts.as_ref().unwrap();
     assert!(!facts.clean_reply && !facts.native && facts.run_id.is_none());
+    assert_eq!(
+        facts.reply_cleaning, None,
+        "a file import keeps the legacy rule"
+    );
     let bytes = serde_json::to_vec(&reply.message).unwrap();
     let identity = broca_protocol::caller_message::message_content_identity(&reply.message);
     let request = ReadRequest::new(
@@ -225,7 +229,11 @@ async fn a_numbered_run_reprefixes_imported_replies_only_in_the_request() {
         .flat_map(|message| message["content"].as_array().unwrap())
         .filter_map(|block| block["text"].as_str())
         .collect();
-    assert_eq!(reply, ["§42§ Kept.", "§43§ Renumbered."], "{request}");
+    assert_eq!(
+        reply,
+        ["§42§ Kept.", "§43§ 433 BGB, renumbered."],
+        "{request}"
+    );
 
     assert_eq!(assert_display(&store, &CLEAN).await, clean_version);
     let result = store

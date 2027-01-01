@@ -2,14 +2,7 @@ use super::*;
 use std::path::PathBuf;
 
 fn journal(rig: &RoutedRig) -> Value {
-    serde_json::from_str(
-        &rig.store
-            .routing(STORE_ROLE, "routed")
-            .unwrap()
-            .unwrap()
-            .runs,
-    )
-    .unwrap()
+    fixture_journal(rig)
 }
 
 pub(super) fn pinned(states: &[&str]) -> String {
@@ -92,9 +85,13 @@ async fn audit_exit_describe_contract_refusal_is_not_an_outage() {
 #[tokio::test]
 async fn audit_exit_transient_reselection_does_not_spend_the_allowance() {
     let rig = routed_rig(true, true);
+    *rig.router.models.lock().unwrap() = vec![CLEF.into(), JEV.into()];
     rig.provider.script(
         "x",
-        vec![Script::AccountError, Script::Answer(answered(Some(7)))],
+        vec![
+            billing::workers_payment(),
+            Script::Answer(answered(Some(7))),
+        ],
     );
     rig.router
         .reselect_unreachable
@@ -102,6 +99,10 @@ async fn audit_exit_transient_reselection_does_not_spend_the_allowance() {
     let refusal = call(&rig, &routed_request(&["x"])).await.unwrap_err();
     assert_eq!(refusal["code"], "routing_unavailable");
     assert_eq!(journal(&rig)["reselected"], false);
+    assert_eq!(
+        journal(&rig)["runs"][0]["credential_refusal_proof"],
+        "workers_ai_entitlement"
+    );
     rig.router
         .reselect_unreachable
         .store(false, Ordering::SeqCst);
@@ -116,10 +117,14 @@ async fn audit_exit_transient_reselection_does_not_spend_the_allowance() {
 async fn audit_exit_account_error_dominates_an_earlier_provider_error() {
     for run_reports in [false, true] {
         let rig = routed_rig(run_reports, true);
+        *rig.router.models.lock().unwrap() = vec![CLEF.into(), JEV.into()];
         rig.provider.script("temporary", vec![Script::Unconnected]);
         rig.provider.script(
             "account",
-            vec![Script::AccountError, Script::Answer(answered(Some(7)))],
+            vec![
+                billing::workers_payment(),
+                Script::Answer(answered(Some(7))),
+            ],
         );
         let reply: Value = serde_json::from_str(
             call(&rig, &routed_request(&["temporary", "account"]))
@@ -136,6 +141,7 @@ async fn audit_exit_account_error_dominates_an_earlier_provider_error() {
         assert_eq!(reply["decision_id"], "decision-1");
         let reports = rig.router.bodies("route.report");
         assert_eq!(reports[0]["runner_code"], "account_not_entitled");
+        assert_eq!(reports[0]["refusal_class"], "credential_refused");
     }
 }
 
@@ -485,7 +491,7 @@ async fn rejected_replacement(case: &str) {
         }
         _ => unreachable!(),
     }
-    rig.provider.script("x", vec![Script::AccountError]);
+    rig.provider.script("x", vec![billing::workers_payment()]);
     let params = request.to_string();
     let reply = call(&rig, &params)
         .await
@@ -571,7 +577,8 @@ async fn audit_exit_reselection_refusals_are_returned_and_replayed_verbatim() {
         "future_refusal",
     ] {
         let rig = routed_rig(true, true);
-        rig.provider.script("x", vec![Script::AccountError]);
+        *rig.router.models.lock().unwrap() = vec![CLEF.into(), JEV.into()];
+        rig.provider.script("x", vec![billing::workers_payment()]);
         *rig.router.reselection_refusal.lock().unwrap() = Some(code);
         let refusal = call(&rig, &routed_request(&["x"])).await.unwrap_err();
         assert_eq!(refusal["code"], "routing_refused");
@@ -890,7 +897,8 @@ async fn audit_exit_expired_unknown_first_admission_replays_then_releases_late_g
 async fn audit_exit_refused_or_invalid_replacement_admission_finishes_and_reports_its_decision() {
     for invalid in [false, true] {
         let rig = routed_rig(true, true);
-        rig.provider.script("x", vec![Script::AccountError]);
+        *rig.router.models.lock().unwrap() = vec![CLEF.into(), JEV.into()];
+        rig.provider.script("x", vec![billing::workers_payment()]);
         rig.router
             .refuse_reselection
             .store(!invalid, Ordering::SeqCst);

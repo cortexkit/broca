@@ -239,6 +239,31 @@ pub(super) async fn end_with_error<W: Writer, P, T>(
     .await
 }
 
+pub(super) async fn end_declined_spend<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    run_id: &str,
+    declined: &broca_protocol::SpendDeclined,
+) -> Result<Finished, LoopError> {
+    if seams.cancel.is_cancelled() {
+        return finish(writer, seams, run_id, RunFinishReason::Cancelled).await;
+    }
+    let now = (seams.now_ms)();
+    let reason = RunFinishReason::Error;
+    let mut record = run_end(writer, run_id, reason, now);
+    if let Record::RunEnd(end) = &mut record {
+        end.error = Some(declined.error().into());
+        if run_state(writer).completed_steps == 0 {
+            end.usage = None;
+        }
+    }
+    end_closing_turn(writer, run_id, reason, now, record, seams.held).await?;
+    Ok(finished(
+        writer,
+        run_state(writer).finished.unwrap_or(reason),
+    ))
+}
+
 pub(super) async fn end_spend_check<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,

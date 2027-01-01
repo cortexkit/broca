@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn forgetting_a_listed_cut_does_not_break_fallback_move_checks() {
+    let state_root = broca_test_support::scratch_root().join("fence-forgotten-cut");
+    let cuts = state_root.join("agent-data/cuts");
+    std::fs::create_dir_all(&cuts).unwrap();
+    let gone = cuts.join("forgotten.json");
+    let still_waiting = "0123456789abcdef0123456789abcdef";
+    let still_fenced = "fedcba9876543210fedcba9876543210";
+    std::fs::write(
+        cuts.join("waiting.json"),
+        serde_json::json!({
+            "step": "imported", "refs": [{"ref_kind": "broca-session", "ref": still_waiting}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(cuts.join("fenced.json"), serde_json::json!({
+        "intent": {"op": "release"}, "refs": [{"ref_kind": "broca-session", "ref": still_fenced}]
+    }).to_string()).unwrap();
+    let list_then_forget = |path: &Path| {
+        std::fs::write(&gone, br#"{"step":"released"}"#)?;
+        let entries = fs::read_dir(path)?;
+        assert!(entries
+            .as_slice()
+            .iter()
+            .any(|entry| entry.as_ref().is_ok_and(|entry| entry.path() == gone)));
+        assert!(remove_finished_cut(&state_root, &gone, &[])?);
+        Ok(entries)
+    };
+    assert_eq!(
+        scan_arrivals_with_read_dir(&state_root, list_then_forget)
+            .unwrap()
+            .holding(),
+        vec![(still_waiting.into(), "waiting".into())]
+    );
+    assert_eq!(
+        scan_cut_fences(&state_root, still_fenced, list_then_forget).unwrap(),
+        Some("fenced".into())
+    );
+    assert_eq!(
+        scan_cut_fences(&state_root, still_waiting, list_then_forget).unwrap(),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn forgetting_a_cut_excludes_a_peer_rebuild_until_the_unlink_is_synced() {
+    use super::super::io_trace::{self, Event};
+    use std::{cell::Cell, rc::Rc};
+    let state_root = broca_test_support::scratch_root().join("fence-forgetting-rebuild");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let cuts = state_root.join("agent-data/cuts");
+    let cut = cuts.join("finished.json");
+    atomic_json(&state_root, &cut, &serde_json::json!({"step": "released"})).unwrap();
+    rebuild(&state_root).unwrap();
+    let peer = Rc::new(Cell::new(None));
+    let observed = peer.clone();
+    let hook_root = state_root.clone();
+    let _trace = io_trace::install(move |event| {
+        if matches!(event, Event::BeforeDirectorySync(path) if path == cuts) {
+            observed.set(Some(peer_rebuild(&hook_root)?));
+        }
+        Ok(())
+    });
+    assert!(remove_finished_cut(&state_root, &cut, &[]).unwrap());
+    assert_eq!(peer.get(), Some(false));
+}
+
+#[test]
 fn boot_fence_rebuild_skips_a_vanished_directory_entry() {
     for directory in ["agent-data/write-fences", "agent-data/cuts"] {
         let state_root = broca_test_support::scratch_root().join(directory);

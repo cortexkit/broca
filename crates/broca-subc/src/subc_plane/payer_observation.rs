@@ -2,6 +2,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use broca_core::ended_scope_clock::OwnerReadiness;
 use broca_core::payer_observation::{
     ObservedPayer, OrdinaryPayer, PayerObservation, PayerObservationKind,
 };
@@ -28,13 +29,13 @@ pub async fn describe_payer(
 ) -> PayerObservation {
     let now = Instant::now();
     let lookup_deadline = now + deadline.saturating_duration_since(now) / 2;
-    let outcome = match owner_principal(scope) {
+    let (outcome, readiness) = match owner_principal(scope) {
         Ok(owner) if billing_fields_declared => {
             describe_owners(describer, scope, &owner, lookup_deadline).await
         }
-        _ => PayerObservationKind::Unverified,
+        _ => (PayerObservationKind::Unverified, None),
     };
-    PayerObservation::from_service(scope.clone(), deadline, outcome)
+    PayerObservation::from_service(scope.clone(), deadline, outcome).with_owner_readiness(readiness)
 }
 
 /// Observe a service stamp on an already authenticated session-owner bind. Authentication
@@ -86,29 +87,39 @@ async fn describe_owners(
     scope: &SessionScope,
     owner: &Principal,
     lookup_deadline: Instant,
-) -> PayerObservationKind {
+) -> (PayerObservationKind, Option<OwnerReadiness>) {
     let twin = owner_twin(owner);
     let mut all_conclusive = true;
+    let mut readiness = None;
     for candidate in std::iter::once(owner).chain(twin.as_ref()) {
         let Some(answer) = describe_until(describer, candidate, scope, lookup_deadline).await
         else {
-            return PayerObservationKind::Uncertain;
+            return (PayerObservationKind::Uncertain, None);
         };
+        let current = OwnerReadiness {
+            synced: answer.owner_synced,
+            configured: answer.owner_configured,
+        };
+        readiness.get_or_insert(current);
         match (answer.status, answer.stamp.as_ref()) {
             (ScopeStatus::Live, Some(stamp)) => {
-                return classify_live(scope, owner, answer.scope_epoch, stamp);
+                return (
+                    classify_live(scope, owner, answer.scope_epoch, stamp),
+                    Some(current),
+                );
             }
-            (ScopeStatus::Live, None) | (_, Some(_)) => return PayerObservationKind::Unverified,
-            (ScopeStatus::Ended, None) => {}
-            (ScopeStatus::NotLive, None) => {
-                all_conclusive &= answer.owner_synced || !answer.owner_configured;
+            (ScopeStatus::Live, None) | (_, Some(_)) => {
+                return (PayerObservationKind::Unverified, Some(current))
+            }
+            (ScopeStatus::Ended | ScopeStatus::NotLive, None) => {
+                all_conclusive &= current.confirms_end();
             }
         }
     }
     if all_conclusive {
-        PayerObservationKind::ScopeEnded
+        (PayerObservationKind::ScopeEnded, readiness)
     } else {
-        PayerObservationKind::Uncertain
+        (PayerObservationKind::Uncertain, readiness)
     }
 }
 

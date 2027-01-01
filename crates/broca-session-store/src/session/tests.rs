@@ -15,6 +15,7 @@ mod billing_binding_durability;
 mod billing_binding_writes;
 pub(super) mod creation_cuts;
 pub(super) mod history_identity;
+mod key_search;
 mod model_change;
 mod model_choice;
 mod opening_agent_id;

@@ -113,6 +113,53 @@ where
     Box::pin(seal_run(writer, parts, seams, cause)).await
 }
 
+/// Builds the attempt the cut transport handed over, with the usage and request it reported.
+pub(super) async fn handed_over_attempt<W: Writer, P: Provider, T>(
+    writer: &W,
+    parts: &dyn Parts,
+    seams: &Seams<'_, P, T>,
+    admission: Option<&Admission>,
+) -> Result<Option<Record>, LoopError> {
+    let Some(run) = writer
+        .operations()
+        .run
+        .as_ref()
+        .filter(|run| run.finished.is_none())
+    else {
+        return Ok(None);
+    };
+    let Some(mut cut) = seams
+        .shutdown_seal
+        .as_ref()
+        .and_then(broca_core::ShutdownSeal::take_handed_over)
+        .filter(|cut| cut.step_id.0 == run.completed_steps + 1)
+    else {
+        return Ok(None);
+    };
+    let frozen;
+    let admission = match admission {
+        Some(admission) => admission,
+        None => {
+            frozen = frozen_admission(run, parts)?;
+            &frozen
+        }
+    };
+    let request = cut.request_facts.take();
+    let evidence = cut.attempt.stopped_usage.take();
+    let cache = cut.attempt.cache_evidence.clone();
+    let mut record = attempt::cut_attempt_record(
+        &run.run_id,
+        cut,
+        crate::refusal::has_configured_fallback(seams.provider),
+        admission,
+    )?;
+    stopped_usage::attach(writer, &mut record, evidence, cache.as_deref()).await?;
+    if let Some(request) = request {
+        attempt::stage_request(writer, &record, &request);
+    }
+    Ok(Some(record))
+}
+
 /// The body of [`seal`], which boxes it.
 async fn seal_run<W, P, T>(
     writer: &mut W,
@@ -181,25 +228,7 @@ where
     // The attempt the graceful stop cut, when its transport handed it over in time. Only the
     // run's current step can have one in flight.
     let step_id = run_state(writer).completed_steps + 1;
-    if let Some(mut cut) = seams
-        .shutdown_seal
-        .as_ref()
-        .and_then(broca_core::ShutdownSeal::take_handed_over)
-        .filter(|cut| cut.step_id.0 == step_id)
-    {
-        let request = cut.request_facts.take();
-        let evidence = cut.attempt.stopped_usage.take();
-        let cache = cut.attempt.cache_evidence.clone();
-        let mut record = attempt::cut_attempt_record(
-            &run_id,
-            cut,
-            crate::refusal::has_configured_fallback(seams.provider),
-            &admission,
-        )?;
-        stopped_usage::attach(writer, &mut record, evidence, cache.as_deref()).await?;
-        if let Some(request) = request {
-            attempt::stage_request(writer, &record, &request);
-        }
+    if let Some(record) = handed_over_attempt(writer, parts, seams, Some(&admission)).await? {
         records.push(record);
     } else if cause == SealCause::CrashOrphan && continues && step_could_be_in_flight {
         if let Some(record) = Box::pin(stopped_usage::crash_attempt(

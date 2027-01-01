@@ -39,6 +39,9 @@ pub mod answer_check;
 #[doc(hidden)]
 pub mod answer_evidence;
 pub mod billing;
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod billing_evidence;
 pub mod budget;
 mod call_key;
 pub mod compaction;
@@ -62,6 +65,7 @@ pub mod plan_tools;
 pub mod queue;
 mod refusal;
 mod repetition;
+pub use repetition::remove_warning_rules;
 pub mod responses_reasoning;
 #[doc(hidden)]
 pub mod restart_timing;
@@ -69,6 +73,8 @@ pub mod run;
 mod settle_restored;
 pub mod shared;
 pub mod spend_limit;
+#[doc(hidden)]
+pub mod spend_refuse;
 mod transport;
 mod window_shape;
 pub mod writer;

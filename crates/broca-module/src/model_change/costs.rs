@@ -2,7 +2,10 @@ use broca_core::model_change::{
     effective_selection, model_change_costs, CostFact, ModelRequestFacts, NextStepFacts,
     RefusalCauses, TimingFacts, UnreadableAttachments,
 };
-use broca_session_store::{backend::SessionBackend, record::Record, session::Session};
+use broca_records::floor::RESTORE_BOUNDARY_FEATURE;
+use broca_session_store::{
+    backend::SessionBackend, fold::operations::Run, record::Record, session::Session,
+};
 use cortexkit_role_llm_runner::{
     causes::LlmRunnerCause,
     head_selection::{ModelChangeCosts, PlanModel},
@@ -47,7 +50,7 @@ pub(crate) async fn read_costs<B: SessionBackend>(
     let evidence = if operations.last_send_run.is_some() {
         evidence(session).await
     } else {
-        Evidence::default()
+        evidence_without_send_pointer(session, active)
     };
     let current = active.and(frozen.as_ref()).unwrap_or(&session_model);
     let step = effective_selection(
@@ -82,9 +85,45 @@ pub(crate) async fn read_costs<B: SessionBackend>(
 
 #[derive(Default)]
 struct Evidence {
-    sent: bool,
+    prior_send: PriorSend,
     tokens: Option<u64>,
     request: ModelRequestFacts,
+}
+
+#[derive(Default)]
+enum PriorSend {
+    #[default]
+    None,
+    Unknown,
+    Recorded,
+}
+
+fn evidence_without_send_pointer<B: SessionBackend>(
+    session: &Session<B>,
+    run: Option<&Run>,
+) -> Evidence {
+    let Some(run) = run else {
+        return Evidence::default();
+    };
+    // The pointer can be absent while the first request is in flight, or after importing or
+    // restoring history. Only a fresh run whose input starts the chat proves there was no request.
+    let fresh = !run.provider_call_started
+        && run.completed_steps == 0
+        && session.operations.imported_ids.is_none()
+        && !session.head().names(RESTORE_BOUNDARY_FEATURE)
+        && session
+            .conversation
+            .episodes
+            .last()
+            .is_some_and(|episode| episode.run_id == run.run_id && episode.start == 1);
+    Evidence {
+        prior_send: if fresh {
+            PriorSend::None
+        } else {
+            PriorSend::Unknown
+        },
+        ..Evidence::default()
+    }
 }
 
 fn changes_model(current: &PlanModel, target: &PlanModel) -> bool {
@@ -121,30 +160,30 @@ fn timing(
         } else {
             CostFact::Absent
         },
-        cache_lost: if !evidence.sent {
-            CostFact::Absent
-        } else if changed || tier_changed {
-            CostFact::Known(())
-        } else if effort_changed {
-            present(local.effort_keeps_cache.map(|keeps| !keeps))
-        } else {
-            CostFact::Absent
+        cache_lost: match evidence.prior_send {
+            PriorSend::None => CostFact::Absent,
+            PriorSend::Unknown => CostFact::Unknown,
+            PriorSend::Recorded if changed || tier_changed => CostFact::Known(()),
+            PriorSend::Recorded if effort_changed => {
+                present(local.effort_keeps_cache.map(|keeps| !keeps))
+            }
+            PriorSend::Recorded => CostFact::Absent,
         },
         last_sent_input_tokens: evidence.tokens,
-        target_context_limit: if !evidence.sent {
-            CostFact::Absent
-        } else {
-            local
+        target_context_limit: match evidence.prior_send {
+            PriorSend::None => CostFact::Absent,
+            PriorSend::Unknown => CostFact::Unknown,
+            PriorSend::Recorded => local
                 .context_limit
-                .map_or(CostFact::Unknown, CostFact::Known)
+                .map_or(CostFact::Unknown, CostFact::Known),
         },
-        unreadable_attachments: if !evidence.sent {
-            CostFact::Absent
-        } else {
-            CostFact::Known(UnreadableAttachments {
+        unreadable_attachments: match evidence.prior_send {
+            PriorSend::None => CostFact::Absent,
+            PriorSend::Unknown => CostFact::Unknown,
+            PriorSend::Recorded => CostFact::Known(UnreadableAttachments {
                 pictures: occupancy(evidence.request.pictures, local.pictures),
                 documents: occupancy(evidence.request.documents, local.documents),
-            })
+            }),
         },
         effort_substitution: match &local.effort_replaced {
             Some(substitution) => CostFact::Known(broca_core::model_change::EffortSubstitution {
@@ -167,7 +206,7 @@ fn timing(
 
 async fn evidence<B: SessionBackend>(session: &Session<B>) -> Evidence {
     let mut evidence = Evidence {
-        sent: true,
+        prior_send: PriorSend::Recorded,
         ..Evidence::default()
     };
     let mut wanted = None;
@@ -273,6 +312,90 @@ mod tests {
         preview_model_change, PreviewEffect, RunningSelection, SelectionContext, TurnOrigin,
     };
 
+    use broca_session_store::record::{Placement, RestoreBoundary, ViewApplied};
+    use serde_json::json;
+
+    use crate::store_media::tests::{
+        assistant, attempt, end, facts, input, said, start, step_end, step_start, Store,
+    };
+
+    async fn stored_model_request(calls: u32) -> Store {
+        let mut store = Store::new().await;
+        let input_mid = store.session.message_id(2);
+        store
+            .append(
+                vec![
+                    start("r1", vec![store.config.clone()]),
+                    input("r1", Placement::RunInput, None, said("hello")),
+                    facts(1, input_mid),
+                ],
+                true,
+            )
+            .await;
+        let mid = store.session.message_id(4);
+        let Record::StepStart(mut step) = step_start("r1", 1) else {
+            unreachable!()
+        };
+        step.mid = Some(mid.clone());
+        store.append(vec![Record::StepStart(step)], true).await;
+        let Record::Attempt(mut sent) = attempt("r1", 1) else {
+            unreachable!()
+        };
+        sent.sent_at_ms = Some(1);
+        sent.reached_cache = Some(true);
+        sent.telemetry = Some(
+            json!({"request_facts": {
+                "signed_reasoning": true, "turn_reasoning": true, "pictures": 2, "documents": 3,
+            }})
+            .into(),
+        );
+        store.append(vec![Record::Attempt(sent)], true).await;
+        store
+            .append(
+                vec![assistant("r1", 1), step_end("r1", 1, calls), facts(2, mid)],
+                true,
+            )
+            .await;
+        store
+    }
+
+    #[tokio::test]
+    async fn model_cost_request_facts_are_unknown_after_a_view_or_restore() {
+        let boundaries = [
+            Record::ViewApplied(ViewApplied {
+                step_id: 2,
+                version: 1,
+                checksum: "view".into(),
+                head_kept: None,
+            }),
+            Record::RestoreBoundary(RestoreBoundary { at_ms: 3 }),
+        ];
+        for boundary in boundaries {
+            let mut store = stored_model_request(0).await;
+            store.append(vec![end("r1")], true).await;
+            let request = evidence(&store.session).await.request;
+            assert_eq!(request.signed_reasoning, Some(true));
+            assert_eq!((request.pictures, request.documents), (Some(2), Some(3)));
+            store.append(vec![boundary], true).await;
+            // Read the evidence directly: public preview also discards its last-send pointer
+            // at a restore, so the public read alone would not test this ledger scan.
+            assert_eq!(
+                evidence(&store.session).await.request,
+                ModelRequestFacts::default()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_cost_turn_reasoning_requires_an_open_tool_loop() {
+        for (calls, turn_reasoning) in [(1, true), (0, false)] {
+            let store = stored_model_request(calls).await;
+            let request = evidence(&store.session).await.request;
+            assert_eq!(request.signed_reasoning, Some(true));
+            assert_eq!(request.turn_reasoning, Some(turn_reasoning));
+        }
+    }
+
     #[test]
     fn model_cost_evidence_reports_measured_losses_and_not_unknown_counts() {
         let current = PlanModel::new("stub", "old");
@@ -285,7 +408,7 @@ mod tests {
             ..ModelCostTarget::default()
         };
         let mut measured = Evidence {
-            sent: true,
+            prior_send: PriorSend::Recorded,
             tokens: Some(120),
             request: ModelRequestFacts {
                 signed_reasoning: Some(true),

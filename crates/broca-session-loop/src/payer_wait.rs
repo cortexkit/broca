@@ -1,5 +1,6 @@
 //! A pending payer can be checked again without retrying any paid operation.
 
+use broca_core::ended_scope_clock::{EndedScopeClock, END_WAIT_MS};
 use broca_core::payer_observation::PayerFailure;
 use broca_core::Clock;
 use broca_protocol::SessionScope;
@@ -17,7 +18,7 @@ use crate::Writer;
 #[path = "payer_wait/tests.rs"]
 mod tests;
 
-const WINDOW: Duration = Duration::from_secs(60);
+const WINDOW: Duration = Duration::from_millis(END_WAIT_MS);
 const QUESTION: Duration = Duration::from_secs(1);
 
 pub enum Outcome {
@@ -30,6 +31,7 @@ pub struct Wait<'a> {
     clock: Option<&'a Clock>,
     stop: [Option<&'a CancellationToken>; 3],
     ends: Option<Deadline<'a>>,
+    ended: EndedScopeClock<Deadline<'a>>,
     delay: Duration,
 }
 
@@ -39,6 +41,7 @@ impl<'a> Wait<'a> {
             clock,
             stop,
             ends: None,
+            ended: EndedScopeClock::default(),
             delay: Duration::from_secs(1),
         }
     }
@@ -57,13 +60,16 @@ impl<'a> Wait<'a> {
                 if !retry {
                     return Ok(Outcome::Refused(PayerFailure::Pending));
                 }
-                let limit = self.ends.get_or_insert_with(|| Deadline::new(self.clock));
+                let limit = match self.ended.since() {
+                    Some(limit) => limit,
+                    None => self.ends.get_or_insert_with(|| Deadline::new(self.clock)),
+                };
                 tokio::select! {
                     biased;
                     () = stopped(self.stop) => return Ok(Outcome::Interrupted),
                     () = limit.wait(self.delay) => {}
                 }
-                if limit.left().is_zero() {
+                if self.ended.since().is_none() && limit.left().is_zero() {
                     return Ok(Outcome::Refused(PayerFailure::Pending));
                 }
                 self.delay = (self.delay * 2).min(Duration::from_secs(15));
@@ -84,10 +90,14 @@ impl<'a> Wait<'a> {
                     Some(source?.observe(scope, deadline).await)
                 }) => result.ok().flatten(),
             };
+            let readiness = observation
+                .as_ref()
+                .and_then(|answer| answer.owner_readiness());
             // Stop can abandon an observation, but it must not drop a synchronized decision.
             match decide_payer(writer, scope, observation).await? {
                 PayerDecision::Linked(permit) => {
                     self.ends = None;
+                    self.ended.observe(None, || Deadline::new(self.clock));
                     self.delay = Duration::from_secs(1);
                     return Ok(Outcome::Matched(Box::new(permit)));
                 }
@@ -95,9 +105,26 @@ impl<'a> Wait<'a> {
                     return Ok(Outcome::Refused(PayerFailure::Changed));
                 }
                 PayerDecision::ParentEnded | PayerDecision::ScopeEnded => {
-                    return Ok(Outcome::Refused(PayerFailure::Ended));
+                    let already_ended = self.ended.since().is_some();
+                    if let Some(ended) = self.ended.observe(readiness, || Deadline::new(self.clock))
+                    {
+                        if !retry || ended.left().is_zero() {
+                            return Ok(Outcome::Refused(PayerFailure::Ended));
+                        }
+                        self.ends = None;
+                        if !already_ended {
+                            self.delay = Duration::from_secs(1);
+                        }
+                    }
+                    after_pending = true;
                 }
-                _ => after_pending = true,
+                _ => {
+                    if self.ended.since().is_some() {
+                        self.ended.observe(None, || Deadline::new(self.clock));
+                        self.delay = Duration::from_secs(1);
+                    }
+                    after_pending = true;
+                }
             }
         }
     }
@@ -135,7 +162,7 @@ impl<'a> Deadline<'a> {
         Self {
             real: Instant::now() + WINDOW,
             clock,
-            ends_ms: clock.map_or(0, |clock| clock.now_ms().saturating_add(60_000)),
+            ends_ms: clock.map_or(0, |clock| clock.now_ms().saturating_add(END_WAIT_MS)),
         }
     }
 

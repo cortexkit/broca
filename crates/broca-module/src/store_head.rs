@@ -42,9 +42,10 @@ use tokio::sync::OnceCell;
 mod cut_in_part;
 mod fallback;
 pub(crate) mod folder_claim;
-#[cfg(test)]
 pub(crate) mod folder_observation;
+pub(crate) mod owner_folder;
 mod sealed_formats;
+pub(crate) mod terminal_error;
 mod waiting_send;
 
 /// Where a head's `input` comes from. Only the serving module can quote the catalog, so the
@@ -309,6 +310,65 @@ pub(crate) struct Kept<'a> {
     pub walks: Option<(&'a crate::store_status::KeptWalks, &'a str)>,
 }
 
+/// A finished run is immutable at this history version, so the open actor can prepare this once
+/// rather than making each head poll read the run again.
+pub(crate) async fn keep_terminal_dispatch<B: SessionBackend>(
+    session: &Session<B>,
+    run_id: &str,
+    heads: &KeptHeads,
+) {
+    let _ = terminal_for_head(session, run_id, Some(heads), true).await;
+}
+
+async fn terminal_for_head<B: SessionBackend>(
+    session: &Session<B>,
+    run_id: &str,
+    heads: Option<&KeptHeads>,
+    allow_ledger_read: bool,
+) -> terminal_error::TerminalError {
+    if let Some(run) = crate::store_read::latest_undelivered(&session.operations)
+        .filter(|run| run.run_id == run_id)
+    {
+        return terminal_error::project(&run.error, Default::default(), true);
+    }
+    let Some(error) = session
+        .operations
+        .run
+        .as_ref()
+        .filter(|run| run.run_id == run_id && run.finished == Some(RunFinishReason::Error))
+        .and_then(|run| run.end_error.as_ref())
+    else {
+        return Default::default();
+    };
+    let dispatch = if let Some(heads) = heads {
+        let cell = heads.terminal_cell(
+            &session.address().0,
+            TerminalKey {
+                incarnation: session.head().incarnation.0,
+                history_version: session.operations.history_version,
+                run_id: run_id.to_owned(),
+            },
+        );
+        if allow_ledger_read || session.kept_run_start(run_id).is_some() {
+            cell.get_or_try_init(|| {
+                terminal_error::dispatch_for_head(session, run_id, allow_ledger_read)
+            })
+            .await
+            .copied()
+            .unwrap_or_default()
+        } else {
+            // A live head poll can use a previously prepared summary, but never reads a prefix
+            // that the writer has sealed just to determine whether anything ran.
+            cell.get().copied().unwrap_or_default()
+        }
+    } else {
+        terminal_error::dispatch_for_head(session, run_id, allow_ledger_read)
+            .await
+            .unwrap_or_default()
+    };
+    terminal_error::project(error, dispatch, false)
+}
+
 pub(crate) async fn build_with_retry<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
@@ -453,6 +513,15 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
             .and_then(|pause| pause.get("resume_not_before_ms"))
             .and_then(serde_json::Value::as_u64),
     });
+    if let Some((error, last)) = reply
+        .last_run_error
+        .as_mut()
+        .zip(reply.last_run_state.as_ref())
+    {
+        let terminal = terminal_for_head(session, &last.run_id, kept.heads, !live).await;
+        error.spend_limit = terminal.spend_limit;
+        error.nothing_ran = terminal.nothing_ran;
+    }
     reply.last_run_reply_method = last_run_reply_method(
         &reply,
         latest,
@@ -683,15 +752,26 @@ pub(crate) async fn serve_head(
         Some(handle) => Some(Box::pin(after_start(handle)).await?),
         None => ordinary_head(registry, store, key).await?,
     };
+    Ok(render_head(registry, store, key, principal, scope, built).await)
+}
+
+async fn render_head(
+    registry: &crate::registry::LineageRegistry,
+    store: &crate::store_open::StoreRuntime,
+    key: &BindIdentity,
+    principal: Option<&BindPrincipal>,
+    scope: &SendScope,
+    built: Option<StoreHead>,
+) -> broca_wire::HeadResponse {
     let Some(mut built) = built else {
-        return Ok(broca_wire::HeadResponse::default());
+        return broca_wire::HeadResponse::default();
     };
     let addr = broca_core::session_addr(key);
     built.read_cut(store, &addr).await;
     // Finding the first message still in the model's view can open an earlier part.
     // Read formats second so that part's head need not be opened twice.
     built.read_formats(store, &addr).await;
-    Ok(finish_head(registry, store, key, built, principal, scope).await)
+    finish_head(registry, store, key, built, principal, scope).await
 }
 
 async fn ordinary_head(
@@ -859,10 +939,23 @@ struct KeptHeadsInner {
 struct KeptHead {
     closed: Option<(broca_session_store::session::Position, Box<StoreHead>)>,
     cut: Option<(CutKey, Arc<OnceCell<HeadCut>>)>,
+    terminal: Option<Box<KeptTerminal>>,
     /// The formats of the chat's earlier parts, for the session of that incarnation.
     formats: Option<([u8; 16], Arc<OnceCell<Formats>>)>,
     /// When it was last kept or read, its key in `order`.
     used: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct TerminalKey {
+    incarnation: [u8; 16],
+    history_version: u64,
+    run_id: String,
+}
+
+struct KeptTerminal {
+    key: TerminalKey,
+    dispatch: Arc<OnceCell<terminal_error::Dispatch>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -891,6 +984,7 @@ impl KeptHeadsInner {
                     closed: None,
                     cut: None,
                     formats: None,
+                    terminal: None,
                     used,
                 },
             );
@@ -916,6 +1010,24 @@ impl KeptHeads {
         }
         let cell = Arc::new(OnceCell::new());
         *slot = Some((key, Arc::clone(&cell)));
+        cell
+    }
+
+    fn terminal_cell(
+        &self,
+        addr: &str,
+        key: TerminalKey,
+    ) -> Arc<OnceCell<terminal_error::Dispatch>> {
+        let mut kept = self.lock();
+        let slot = &mut kept.touch(addr).terminal;
+        if let Some(cached) = slot.as_deref().filter(|cached| cached.key == key) {
+            return Arc::clone(&cached.dispatch);
+        }
+        let cell = Arc::new(OnceCell::new());
+        *slot = Some(Box::new(KeptTerminal {
+            key,
+            dispatch: Arc::clone(&cell),
+        }));
         cell
     }
 
@@ -1021,6 +1133,14 @@ impl KeptHeads {
                 add(
                     "formats",
                     std::mem::size_of_val(cell.as_ref()) + cell.get().map_or(0, serde_heap_bytes),
+                );
+            }
+            if let Some(terminal) = &entry.terminal {
+                add(
+                    "terminal_dispatch",
+                    std::mem::size_of_val(terminal.as_ref())
+                        + terminal.key.run_id.heap_bytes()
+                        + std::mem::size_of_val(terminal.dispatch.as_ref()),
                 );
             }
         }

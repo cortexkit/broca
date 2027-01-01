@@ -1546,6 +1546,7 @@ never `""`. Usage export facts do not carry it.
 
 `session.send.delivery` is OPTIONAL: `"queue"` (the default; absent means this), `"steer"` or
 `"interrupt"`. It decides what the message does when a run is already active on the session.
+Runners that advertise `selected_turn` also accept `"selected_turn"`.
 Any other value is refused as `invalid_params` naming `context_management`. The mode is part of the send's
 identity: the same `send_id` with another mode is refused `send_id_reuse` naming `delivery`.
 This holds from the moment the first send is queued: a message that still waits can't also join a
@@ -1571,6 +1572,14 @@ send's record for the moment, the repeat is refused with class `transient` and w
   reply is `pending`. A paused run is ended the same way. With no run active it is a plain send. A
   crash at any point neither loses the message nor runs it twice; an unfinished interrupted run is
   sealed `interrupted` on restart.
+- `selected_turn`: send again under a fresh `send_id`, with `replaces: {send_id}` naming a
+  message the runner can prove was not delivered by this sender in this session. A finished
+  run's error is not proof. Supply the selected provider, model and variant, and the logical
+  `service_tier` (omitted means Standard). The choice must match both at acceptance and before
+  the turn starts. A mismatch at acceptance writes nothing; a mismatch before start ends the
+  pending send as `not_delivered` with reason `selection_changed`. The send waits for its own
+  turn, cannot be promoted, and never falls back to another model. An identical repeat returns
+  the current receipt, even if the choice has since changed.
 
 What happens to a tool call that is running when the message arrives:
 
@@ -2002,6 +2011,19 @@ Idle `session.send` returns `{state:"active", run_id}` only after the run's `Run
 synced. Model and auth resolution happen before `RunStart`, so a resolution failure is a
 typed `session.send` error, not a ghost run. A failure after `RunStart` is a short terminal
 run answerable via `run.status`, with its error recorded.
+
+When `role.describe` declares `on_spend_limit`, `session.send` accepts the optional
+`on_spend_limit: "wait" | "refuse"`. Omission means `wait`, which keeps the normal spending
+approval behavior. `null` and other values are `invalid_params`. The choice belongs to the
+run started by the send, survives restart, and must match on a repeated `send_id`. A steer
+that joins another run does not change that run's policy.
+
+A run with `refuse` does not pause for spending approval. It asks for no card where the
+spending service supports that request. A limit known before the send is accepted returns
+`spend_limit_reached` with its spending detail and writes no send. A waiting send that has
+not reached the chat ends `not_delivered`; once its words reach the chat, only its run ends.
+Completed tool results stay in the chat. The run error reports `nothing_ran: true` when no
+model request left the runner. This policy does not change provider account limits.
 
 ### 10.1 A vanished project root refuses WRITES and still serves READS
 
@@ -2927,6 +2949,21 @@ applying it does not by itself make that run a prefix rebuild: the run keeps the
 session's tool definitions and its prompt cache. Where a waiting refresh may
 apply between two steps of a run, one that changes the word may too.
 
+### One reminder to answer the person
+
+Broca declares the Model Runner's `answer_check` capability. A plan may carry
+`answer_check: {tool, text}` to name the answering tool and the reminder to
+send to the model. A malformed rule is refused as `invalid_params` with
+`detail.field: "plan.answer_check"`.
+
+When the model ends the turn on its own, rather than a cancellation or a limit
+ending it, the rule in the applied plan can add one step to the same run. It
+does so only if the latest message from a person in that turn has not been
+answered: the model must have seen that message in the request for a reply
+that successfully called the named tool. If the tool is unavailable, the run
+cannot take another step, or the reminder cannot be sent, the original reply
+stands. Omitting the rule leaves the turn unchanged.
+
 ### How the reply reached the person
 
 When `role.describe` declares `reply_method`, a plan may name `reply_method: "say"`
@@ -3145,6 +3182,19 @@ close. A spending-limit owner must
 declare `budget-card-wait/v1` to receive the withdrawal. A run that already continued does not
 withdraw its old card. If the service cannot be reached, or Broca restarts before asking, the card
 expires on its own; Broca does not save a withdrawal to send later.
+
+When linked-chat billing is enabled, Model Runner names the linked chat's own `run_id` on
+model step questions to a Tracker that declares `budget-run-approval/v1`. It still asks with
+`card: "never"`: the linked chat cannot open an approval card or use the parent's run approval.
+A zero-estimate question requires `budget-run-approval-placement/v1` as well. A repeated step
+question keeps the terms originally saved for it, including whether it named the run. Only the
+final hold release for an ended run can carry `ended_run_id`.
+
+A linked chat does not start paid work while its parent is pending or ended. An ended parent
+uses the run's ordinary 60-second ended-scope wait: only continuous service answers from a
+synced or unconfigured owner count. A pending answer is not evidence that the scope ended.
+That wait respects stop, drain, and the send's own expiry. If the service attests a live scope
+again, Broca compares the payer with the chat's saved binding before resuming the waiter's work.
 
 ## 17b. The metering lane: direct read-only storage
 

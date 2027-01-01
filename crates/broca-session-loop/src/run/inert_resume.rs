@@ -9,12 +9,14 @@ pub(super) async fn end_marked<W: Writer, P: Provider, T: ToolPlane>(
     parts: &dyn Parts,
     seams: &Seams<'_, P, T>,
 ) -> Option<Result<Finished, LoopError>> {
-    let run = writer
-        .operations()
-        .run
-        .as_ref()
-        .filter(|run| run.is_marked())?;
-    if crate::inert::dispatch(writer.operations()).blocks_resume(seams.cancel.is_cancelled()) {
+    let run = writer.operations().run.as_ref().filter(|run| {
+        crate::inert::held_run(run)
+            || (run.is_marked() && run.pending_prepaid_admission_id().is_some())
+    })?;
+    if super::paid::enabled(run, seams) && run.cancel.is_none() && !seams.cancel.is_cancelled() {
+        return None;
+    }
+    if run.cancel.is_none() && !seams.cancel.is_cancelled() {
         return Some(Err(LoopError::Held));
     }
     let admission = match frozen_admission(run, parts) {

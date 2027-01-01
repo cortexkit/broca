@@ -459,7 +459,15 @@ async fn seven_observations_submit_only_first_and_renewal_and_lock_survives_relo
     assert_eq!(session.next_seq(), original_next_seq);
 
     assert_eq!(original_hold, HOLD);
-    assert!(log.scope_future(client.release(RUN, original_hold)).await);
+    assert!(
+        log.scope_future(
+            client.release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN,
+                &original_hold
+            ))
+        )
+        .await
+    );
     owner.await.unwrap();
     let expected = ["first", "renewal"].map(|id| {
         let mut request = VerdictRequest::new(id, Kind::Model, 0);
@@ -607,7 +615,13 @@ async fn priced_unpriced_and_paused_payloads_replace_only_billing_fields() {
             assert!(params.get("billed_to_parent").is_none());
         }
         assert_eq!(sent, [zero, extension, serialized_verdict(unpriced)]);
-        assert!(client.release(RUN, HOLD.into()).await);
+        assert!(
+            client
+                .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                    RUN, HOLD
+                ))
+                .await
+        );
         owner.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -685,7 +699,13 @@ async fn missing_unpriced_capability_reuses_one_decision_for_one_priced_request(
         input.agent_id = Some(AGENT.into());
         input.project_id = Some(PROJECT.into());
         assert_eq!(exchanges_on_socket(&exchanges), [serialized_verdict(input)]);
-        assert!(client.release(RUN, HOLD.into()).await);
+        assert!(
+            client
+                .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                    RUN, HOLD
+                ))
+                .await
+        );
         owner.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -752,7 +772,13 @@ async fn ordinary_scope_cache_does_not_authorize_a_checked_question_after_timeou
     );
     assert!(session.operations.owner.billing_binding().is_none());
     assert_eq!(describes.count(), 3);
-    assert!(client.release(RUN, HOLD.into()).await);
+    assert!(
+        client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     owner.await.unwrap();
     let mut expected = ["ordinary-live", "ordinary-cached"]
         .map(|id| {
@@ -823,7 +849,13 @@ async fn describe_that_uses_most_of_its_half_still_leaves_time_to_submit() {
         exchanges_on_socket(&exchanges),
         [serialized_verdict(expected)]
     );
-    assert!(client.release(RUN, HOLD.into()).await);
+    assert!(
+        client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     owner.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -913,7 +945,13 @@ async fn wrong_session_components_and_lapsed_permits_never_reach_the_socket() {
         }
     );
     assert_eq!(describes.count(), 4);
-    assert!(client.release(RUN, HOLD.into()).await);
+    assert!(
+        client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     owner.await.unwrap();
     assert_eq!(exchanges_on_socket(&exchanges), [release()]);
     std::fs::remove_dir_all(root).unwrap();
@@ -960,7 +998,13 @@ async fn failed_binding_write_cannot_send_a_checked_question() {
         }
     );
     assert_eq!(describes.count(), 1);
-    assert!(client.release(RUN, HOLD.into()).await);
+    assert!(
+        client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     owner.await.unwrap();
     assert_eq!(exchanges_on_socket(&exchanges), [release()]);
     std::fs::remove_dir_all(root).unwrap();
@@ -978,8 +1022,8 @@ impl BudgetOwner for OrdinaryOnly {
         None
     }
 
-    async fn release(&self, run_id: &str, hold_id: String) -> bool {
-        self.0.release(run_id, hold_id).await
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        self.0.release(release).await
     }
 
     async fn verdict(
@@ -1080,7 +1124,13 @@ async fn ordinary_only_budget_implementation_cannot_fall_back_to_an_ordinary_cal
         }
     );
     assert_eq!(describes.count(), 2);
-    assert!(client.release(RUN, HOLD.into()).await);
+    assert!(
+        client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     owner.await.unwrap();
     assert_eq!(exchanges_on_socket(&exchanges), [release()]);
     std::fs::remove_dir_all(root).unwrap();

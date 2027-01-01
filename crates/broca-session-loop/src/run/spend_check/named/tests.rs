@@ -76,6 +76,7 @@ async fn run_approval_recovery_does_not_treat_a_refreeze_after_step_start_as_the
         run_id: run_id.clone(),
         ts_ms: None,
         auth_selection,
+        replaces: None,
     });
     let start = Record::StepStart(StepStart {
         run_id: run_id.clone(),

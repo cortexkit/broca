@@ -15,18 +15,10 @@ fn control(root: &Path) -> PathBuf {
     root.join("answer-check-fixtures")
 }
 
-pub(super) fn configure(
-    subject: &BrocaSubject,
-    root: &Path,
-    config: &mut Value,
-) -> Result<(), HarnessError> {
-    let env = &mut config["modules"]["broca"]["env"];
-    env["BROCA_TEST_ANSWER_CHECK"] = json!(if subject.answer_check { "1" } else { "0" });
-    if subject.answer_check {
-        let control = control(root);
-        std::fs::create_dir_all(&control).map_err(fixture_io)?;
-        env["BROCA_TEST_ANSWER_CHECK_CUTS"] = json!(control);
-    }
+pub(super) fn configure(root: &Path, config: &mut Value) -> Result<(), HarnessError> {
+    let control = control(root);
+    std::fs::create_dir_all(&control).map_err(fixture_io)?;
+    config["modules"]["broca"]["env"]["BROCA_TEST_ANSWER_CHECK_CUTS"] = json!(control);
     Ok(())
 }
 
@@ -34,17 +26,12 @@ fn fixture_io(error: std::io::Error) -> HarnessError {
     HarnessError::new(format!("answer check fixture control: {error}"))
 }
 
-pub(super) fn declare_points(
-    subject: &BrocaSubject,
-    mut points: Vec<PointDeclaration>,
-) -> Vec<PointDeclaration> {
-    if subject.answer_check {
-        points.extend(CUTS.map(|point| PointDeclaration {
-            point: KillPoint::new(point),
-            mechanisms: vec![KillMechanism::ProcessSignal],
-            note: "Hold the run loop at the synced boundary, read the log from disk, then kill the real process.".into(),
-        }));
-    }
+pub(super) fn declare_points(mut points: Vec<PointDeclaration>) -> Vec<PointDeclaration> {
+    points.extend(CUTS.map(|point| PointDeclaration {
+        point: KillPoint::new(point),
+        mechanisms: vec![KillMechanism::ProcessSignal],
+        note: "Hold the run loop at the synced boundary, read the log from disk, then kill the real process.".into(),
+    }));
     points
 }
 
@@ -54,9 +41,6 @@ impl BrocaSubject {
         session: &str,
         arguments: &Value,
     ) -> Result<bool, HarnessError> {
-        if !self.answer_check {
-            return Ok(false);
-        }
         let root = self
             .shared
             .session_roots
@@ -111,19 +95,26 @@ impl BrocaSubject {
 }
 
 const UNDECLARED_CASE: &str = "answer_check_undeclared_plan_refused";
+const UNDECLARED_REASON: &str =
+    "the subject declares every one of answer_check, so none is left to refuse";
 
 #[test]
-#[cfg(feature = "test-clock")]
-fn answer_check_cases_pass_with_the_switch_on() {
-    run_answer_check_cases(true);
+fn answer_check_cases_pass() {
+    run_cases(false);
 }
 
 #[test]
-fn answer_check_cases_are_inapplicable_with_the_switch_off() {
-    run_answer_check_cases(false);
+#[ignore = "the spending-decline fixture does not yet complete a declined card on the real service"]
+fn spend_declined_cases_pass() {
+    run_cases(true);
 }
 
-fn run_answer_check_cases(enabled: bool) {
+fn run_cases(spend_declined: bool) {
+    let suite = if spend_declined {
+        "spending decline"
+    } else {
+        "answer check"
+    };
     for (name, env) in [
         ("ck-subc", "SUBC_CORE_BIN"),
         ("fake-aft-stub", "FAKE_AFT_STUB_BIN"),
@@ -134,7 +125,7 @@ fn run_answer_check_cases(enabled: bool) {
                 !require_subc(),
                 "required conformance fixture is missing: {binary:?}"
             );
-            eprintln!("SKIP answer check conformance: {binary:?} is missing");
+            eprintln!("SKIP {suite} conformance: {binary:?} is missing");
             return;
         }
     }
@@ -148,30 +139,39 @@ fn run_answer_check_cases(enabled: bool) {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(check_cases(enabled));
+                .block_on(run_selected_cases(spend_declined));
         })
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn check_cases(enabled: bool) {
-    let scratch = broca_test_support::scratch_root()
-        .join(format!("answer-check-{}-{enabled}", std::process::id()));
+async fn run_selected_cases(spend_declined: bool) {
+    const DECLINED_CASES: [&str; 4] = [
+        "spend_declined_first_step",
+        "spend_declined_mid_run",
+        "spend_declined_next_send",
+        "spend_declined_receipt",
+    ];
+    let scratch = broca_test_support::scratch_root().join(format!(
+        "answer-check-{}-{spend_declined}",
+        std::process::id()
+    ));
     broca_test_support::remove_rig_dir(&scratch);
     let mut subject = BrocaSubject::new(&scratch).await;
-    subject.answer_check = enabled;
-    #[cfg(feature = "test-clock")]
-    if enabled {
-        attach_notice_bus(&mut subject, &scratch).await;
-    }
+    subject.test_spend_declined = spend_declined;
+    attach_notice_bus(&mut subject, &scratch).await;
     let work_dir = scratch.join("suite");
     std::fs::create_dir_all(&work_dir).unwrap();
     let shared = subject.shared.clone();
     let mut progress = cortexkit_role_llm_runner_conformance::progress::stderr_lines();
     let options = SuiteOptions::new()
         .only(move |name| {
-            name.starts_with("answer_check_") && (!enabled || name != UNDECLARED_CASE)
+            if spend_declined {
+                DECLINED_CASES.contains(&name)
+            } else {
+                name.starts_with("answer_check_")
+            }
         })
         .with_progress(move |event| {
             shared.case_evidence.lock().unwrap().progress(event);
@@ -179,26 +179,60 @@ async fn check_cases(enabled: bool) {
         });
     let report = Box::pin(run_suite_with(&subject, &work_dir, options))
         .await
-        .expect("the answer check suite set up");
+        .expect("the focused suite set up");
     println!("{}", report.render());
-    assert_eq!(report.cases.len(), if enabled { 18 } else { 19 });
-    let unexpected: Vec<_> = report
-        .cases
-        .iter()
-        .filter(|case| {
-            if enabled || case.case == UNDECLARED_CASE {
-                case.outcome != CaseOutcome::Passed
-            } else {
-                !matches!(case.outcome, CaseOutcome::Inapplicable { .. })
+    let outcomes = if spend_declined {
+        DECLINED_CASES.iter().try_for_each(|name| {
+            match report.cases.iter().find(|case| case.case == *name) {
+                Some(case) if case.outcome == CaseOutcome::Passed => Ok(()),
+                Some(case) => Err(format!("{name}: {:?}", case.outcome)),
+                None => Err(format!("the suite has no case {name}")),
             }
         })
-        .collect();
-    if !unexpected.is_empty() {
+    } else {
+        check_cases(&report.cases, false)
+    };
+    if let Err(error) = outcomes {
         eprintln!("{}", subject.failure_evidence().await);
-        panic!("unexpected answer check case outcomes: {unexpected:#?}");
+        panic!("{error}");
     }
     drop(subject);
     broca_test_support::remove_rig_dir(&scratch);
+}
+
+pub(super) fn check_cases(
+    cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
+    no_crash_kills: bool,
+) -> Result<(), String> {
+    let answer_cases = cases
+        .iter()
+        .filter(|case| case.case.starts_with("answer_check_"));
+    let mut mismatches = Vec::new();
+    if answer_cases.clone().count() != 19 {
+        mismatches.push("expected 18 answer check cases and one undeclared-plan case".into());
+    }
+    for spec in cortexkit_role_llm_runner_conformance::CASES
+        .iter()
+        .filter(|spec| spec.name.starts_with("answer_check_"))
+    {
+        let Some(case) = answer_cases.clone().find(|case| case.case == spec.name) else {
+            mismatches.push(format!("the suite has no case {}", spec.name));
+            continue;
+        };
+        let expected = if case.case == UNDECLARED_CASE {
+            matches!(&case.outcome, CaseOutcome::Inapplicable { reason } if reason == UNDECLARED_REASON)
+        } else {
+            case.outcome == CaseOutcome::Passed || disabled_kill_case(case, no_crash_kills)
+        };
+        if !expected {
+            mismatches.push(format!("{}: {:?}", case.case, case.outcome));
+        }
+    }
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(mismatches.join("\n"))
+    }
 }
 
 fn check_boundary(point: &str, records: &[Record]) -> Result<(), HarnessError> {
@@ -352,9 +386,6 @@ impl BrocaSubject {
             ModuleManifest, ProviderRole,
         };
 
-        if !self.answer_check || !routed_accounts::spending_fixture(session) {
-            return Ok(false);
-        }
         let state_root = self
             .shared
             .session_roots
@@ -367,32 +398,35 @@ impl BrocaSubject {
             .parent()
             .unwrap()
             .join("runtime/subc-connection.json");
-        let manifest = ModuleManifest::builder("conformance-spending", env!("CARGO_PKG_VERSION"))
-            .capabilities(Some(CapabilityDeclarations {
-                provides: [
-                    budget::CONTRACT,
-                    budget::BUDGET_UNPRICED_CAPABILITY,
-                    budget::BUDGET_UNPRICED_EXTEND_CAPABILITY,
-                ]
-                .map(str::to_owned)
+        let manifest = ModuleManifest::builder(
+            routed_accounts::SPENDING_FIXTURE_OWNER,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .capabilities(Some(CapabilityDeclarations {
+            provides: [
+                budget::CONTRACT,
+                budget::BUDGET_UNPRICED_CAPABILITY,
+                budget::BUDGET_UNPRICED_EXTEND_CAPABILITY,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            requires: vec![],
+            must_never_reach: vec![],
+        }))
+        .provides(vec![ProviderRole::ManagementSurface {
+            operations: ["budget.verdict", "budget.release", "budget.withdraw"]
+                .map(|name| ManagementOperation {
+                    name: name.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                })
                 .to_vec(),
-                requires: vec![],
-                must_never_reach: vec![],
-            }))
-            .provides(vec![ProviderRole::ManagementSurface {
-                operations: ["budget.verdict", "budget.release", "budget.withdraw"]
-                    .map(|name| ManagementOperation {
-                        name: name.into(),
-                        kind: ManagementOperationKind::Mutate,
-                        description: None,
-                    })
-                    .to_vec(),
-                config_schema: json!({}),
-                observability: vec![],
-                identity_scope: vec![],
-                concurrency: Concurrency::ModuleManaged,
-            }])
-            .build();
+            config_schema: json!({}),
+            observability: vec![],
+            identity_scope: vec![],
+            concurrency: Concurrency::ModuleManaged,
+        }])
+        .build();
         let (_, serve) =
             subc_client_rs::serve_with_handle(&connection, manifest, SpendingOwner(peer))
                 .await

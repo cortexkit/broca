@@ -1,6 +1,5 @@
 use super::*;
-use crate::held_slots::{HeldIntake, HeldIntakeDecision, HELD_UNTIL_RESTART};
-use crate::late_results_store::Disposition;
+use crate::held_slots::{HeldIntake, HeldIntakeDecision};
 use broca_session_store::{
     backend::SessionAddr,
     record::{HarnessHeldResult, Record},
@@ -117,55 +116,59 @@ async fn deliver(
 }
 
 #[tokio::test]
-async fn marked_late_results_pin_only_the_marked_call_on_the_provider_feed() {
+async fn marked_late_results_resume_the_marked_run_without_pinning_the_provider_feed() {
     use crate::store_actor::tests::{read_step, text_step};
     let side = Side::new(
         true,
         Cipher::None,
-        vec![read_step("m1"), text_step("m2", "done")],
+        vec![
+            read_step("m1"),
+            text_step("m2", "done"),
+            text_step("m3", "done"),
+        ],
     )
     .await;
     side.send().await;
     side.idle().await;
     let marked = seed_marked(&side, false).await;
-    let before = history(&side, &marked.bind).await.len();
-    assert!(matches!(deliver(&side, &marked).await, Err(reason) if reason == HELD_UNTIL_RESTART));
-
     let rig = Intake::new(&side).await;
     rig.store
         .register_group(std::slice::from_ref(&marked))
         .await
         .unwrap();
-    let (held, ordinary) = {
-        let mut entries = rig.feed.entries.lock().unwrap();
-        entries[0].call_key.clone_from(&marked.call_key);
-        (
-            entries[0].intake_key("tools"),
-            entries[1].intake_key("tools"),
-        )
-    };
+    rig.feed.entries.lock().unwrap()[0]
+        .call_key
+        .clone_from(&marked.call_key);
     for _ in 0..2 {
         tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, rig.tick())
             .await
             .unwrap();
-        assert_eq!(rig.acks(), 0, "the provider cannot drop the pinned entry");
-        assert_eq!(rig.store.receipt(&held).unwrap(), None);
-        assert_eq!(
-            rig.store.receipt(&ordinary).unwrap(),
-            Some(Disposition::Delivered)
-        );
-        assert_eq!(rig.stuck(), 0, "the held entry is not a failed delivery");
+        assert_eq!(rig.stuck(), 0);
     }
-    let still_offered = rig.feed.pull("tools", None, None).await.unwrap();
-    assert!(still_offered
-        .entries
-        .iter()
-        .any(|entry| entry.intake_key("tools") == held));
+    assert!(rig.acks() > 0, "the provider can retire both feed entries");
     side.idle().await;
     assert_eq!(side.result().await["state"], "completed");
-    assert_eq!(side.executor.provider.inner.calls().len(), 2);
+    broca_test_support::wait_until("the marked run ends after its held result", || async {
+        let status = side
+            .registry
+            .run_status(&marked.bind, RunId("r1".into()))
+            .await
+            .unwrap();
+        (serde_json::to_value(status).unwrap()["state"] == "completed")
+            .then_some(())
+            .ok_or_else(|| "the run is not complete".to_owned())
+    })
+    .await;
+    assert_eq!(side.executor.provider.inner.calls().len(), 3);
     assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
-    assert_eq!(history(&side, &marked.bind).await.len(), before);
+    assert_eq!(
+        history(&side, &marked.bind)
+            .await
+            .iter()
+            .filter(|(_, record)| matches!(record, Record::RunEnd(_)))
+            .count(),
+        1
+    );
     assert!(side.registry.stop_and_seal().await);
 }
 

@@ -8,7 +8,7 @@ use cortexkit_role_compaction::part::{Delivered, PartBody};
 use cortexkit_role_compaction::read::{entry_digest, Entry, Role};
 use serde_json::Value;
 
-use crate::conversion::{decode_page, encode_page, same, Row};
+use crate::conversion::{decode_page, encode_page, preserve_cleaned_reply, same, Row};
 use crate::leave_out::{leave_out, pair_notices, tells_of, KnownCalls};
 use crate::normalize::unsupported;
 use crate::own_row::{
@@ -78,6 +78,13 @@ pub struct Converted {
     /// The highest `§N§` number given up to and including the last row: the next page's
     /// [`Options::tag_before`].
     pub tag_through: u64,
+}
+
+impl Converted {
+    /// Keep a package's already-cleaned reply text when the destination exposes these rows.
+    pub fn preserve_cleaned_replies(&mut self) {
+        self.rows.iter_mut().for_each(preserve_cleaned_reply);
+    }
 }
 
 /// Where the messages of a page went. With this, [`restore_source`] gives them back as they were.

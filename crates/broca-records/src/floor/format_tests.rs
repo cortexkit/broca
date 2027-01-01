@@ -53,13 +53,14 @@ fn format_numbers_never_change() {
             "record-fields/v34",
             "restore-sends/v1",
             "record-fields/v39",
+            "record-fields/v40",
         ],
         "A name's place in FORMAT_FEATURES is its format number, and floors on people's \
          computers already hold these numbers. Never insert, move or remove a name. Add a new one \
          at the end of FORMAT_FEATURES and of this list, and raise `formats.sessions` in \
          release-manifest.json to the new length."
     );
-    assert_eq!(SESSIONS_FORMAT, 45);
+    assert_eq!(SESSIONS_FORMAT, 46);
 }
 
 #[test]
@@ -157,11 +158,12 @@ fn step_spend_question_is_readable_without_raising_the_write_floor() {
 
 #[test]
 fn replaced_history_is_readable_without_raising_the_default_floor() {
-    assert_eq!(SESSIONS_FORMAT, 45);
+    assert_eq!(SESSIONS_FORMAT, 46);
     assert!(KNOWN_FEATURES.ends_with(&[
         "record-fields/v33",
         "record-fields/v34",
-        "record-fields/v39"
+        "record-fields/v39",
+        "record-fields/v40",
     ]));
     assert!(session_formats_read().contains(&"record-fields/v33"));
     assert!(session_formats_read().contains(&"record-fields/v34"));
@@ -180,6 +182,25 @@ fn replaced_history_is_readable_without_raising_the_default_floor() {
     raise_floor(&floor, &[OPENING_AGENT_ID_FEATURE]).unwrap();
     assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":43}}\n");
     assert!(read_floor(&floor).unwrap().contains("record-fields/v34"));
+}
+
+#[test]
+fn key_search_is_readable_without_raising_the_default_floor() {
+    assert!(session_formats_read().contains(&KEY_SEARCH_FEATURE));
+    let floor = scratch("format-key-search").join(FEATURE_FLOOR_FILENAME);
+    raise_floor(&floor, WRITTEN_RECORD_FIELDS_FEATURES).unwrap();
+    assert!(!read_floor(&floor).unwrap().contains(KEY_SEARCH_FEATURE));
+    let previous: Vec<_> = placement_features()
+        .filter(|name| *name != KEY_SEARCH_FEATURE)
+        .collect();
+    raise_floor(&floor, &[KEY_SEARCH_FEATURE]).unwrap();
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":46}}\n");
+    let missing: Vec<_> = read_floor(&floor)
+        .unwrap()
+        .into_iter()
+        .filter(|name| !previous.contains(&name.as_str()))
+        .collect();
+    assert_eq!(missing, [KEY_SEARCH_FEATURE]);
 }
 
 #[test]

@@ -19,7 +19,7 @@ use super::super::tests::{
 use super::*;
 
 mod commands;
-mod endings;
+pub(super) mod endings;
 mod interrupts;
 mod mixed;
 mod queue_changes;
@@ -156,123 +156,6 @@ fn assert_no_automatic_end(records: &[(u64, Record)], id: &str) {
     );
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Obstacle {
-    Expired,
-    VaultWait,
-    RefusedList,
-    UnreadableStart,
-    UnpreparableStart,
-    NoIdleStart,
-}
-
-struct RefusedList(Arc<AtomicUsize>);
-
-#[async_trait::async_trait]
-impl crate::executor::SendListCheck for RefusedList {
-    fn permitted_for(&self) -> Option<Duration> {
-        None
-    }
-
-    fn list_id(&self) -> Option<String> {
-        None
-    }
-
-    async fn may_admit(&self, _: Duration) -> Result<(), broca_core::RunError> {
-        Err(broca_core::RunError::Config(
-            "the synthetic list was refused".into(),
-        ))
-    }
-}
-
-#[async_trait::async_trait]
-impl RunExecutor for RefusedList {
-    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Some(Arc::new(Self(self.0.clone())))
-    }
-
-    async fn execute_on_store(
-        &self,
-        _: StoreRunJob,
-        _: mpsc::Sender<broca_core::OutputEvent>,
-    ) -> StoreRunEnd {
-        panic!("a run was started despite the refused model list");
-    }
-}
-
-#[tokio::test]
-async fn marked_queue_survives_each_drain_and_freeze_obstacle() {
-    for cipher in CIPHERS {
-        for obstacle in [
-            Obstacle::Expired,
-            Obstacle::VaultWait,
-            Obstacle::RefusedList,
-            Obstacle::UnreadableStart,
-            Obstacle::UnpreparableStart,
-            Obstacle::NoIdleStart,
-        ] {
-            for freeze in [false, true] {
-                let (rig, mut actor) = Rig::new(cipher).await;
-                let order = match obstacle {
-                    Obstacle::Expired => Some(json!({"modes":["idle_start"], "expires_at_ms": 1})),
-                    Obstacle::NoIdleStart => Some(json!({"modes":["tool_result"]})),
-                    _ => None,
-                };
-                let mut records = queued(&mut actor, MARKED, true, order);
-                let Some(Record::QueuedSend(send)) = records.last_mut() else {
-                    unreachable!()
-                };
-                match obstacle {
-                    Obstacle::VaultWait => records.push(vault_wait(MARKED)),
-                    Obstacle::UnreadableStart => send.request = None,
-                    Obstacle::UnpreparableStart => {
-                        send.receipt = Some(json!({"session_class":"not-a-storage-class"}).into());
-                    }
-                    _ => {}
-                }
-                records.extend(queued(&mut actor, "sub-behind", false, None));
-                append(&mut actor, &records).await;
-                let mut actor = rig.reopen(actor).await;
-                let checks = Arc::new(AtomicUsize::new(0));
-                if matches!(obstacle, Obstacle::RefusedList) {
-                    actor.executor = Arc::new(RefusedList(checks.clone()));
-                }
-                let starts_behind = matches!(obstacle, Obstacle::NoIdleStart);
-                assert!(actor.vault_wait_deadline().is_none(), "{obstacle:?}");
-                if freeze {
-                    let request = FreezeRequest::new("move-one", "freeze-one");
-                    let frozen = actor.freeze_for_move(request.clone()).await.unwrap();
-                    assert!(!frozen.idle, "{obstacle:?}");
-                    assert_eq!(actor.run.is_some(), starts_behind, "{obstacle:?}");
-                    actor.run_to_end().await;
-                    assert_eq!(
-                        actor.freeze_for_move(request).await.unwrap().idle,
-                        starts_behind,
-                        "{obstacle:?}"
-                    );
-                } else {
-                    actor.recover().await;
-                    assert_eq!(actor.run.is_some(), starts_behind, "{obstacle:?}");
-                    actor.run_to_end().await;
-                }
-                assert_eq!(checks.load(Ordering::SeqCst), 0);
-                assert_eq!(rig.calls(), usize::from(starts_behind));
-                assert_eq!(
-                    queue_ids(&actor),
-                    if starts_behind {
-                        vec![MARKED]
-                    } else {
-                        vec![MARKED, "sub-behind"]
-                    }
-                );
-                assert_no_automatic_end(&actor.session.open_log_records().await.unwrap(), MARKED);
-                actor.session.close().await.unwrap();
-            }
-        }
-    }
-}
-
 async fn live(
     actor: &mut StoreActor<impl SessionBackend + Send + Sync + 'static>,
     id: &str,
@@ -345,7 +228,7 @@ fn assert_pending(outcome: SendOutcome, id: &str) {
 }
 
 #[tokio::test]
-async fn marked_queue_preserves_order_on_open_and_for_live_sends_until_retracted() {
+async fn marked_queue_starts_once_in_acceptance_order_on_reopen() {
     for cipher in CIPHERS {
         let (rig, mut actor) = Rig::new(cipher).await;
         let mut records = queued(&mut actor, "sub-ahead", false, None);
@@ -355,40 +238,31 @@ async fn marked_queue_preserves_order_on_open_and_for_live_sends_until_retracted
         let mut actor = rig.reopen(actor).await;
         actor.recover().await;
         actor.run_to_end().await;
-        assert_eq!(rig.calls(), 1);
-        assert_eq!(queue_ids(&actor), [MARKED, "sub-behind"]);
-
-        assert_pending(
-            live(&mut actor, "live", Delivery::Queue, None).await,
-            "live",
-        );
-        assert_eq!(rig.calls(), 1);
-        assert_pending(
-            live(&mut actor, "interrupt", Delivery::Interrupt, None).await,
-            "interrupt",
-        );
-        actor.run_to_end().await;
-        assert_eq!(rig.calls(), 2);
-        assert_eq!(
-            actor.session.operations().run.as_ref().unwrap().run_id,
-            "interrupt"
-        );
-        assert_eq!(queue_ids(&actor), [MARKED, "sub-behind", "sub-live"]);
+        assert_eq!(rig.calls(), 3);
+        assert!(queue_ids(&actor).is_empty());
 
         let mut actor = rig.reopen(actor).await;
         actor.recover().await;
-        assert_eq!(rig.calls(), 2);
-        assert_no_automatic_end(&actor.session.open_log_records().await.unwrap(), MARKED);
-        assert_eq!(
-            actor.retract(SubmissionId(MARKED.into())).await,
-            RetractOutcome::Retracted
-        );
         actor.run_to_end().await;
-        assert_eq!(rig.calls(), 4);
+        assert_eq!(rig.calls(), 3);
         assert!(queue_ids(&actor).is_empty());
+        let records = actor.session.open_log_records().await.unwrap();
+        let starts: Vec<_> = records
+            .iter()
+            .filter_map(|(_, record)| match record {
+                Record::RunStart(start) => {
+                    Some((start.submission_id.as_deref(), start.refuse_spend_limit))
+                }
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            actor.retract(SubmissionId(MARKED.into())).await,
-            RetractOutcome::NotPending
+            starts,
+            [
+                (Some("sub-ahead"), None),
+                (Some(MARKED), Some(true)),
+                (Some("sub-behind"), None)
+            ]
         );
         actor.session.close().await.unwrap();
     }
@@ -407,9 +281,8 @@ async fn marked_queue_releases_the_next_starter_when_replaced_after_reopen() {
         records.extend(queued(&mut actor, "sub-behind", false, None));
         append(&mut actor, &records).await;
         let mut actor = rig.reopen(actor).await;
-        actor.recover().await;
         assert_eq!(rig.calls(), 0);
-        // The replacement cannot start a run; it's the removal of the held send that releases the drain.
+        // The replacement cannot start a run; removing the waiting send releases the drain.
         let replacement = json!({"modes":["tool_result"], "dedupe_key":"replace-me"});
         assert_pending(
             live(
@@ -441,7 +314,12 @@ async fn marked_queue_does_not_hold_back_ordinary_expiry_or_vault_wait() {
             false,
             Some(json!({"modes":["idle_start"], "expires_at_ms": 1})),
         );
-        records.extend(queued(&mut actor, MARKED, true, None));
+        records.extend(queued(
+            &mut actor,
+            MARKED,
+            true,
+            Some(json!({"modes":["tool_result"]})),
+        ));
         records.extend(queued(
             &mut actor,
             "sub-expired-behind",
@@ -475,7 +353,7 @@ async fn marked_queue_does_not_hold_back_ordinary_expiry_or_vault_wait() {
 }
 
 #[tokio::test]
-async fn marked_queue_survives_automatic_retraction_in_a_released_session() {
+async fn marked_queue_is_retracted_in_a_released_session() {
     for cipher in CIPHERS {
         let (rig, mut actor) = Rig::new(cipher).await;
         let order = json!({"modes":["tool_result"]});
@@ -490,12 +368,19 @@ async fn marked_queue_survives_automatic_retraction_in_a_released_session() {
         let mut actor = rig.reopen(actor).await;
         actor.recover().await;
         assert_eq!(rig.calls(), 0);
-        assert_eq!(queue_ids(&actor), [MARKED]);
+        assert!(queue_ids(&actor).is_empty());
         let records = actor.session.open_log_records().await.unwrap();
-        assert!(records.iter().any(|(_, record)| matches!(record,
-            Record::Retraction(end) if end.submission_id == "sub-ordinary"
-        )));
-        assert_no_automatic_end(&records, MARKED);
+        for id in [MARKED, "sub-ordinary"] {
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|(_, record)| matches!(record,
+                        Record::Retraction(end) if end.submission_id == id
+                    ))
+                    .count(),
+                1
+            );
+        }
         actor.session.close().await.unwrap();
     }
 }
@@ -514,7 +399,7 @@ fn promotion(id: &str) -> Record {
 }
 
 #[tokio::test]
-async fn marked_queue_skips_ordered_and_promoted_sends_at_real_boundaries() {
+async fn marked_queue_delivers_ordered_and_promoted_sends_at_real_boundaries() {
     for cipher in CIPHERS {
         let (rig, mut actor) = Rig::new(cipher).await;
         let mut records = queued(&mut actor, "sub-first", false, None);
@@ -535,10 +420,7 @@ async fn marked_queue_skips_ordered_and_promoted_sends_at_real_boundaries() {
         actor.recover().await;
         actor.run_to_end().await;
         assert_eq!(rig.calls(), 1);
-        assert_eq!(
-            queue_ids(&actor),
-            ["sub-marked-promoted", "sub-marked-ordered"]
-        );
+        assert!(queue_ids(&actor).is_empty());
         let records = actor.session.open_log_records().await.unwrap();
         let delivered: Vec<_> = records
             .iter()
@@ -551,10 +433,13 @@ async fn marked_queue_skips_ordered_and_promoted_sends_at_real_boundaries() {
             .collect();
         assert_eq!(
             delivered,
-            [("first", "sub-promoted"), ("first", "sub-ordered")]
+            [
+                ("first", "sub-marked-promoted"),
+                ("first", "sub-promoted"),
+                ("first", "sub-marked-ordered"),
+                ("first", "sub-ordered"),
+            ]
         );
-        assert_no_automatic_end(&records, "sub-marked-promoted");
-        assert_no_automatic_end(&records, "sub-marked-ordered");
         actor.session.close().await.unwrap();
     }
 }
@@ -594,11 +479,14 @@ async fn recorded_start(
 #[tokio::test]
 async fn marked_queue_parks_a_live_steer_to_a_restart_paused_run() {
     for cipher in CIPHERS {
-        let (rig, mut actor, start) = marked_start(cipher).await;
+        let (rig, mut actor, mut start) = ordinary_start(cipher).await;
+        endings::paid_start(&mut start);
         append(
             &mut actor,
             &[
                 Record::RunStart(start),
+                endings::step_start(),
+                endings::refusal(),
                 Record::Pause(Pause {
                     run_id: "original".into(),
                     reason: PauseReason::Restart,

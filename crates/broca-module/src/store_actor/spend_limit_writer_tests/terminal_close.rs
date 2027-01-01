@@ -1061,6 +1061,42 @@ async fn spending_placement_changed_leaves_the_previous_card_and_hold_alone() {
     }
 }
 
+/// A no answers the card, so the turn that ends with it leaves no card to close.
+#[tokio::test]
+async fn a_declined_card_is_answered_and_owes_no_closing() {
+    for restart in [false, true] {
+        let mut fixture = Fixture::new("declined-card", Lane::Continuation, pending()).await;
+        let mut cards = Cards::install(&fixture, true).await;
+        fixture.start().await;
+        if restart {
+            fixture = fixture.reopen().await;
+        }
+        let mut declined = serde_json::to_value(limit(21)).unwrap();
+        declined["reason"] = json!("declined");
+        let mut end = end();
+        end.reason = RunFinishReason::Error;
+        end.interrupt_reason = None;
+        end.error = Some(
+            json!({
+                "provider_code": "spend_limit_reached",
+                "class": "permanent",
+                "message": "The cost was declined.",
+                "detail": {"limit": declined},
+            })
+            .into(),
+        );
+        *fixture.executor.terminal_script.lock().unwrap() = Some(Script {
+            mode: StoreRunMode::RecheckSpendLimit,
+            records: vec![Record::RunEnd(end)],
+        });
+        fixture.tick(RESET).await;
+        let run = fixture.actor.session.operations().run.as_ref().unwrap();
+        assert_eq!(run.finished, Some(RunFinishReason::Error));
+        assert_eq!(hooks(&fixture), 0, "restarted: {restart}");
+        cards.check_empty().await;
+    }
+}
+
 #[tokio::test]
 async fn spending_actor_account_limit_fallback_owes_only_the_pause_written_by_the_wake() {
     for writes_spend in [false, true] {

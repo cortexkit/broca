@@ -23,6 +23,7 @@ const ADMISSION: &str = "example-budget-run:0123456789abcdef";
 const PRICE: u64 = 44;
 const FALLBACK: &str = "example-budget-run:step-1:fallback-2";
 const HOLD_CAPS: &[&str] = &[BUDGET_RUN_ESTIMATE_CAPABILITY];
+
 const UNPRICED_CAPS: &[&str] = &[
     BUDGET_UNPRICED_CAPABILITY,
     BUDGET_UNPRICED_EXTEND_CAPABILITY,
@@ -341,7 +342,14 @@ async fn linked_socket_callback_reports_only_the_actual_fallback_submission() {
             true,
         )],
     );
-    assert!(socket.client.release(RUN, HOLD.into()).await);
+    assert!(
+        socket
+            .client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     socket.finish(true).await;
 }
 
@@ -402,7 +410,14 @@ async fn linked_socket_undeclared_fields_do_not_become_a_payer_and_ordinary_call
     socket.requests(1, 1, &[serialized_verdict(attributed)]);
     assert_eq!(session.next_seq(), seq);
     assert!(session.operations.owner.billing_binding().is_none());
-    assert!(socket.client.release(RUN, HOLD.into()).await);
+    assert!(
+        socket
+            .client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     socket.finish(true).await;
 }
 
@@ -464,7 +479,14 @@ async fn linked_socket_missing_billing_declaration_is_not_a_payer_change() {
     socket.requests(1, 1, &[fallback_request()]);
     assert_eq!(session.next_seq(), seq);
     assert_eq!(session.operations.owner.billing_binding(), Some(&binding));
-    assert!(socket.client.release(RUN, HOLD.into()).await);
+    assert!(
+        socket
+            .client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     socket.finish(true).await;
 }
 

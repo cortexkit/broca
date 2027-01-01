@@ -26,7 +26,12 @@ impl From<Rig> for Unclaimed {
 
 impl Unclaimed {
     fn retire(&self) -> Result<RetirementGuard<'_>, RetirementError> {
-        RetirementGuard::retire(Some(&self.kernel.store), &self.path, &self.identity.bind)
+        RetirementGuard::retire(
+            Some(&self.kernel.store),
+            &self.path,
+            &self.identity.bind,
+            false,
+        )
     }
 
     fn slot(&self) -> Option<(u64, Option<bool>)> {
@@ -69,7 +74,7 @@ async fn absent_row_ticket_excludes_retirement_until_the_shared_claim_is_free() 
     let rig = Unclaimed::from(rig);
     assert!(matches!(rig.retire(), Err(RetirementError::Temporary)));
 
-    let standalone = RetirementGuard::retire(None, &rig.path, &rig.identity.bind).unwrap();
+    let standalone = RetirementGuard::retire(None, &rig.path, &rig.identity.bind, false).unwrap();
     standalone.invalidate();
     assert!(matches!(rig.retire(), Err(RetirementError::Temporary)));
     drop(ticket);
@@ -80,6 +85,7 @@ async fn absent_row_ticket_excludes_retirement_until_the_shared_claim_is_free() 
         Err(Refusal::Retry)
     ));
     let alias = Kernel {
+        write_floor: None,
         store_path: rig
             .path
             .parent()
@@ -103,7 +109,7 @@ async fn absent_row_ticket_excludes_retirement_until_the_shared_claim_is_free() 
 async fn standalone_guard_does_not_claim_or_modify_a_present_row() {
     let (rig, _) = seeded().await;
     let before = rig.read();
-    let standalone = RetirementGuard::retire(None, &rig.path, &rig.identity.bind).unwrap();
+    let standalone = RetirementGuard::retire(None, &rig.path, &rig.identity.bind, false).unwrap();
     assert!(rig.kernel.claim(rig.identity.clone()).await.is_ok());
     standalone.invalidate();
     assert_eq!(rig.read(), before);
@@ -388,9 +394,13 @@ async fn abort_during_each_lifetime_write_keeps_the_claim_and_leaves_the_worker_
             async move {
                 assert!(matches!(rig.retire(), Err(RetirementError::Temporary)));
                 // This shares the guard's store connection, which is not yet locked for its write.
-                let other =
-                    RetirementGuard::retire(Some(&rig.kernel.store), &rig.path, &unrelated.bind)
-                        .unwrap();
+                let other = RetirementGuard::retire(
+                    Some(&rig.kernel.store),
+                    &rig.path,
+                    &unrelated.bind,
+                    false,
+                )
+                .unwrap();
                 other.invalidate();
             }
         });

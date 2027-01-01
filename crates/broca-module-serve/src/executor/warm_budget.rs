@@ -101,6 +101,12 @@ pub(super) async fn reserve(
     })
 }
 
+pub(super) fn mark_sent(reservation: Option<&Reservation>) {
+    if let Some(reservation) = reservation {
+        reservation.mark_model_sent();
+    }
+}
+
 #[test]
 fn a_responses_refresh_budgets_for_a_miss_and_its_output() {
     let mut prices = broca_provider::spec::CostSchedule {

@@ -14,7 +14,11 @@ fn only<'a>(mut entries: impl Iterator<Item = &'a CatalogEntry>) -> Option<&'a C
 }
 
 impl Client {
-    pub(super) async fn submit_linked_release(&self, hold: &str, issuer: &str, run: &str) -> bool {
+    pub(super) async fn submit_linked_release(&self, hold: HoldRelease<'_>) -> bool {
+        let Some(issuer) = hold.issuer else {
+            return false;
+        };
+        let ended = hold.mode == ReleaseMode::LinkedRun { ended: true };
         let sent = AtomicBool::new(false);
         let release = async {
             let owner = self
@@ -25,10 +29,8 @@ impl Client {
                 .budget_route(issuer, owner.instance.as_deref())
                 .await
                 .ok()?;
-            let mut request = ReleaseRequest::new(hold);
-            if owner.approves_runs {
-                request = request.with_ended_run_id(run);
-            }
+            let names_end = ended && owner.approves_runs;
+            let request = release_request(hold, names_end, owner.releases_unused);
             let body = encode_call(wire::RELEASE, request).ok()?;
             let _ = self
                 .conn
@@ -77,6 +79,7 @@ impl Client {
             extends_unpriced: declares(wire::BUDGET_UNPRICED_EXTEND_CAPABILITY),
             reports_limits: declares(wire::LIMITS_KNOWN_CAPABILITY),
             approves_runs: declares(wire::BUDGET_RUN_APPROVAL_CAPABILITY),
+            releases_unused: declares(wire::BUDGET_RELEASE_UNUSED_CAPABILITY),
             approves_at_placement: declares(wire::BUDGET_RUN_APPROVAL_PLACEMENT_CAPABILITY),
         })
     }
@@ -160,6 +163,7 @@ impl Client {
             bound: self.bound,
             issuer: owner.issuer.clone(),
             call: call.map(|(late, _)| late),
+            unused: owner.releases_unused && guard.dispatch == ModelDispatch::NothingSent,
         };
         let first = if let Some(ExactPayer {
             permit,
@@ -290,6 +294,7 @@ struct PendingReply<F: Future<Output = TransportReply> + Send + 'static> {
     bound: Duration,
     issuer: String,
     call: Option<LateCallHolds>,
+    unused: bool,
 }
 
 impl<F: Future<Output = TransportReply> + Send + 'static> PendingReply<F> {
@@ -308,6 +313,7 @@ impl<F: Future<Output = TransportReply> + Send + 'static> PendingReply<F> {
         let bound = self.bound;
         let issuer = self.issuer.clone();
         let call = self.call.take();
+        let unused = self.unused;
         runtime.spawn(async move {
             if let Ok(Ok(Ok(bytes))) = tokio::time::timeout(Duration::from_secs(10), reply).await {
                 if let Ok(wire::Verdict::Allow {
@@ -315,14 +321,17 @@ impl<F: Future<Output = TransportReply> + Send + 'static> PendingReply<F> {
                     ..
                 }) = decode_verdict_reply(&bytes)
                 {
-                    if known_hold.as_ref() != Some(&hold)
-                        && match call {
-                            Some(call) => call.should_return(issuer, hold.clone()).await,
-                            None => true,
-                        }
-                    {
-                        super::recheck::return_hold(&conn, route, hold, bound).await;
+                    if known_hold.as_ref() == Some(&hold) {
+                        return;
                     }
+                    let unused = match call {
+                        Some(call) => match call.returning(issuer, hold.clone()).await {
+                            Some(dispatch) => unused && dispatch == ModelDispatch::NothingSent,
+                            None => return,
+                        },
+                        None => unused,
+                    };
+                    super::recheck::return_hold(&conn, route, hold, bound, unused).await;
                 }
             }
         });

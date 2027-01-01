@@ -128,6 +128,52 @@ fn late_warm_billing_stops_at_the_newest_bill_or_restore() {
 }
 
 #[test]
+fn a_refresh_can_name_its_original_payer_without_relabelling_old_records() {
+    use broca_core::billing::compute_segments_for_run;
+    use serde_json::json;
+    let history = stored("log");
+    let mut records: Vec<_> = (1u64..).zip(history.records).collect();
+    let parts = MemoryParts {
+        parts: history.parts,
+    };
+    for (_, row) in &mut records {
+        if let Record::RunStart(start) = row {
+            start.auth_selection =
+                Some(json!({"credential_id": "current", "account_ref": "later"}));
+        }
+    }
+    let project = |records: &[(u64, Record)]| {
+        let rows = billing_records(records, "r1", &bind(), &parts).unwrap();
+        compute_segments_for_run(&rows, &broca_protocol::RunId("r1".into()), "source")
+    };
+    let mut expected = project(&records);
+    assert_eq!(expected.iter().filter(|row| row.warm).count(), 2);
+    let changed = expected.iter_mut().rfind(|row| row.warm).unwrap();
+    assert_eq!(changed.auth_selection.as_deref(), Some("current"));
+    changed.auth_selection = Some("original".into());
+    changed.account_ref = None;
+    changed.resolved_credential_id = Some("original-key".into());
+    changed.account_decision = Some("routed".into());
+    changed.vault_request = Some(
+        serde_json::from_value(json!({"min_ttl_ms": 600000, "force_refresh": false})).unwrap(),
+    );
+    let seq = changed.segment_ordinal;
+    let (_, Record::Warmed(warm)) = records.iter_mut().find(|(n, _)| *n == seq).unwrap() else {
+        panic!("expected a refresh")
+    };
+    let mut billing = warm
+        .billing
+        .as_ref()
+        .map_or_else(|| json!({}), |value| value.parse());
+    billing["source_payer"] = json!({
+        "credential_id": "original", "account_ref": null, "resolved_credential_id": "original-key",
+        "account_decision": "routed", "vault_request": {"min_ttl_ms": 600000, "force_refresh": false}
+    });
+    warm.billing = Some(billing.into());
+    assert_eq!(project(&records), expected);
+}
+
+#[test]
 fn stored_cache_write_lifetimes_reach_the_shared_billing_builder() {
     block_on(async {
         let converted = stored("cache-write-split");
@@ -296,6 +342,40 @@ fn an_unended_run_is_fed_the_start_that_closes_it() {
     });
 }
 
+/// A turn that ends before its first request, as after a no on its spending card, names no usage.
+/// It is billed as a run that sent nothing, so that it isn't owed for ever. An end that names none
+/// although a step ended is still refused.
+#[test]
+fn a_run_that_ended_before_any_step_is_billed_without_a_total() {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let (session, parts) = session(&backend).await;
+        let mut records = session.records_from(1).await.unwrap();
+        for (_, record) in &mut records {
+            if let Record::RunEnd(end) = record {
+                end.usage = None;
+            }
+        }
+        let error = billing_records(&records, "r1", &bind(), &parts).unwrap_err();
+        assert!(error.contains("records no usage"), "{error}");
+
+        records.retain(|(_, record)| match record {
+            Record::RunStart(start) => start.run_id == "r1",
+            Record::RunEnd(end) => end.run_id == "r1",
+            _ => false,
+        });
+        let billed = billing_records(&records, "r1", &bind(), &parts).unwrap();
+        assert_eq!(kinds(&billed), ["run_started r1", "run_finished"]);
+        let segments = broca_core::billing::compute_segments_for_run(
+            &billed,
+            &broca_protocol::RunId("r1".into()),
+            "this-computer",
+        );
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].usage, broca_protocol::Usage::default());
+    });
+}
+
 /// The history of [`session`] had a power cut damaged it while `r1` was in its second step: the
 /// repair ended the run without a total, and what `lost` names is gone.
 async fn repaired(
@@ -374,6 +454,46 @@ fn a_run_a_repair_ended_is_billed_for_what_was_measured() {
             let steps: Vec<u64> = evidence.iter().map(|attempt| attempt.step_id).collect();
             assert!(steps.is_sorted(), "{name}: {steps:?}");
         }
+    });
+}
+
+#[test]
+fn a_repaired_attempt_does_not_inherit_the_frozen_credit_estimate() {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let (mut records, parts) = repaired(&backend, |_| false).await;
+        for (_, record) in &mut records {
+            if let Record::RunStart(start) = record {
+                if start.run_id == "r1" {
+                    start.auth_selection = Some(serde_json::json!({
+                        "credential_id": "synthetic-credential",
+                        "account_decision": {"path": "routed", "paid_credits": true},
+                    }));
+                }
+            }
+        }
+        let billed = billing_records(&records, "r1", &bind(), &parts).unwrap();
+        let evidence = super::attempt_evidence(&records, "r1");
+        let facts = broca_core::billing::attempt::compute_attempt_facts(
+            &billed,
+            &broca_protocol::RunId("r1".into()),
+            &evidence,
+            "synthetic-source",
+        );
+        let recovered = facts
+            .attempts
+            .iter()
+            .find(|attempt| attempt.step_id == 2)
+            .unwrap();
+        assert_eq!(recovered.outcome, "unknown");
+        assert_eq!(
+            recovered.auth_selection.as_deref(),
+            Some("synthetic-credential")
+        );
+        assert_eq!(recovered.usage_by_model, None);
+        let payload = serde_json::to_value(recovered).unwrap();
+        assert!(payload.get("paid_credits").is_none());
+        assert!(payload.get("provider_paid_credits").is_none());
     });
 }
 
@@ -633,6 +753,7 @@ fn refreeze_for_billing(account: &str, at: u64, admission: Option<&str>) -> Reco
         });
     }
     Record::AuthRefrozen(AuthRefrozen {
+        replaces: None,
         run_id: MARKED_RUN.into(),
         ts_ms: Some(at),
         auth_selection,

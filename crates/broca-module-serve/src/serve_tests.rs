@@ -1465,7 +1465,7 @@ async fn a_source_less_run_result_uses_the_generic_frame_limit_error() {
         auth_selection: None,
         directives: None,
         context_ceiling: None,
-        usage: Default::default(),
+        usage: Some(Default::default()),
         detail: None,
         run_id: "run".into(),
         state: "active".into(),
@@ -1708,6 +1708,7 @@ async fn ended_ordered_send_retries_are_successful_terminal_replies() {
                 outcome,
                 reason: None,
                 cause: None,
+                detail: None,
             },
         )
         .await
@@ -1810,7 +1811,7 @@ async fn compaction_preset_is_required_before_provider_fetch_or_actor_open() {
         &session,
         &serde_json::json!({"plan":plan}),
         &plan,
-        None,
+        (None, None),
         None,
         |_, _| Ok(()),
     )

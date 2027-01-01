@@ -120,7 +120,7 @@ pub(super) async fn read_error_text(
     trace: &mut AttemptTrace,
     deadlines: &mut StepDeadlines,
     account_path: bool,
-) -> String {
+) -> ErrorReply {
     let chunks = futures::stream::unfold(resp, |resp| async move {
         resp.chunk().await.transpose().map(|chunk| {
             let chunk = chunk.map_err(|error| without_endpoint(error, account_path));
@@ -131,14 +131,37 @@ pub(super) async fn read_error_text(
         deadlines,
         collect_error_body_traced(chunks, MAX_HTTP_ERROR_BODY_READ_BYTES, trace)
     ) {
-        Some(Ok(text)) => text,
-        None => "<error body unreadable: provider stream idle: reading error body>".into(),
+        Some(Ok(reply)) => reply,
+        None => ErrorReply::inexact(
+            "<error body unreadable: provider stream idle: reading error body>".into(),
+        ),
         Some(Err(failure)) => {
             // HTTP headers remain authoritative when the diagnostic body is broken.
             // Preserve their classification and retry metadata instead of treating the
             // body-read problem as a network failure.
-            format!("<error body unreadable: {}>", failure.error.message)
+            ErrorReply::inexact(format!(
+                "<error body unreadable: {}>",
+                failure.error.message
+            ))
         }
+    }
+}
+
+pub(super) struct ErrorReply {
+    pub(super) text: String,
+    pub(super) exact: bool,
+}
+
+impl ErrorReply {
+    pub(super) fn from_bytes(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self { text, exact: true },
+            Err(error) => Self::inexact(String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        }
+    }
+
+    fn inexact(text: String) -> Self {
+        Self { text, exact: false }
     }
 }
 

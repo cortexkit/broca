@@ -45,26 +45,19 @@ async fn marked_ending_boot_sweep_records_the_cold_prediction() {
     let mut parts = runtime.parts_for(class, Cipher::None).clone();
     let mut seeded = Vec::new();
     for (name, at) in [
-        ("now", Some(CancelPoint::Now)),
-        ("boundary", Some(CancelPoint::StepBoundary)),
-        ("interrupt", None),
+        ("now", CancelPoint::Now),
+        ("boundary", CancelPoint::StepBoundary),
     ] {
         let (_, mut actor) = fixture(Cut::Paused(PauseReason::Restart)).await;
-        if let Some(at) = at {
-            append(
-                &mut actor,
-                &[Record::CancelRequest(CancelRequest {
-                    run_id: RUN.into(),
-                    at,
-                    reason: None,
-                })],
-            )
-            .await;
-        } else {
-            let marked = interrupts::interrupt(&mut actor, "marked", true);
-            let ordinary = interrupts::interrupt(&mut actor, "ordinary", false);
-            append(&mut actor, &[marked, ordinary]).await;
-        }
+        append(
+            &mut actor,
+            &[Record::CancelRequest(CancelRequest {
+                run_id: RUN.into(),
+                at,
+                reason: None,
+            })],
+        )
+        .await;
         let start = actor.unfinished_run().unwrap().start.as_ref().unwrap();
         for part in &start.setup {
             assert_eq!(
@@ -126,8 +119,8 @@ async fn marked_ending_boot_sweep_records_the_cold_prediction() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(sweep.recovered, 3, "{sweep:?}");
-    assert_eq!(sweep.opened_for.get("run_cancel"), Some(&3), "{sweep:?}");
+    assert_eq!(sweep.recovered, 2, "{sweep:?}");
+    assert_eq!(sweep.opened_for.get("run_cancel"), Some(&2), "{sweep:?}");
     assert!(sweep.failed.is_empty(), "{sweep:?}");
     registry.stop_and_seal().await;
     for (addr, triple) in seeded {

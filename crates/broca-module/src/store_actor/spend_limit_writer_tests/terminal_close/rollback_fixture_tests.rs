@@ -3,6 +3,9 @@ use broca_session_store::{backend::LocalBackend, keys::Cipher};
 
 const KEY: [u8; 32] = [7; 32];
 
+#[path = "rollback_fixture_tests/declined.rs"]
+mod declined;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "writes persistent chats for an older reader; set BROCA_ROLLBACK_OUT"]
 async fn write_spending_rollback_fixtures() {

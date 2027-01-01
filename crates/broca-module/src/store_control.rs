@@ -821,7 +821,12 @@ impl StoreControl {
             Record::RunEnd(end) => {
                 if let Some(error) = &end.error {
                     let raw = error.parse();
-                    let detail = broca_protocol::media_limits::terminal_detail(&raw);
+                    let detail =
+                        broca_protocol::media_limits::terminal_detail(&raw).or_else(|| {
+                            broca_protocol::SpendDeclined::limit_from_error(&raw)
+                                .cloned()
+                                .map(Box::new)
+                        });
                     let error: broca_protocol::ProviderError = serde_json::from_value(raw)
                         .map_err(|e| format!("a run end's error: {e}"))?;
                     units.plain(ControlUnit::Error {

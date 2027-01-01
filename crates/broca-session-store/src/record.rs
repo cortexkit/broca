@@ -61,6 +61,10 @@ pub use harness_move::{
     HarnessExported, HarnessFrozen, HarnessHeldResult, HarnessPackage, HarnessThawed,
     HookedHeldResult,
 };
+pub(crate) mod key_search;
+pub use key_search::{
+    AuthReplaced, KeySearch, KeySearchGrant, KeySearchLimit, KeySearchOutcome, KeySearchStage,
+};
 pub(crate) use model_change::ReplacedSettings;
 pub use model_change::{ModelChange, ModelChangePhase, RunSettings};
 pub use model_choice::{ModelFollow, ModelMoment, ModelTiming};
@@ -2274,6 +2278,9 @@ pub struct SpendLimitPause {
     pub question: SpendLimitQuestion,
 }
 
+mod spend_limit_disposition;
+pub use spend_limit_disposition::SpendLimitDisposition;
+
 impl SpendLimitPause {
     /// A newer runner can leave a cause list on disk. Readers must preserve it there,
     /// but the runner contract puts causes on the run, never inside its spending detail.
@@ -2760,6 +2767,9 @@ message! {
         2 opt ts_ms: u64,
         /// Owned by admission, as the run start's auth selection is.
         3 req auth_selection: serde_json::Value,
+        /// Previous admission evidence. It does not change the newly frozen selection.
+        #[serde(skip_serializing)]
+        4 opt replaces: Box<AuthReplaced>,
     }
 }
 
@@ -3090,7 +3100,8 @@ impl Record {
             Record::AccountWait(_)
             | Record::QueuedAdmission(_)
             | Record::QueuedSpendRetry(_)
-            | Record::StepSpendQuestion(_) => None,
+            | Record::StepSpendQuestion(_)
+            | Record::KeySearch(_) => None,
             _ => None,
         }
     }
@@ -3173,6 +3184,7 @@ records! {
         122 BillingBinding,
         123 StepSpendQuestion boxed,
         124 ModelChange boxed,
+        125 KeySearch boxed,
     }
 }
 

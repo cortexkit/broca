@@ -85,7 +85,7 @@ sha256:3ebefb6168d5c1a5a45c2ef70f644b56eeb7fda8b995a15a1d75ddb82a7c5984 (3097 by
 == record count
 7
 == records
-sha256:de8f1f9f55e6e9bb6745e5ff491892f713c5bb81ecf0a309093beb844c03be6e (3519 bytes)
+sha256:af64f6cdd5ca1a7c3b2a6c754979b6b7e26dbe0b24802c990e56783792ebaaae (3519 bytes)
 == tool calls
 []
 == run r1's spend facts
@@ -125,7 +125,7 @@ sha256:3ebefb6168d5c1a5a45c2ef70f644b56eeb7fda8b995a15a1d75ddb82a7c5984 (3097 by
 == record count
 7
 == records
-sha256:de8f1f9f55e6e9bb6745e5ff491892f713c5bb81ecf0a309093beb844c03be6e (3519 bytes)
+sha256:af64f6cdd5ca1a7c3b2a6c754979b6b7e26dbe0b24802c990e56783792ebaaae (3519 bytes)
 == tool calls
 []
 == run r1's spend facts

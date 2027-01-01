@@ -1,5 +1,6 @@
 use super::*;
 
+mod cancelled_reopen;
 mod marked_interrupt;
 mod projection;
 mod replaced_chat;

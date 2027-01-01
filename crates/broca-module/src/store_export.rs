@@ -155,24 +155,9 @@ impl<'a, B: SessionBackend> Export<'a, B> {
             }
         };
         check_range(self.session, &entries, following.as_ref())?;
-        // A neutral package carries the projected text but not the rule that produced it.
-        // Importing it as a native row could apply the original rule again and change that text.
-        for entry in &entries {
-            if let Some(rule) = entry
-                .state
-                .facts
-                .as_ref()
-                .and_then(|facts| facts.reply_cleaning)
-            {
-                return Err(ExportError::Project {
-                    ordinal: entry.ordinal,
-                    reason: format!(
-                        "reply_cleaning {} cannot be carried in a neutral export",
-                        rule.plan_version()
-                    ),
-                });
-            }
-        }
+        // The package carries projected text, not its cleaning rule. A neutral import can
+        // preserve the projection with rule 6, except where that rule itself would clean the
+        // text further (for example, a bare number newly exposed at the start of a reply).
         let last = entries.last().map_or(self.through, |entry| entry.ordinal);
 
         let mut facts = facts(self.session, self.parts, from, last).await?;

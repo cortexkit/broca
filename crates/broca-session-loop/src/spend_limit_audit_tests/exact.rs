@@ -58,6 +58,7 @@ impl BudgetOwner for Tracker {
             extends_unpriced: self.extends_unpriced,
             reports_limits: true,
             approves_runs: false,
+            releases_unused: false,
             approves_at_placement: false,
         })
     }
@@ -90,7 +91,7 @@ impl BudgetOwner for Tracker {
         panic!("the run should use the exact spending check")
     }
 
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: crate::spend_limit::HoldRelease<'_>) -> bool {
         true
     }
 }

@@ -14,7 +14,9 @@ use serde_json::{json, value::RawValue, Value};
 
 use super::credential::CredentialSource;
 use super::send_once::{Answer, Sender, FAILED};
-use super::{ClassifierProvider, ProviderReply, ReportedErrorUsage};
+use super::{
+    refusal_fields, ClassifierProvider, CredentialRefusalProof, ProviderReply, ReportedErrorUsage,
+};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const PROVIDER_ID: &str = "openai";
@@ -316,15 +318,78 @@ fn mapping_error(
         provider_code: None,
         may_have_spent,
         reported,
+        credential_refusal_proof: None,
     }
 }
 
-/// The error for a non-2xx answer. Its code is the shared OpenAI mapping (`cortexkit-model-batch`
-/// `RULES.md` §15): an account out of credit or over its billing limit is the permanent
+fn prepaid_credit_proof(
+    url: &url::Url,
+    status: u16,
+    body: &[u8],
+) -> Option<CredentialRefusalProof> {
+    if status != 429 || url.scheme() != "https" || url.host_str() != Some("api.openai.com") {
+        return None;
+    }
+
+    const EMPTY_FIELDS: &[&str] = &[
+        "param",
+        "usage",
+        "choices",
+        "output",
+        "content",
+        "tool_calls",
+        "answers",
+    ];
+    const PROOF_FIELDS: &[&str] = &[
+        "error",
+        "code",
+        "type",
+        "message",
+        "param",
+        "usage",
+        "choices",
+        "output",
+        "content",
+        "tool_calls",
+        "answers",
+    ];
+    let envelope = refusal_fields(std::str::from_utf8(body).ok()?, PROOF_FIELDS)?;
+    let error = refusal_fields(envelope.get("error")?.get(), PROOF_FIELDS)?;
+    let is_string = |value: &RawValue, expected: &str| {
+        serde_json::from_str::<String>(value.get()).is_ok_and(|text| text == expected)
+    };
+    if envelope.contains_key("code")
+        || envelope.contains_key("message")
+        || envelope
+            .get("type")
+            .is_some_and(|kind| !is_string(kind, "error"))
+        || error
+            .get("type")
+            .is_some_and(|kind| kind.get() != "null" && !is_string(kind, "insufficient_quota"))
+        || EMPTY_FIELDS.iter().any(|key| {
+            [envelope.get(*key), error.get(*key)]
+                .into_iter()
+                .flatten()
+                .any(|value| value.get() != "null")
+        })
+        || !is_string(error.get("code")?, "credit_balance_exhausted")
+    {
+        return None;
+    }
+    Some(CredentialRefusalProof::OpenAiPrepaidCredit)
+}
+
+/// The error for a response other than 200. Its code follows the shared OpenAI mapping
+/// (`cortexkit-model-batch` `RULES.md` §15): an account out of credit or over its billing limit is the permanent
 /// `account_not_entitled`, since it ends only when someone pays, and every other status maps as
 /// for any provider. Its class follows the code, except that a sign-in failure asks for
 /// authentication.
-fn http_error(status: u16, retry_after_ms: Option<u64>, body: &[u8]) -> ProviderReply {
+pub(crate) fn http_error(
+    url: &url::Url,
+    status: u16,
+    retry_after_ms: Option<u64>,
+    body: &[u8],
+) -> ProviderReply {
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let provider_code = value["error"]["code"].as_str().map(str::to_owned);
     let code = cortexkit_model_batch::status::openai_item_code(status, provider_code.as_deref())
@@ -348,6 +413,7 @@ fn http_error(status: u16, retry_after_ms: Option<u64>, body: &[u8]) -> Provider
         // model ran.
         may_have_spent: code == errors::PROVIDER_ERROR,
         reported: None,
+        credential_refusal_proof: prepaid_credit_proof(url, status, body),
     }
 }
 
@@ -453,7 +519,12 @@ impl ClassifierProvider for OpenAiDecisions {
                     ),
                 ),
             },
-            Ok(answer) => http_error(answer.status, answer.retry_after_ms, &answer.body),
+            Ok(answer) => http_error(
+                &self.endpoint,
+                answer.status,
+                answer.retry_after_ms,
+                &answer.body,
+            ),
         }
     }
 }

@@ -40,67 +40,62 @@ async fn reopen_checkpoint(mut session: Stored, backend: &'static MemoryBackend)
         .unwrap()
 }
 
-async fn check_starter(mut session: Stored, parts: SharedParts, held: bool, title: &str) {
+async fn check_starter(mut session: Stored, parts: SharedParts, refuse: bool) {
     let tools = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut runner = executor(vec![text_step("a1", "answer")], None);
     runner.tool_dispatches = Some(tools.clone());
     let runner = Arc::new(runner);
     let expected = session.operations().queue.clone();
-    let before = session.next_seq();
     assert_eq!(expected.len(), 1);
     assert_eq!(expected[0].submission_id, FRONT);
     assert_eq!(expected[0].send_id.as_deref(), Some("key-sub-front"));
-    assert_eq!(expected[0].refuse_spend_limit, None);
-    assert_eq!(session.operations().marked_send_count, 0);
+    assert_eq!(expected[0].refuse_spend_limit, refuse.then_some(true));
+    assert_eq!(session.operations().marked_send_count, usize::from(refuse));
     let mut actor = StoreActor::new(bind(), session, runner.clone(), Box::new(parts));
     let receipt = actor.queued(FRONT).await.unwrap().unwrap();
-    assert_eq!(queue::receipt_field(&receipt, "title"), Some(json!(title)));
-    assert_eq!(receipt.refuse_spend_limit, held.then_some(true));
+    assert_eq!(
+        queue::receipt_field(&receipt, "title"),
+        Some(json!(CURRENT))
+    );
+    assert_eq!(receipt.refuse_spend_limit, refuse.then_some(true));
     assert!(actor.reads_refusal_mode());
     actor.drain().await;
-    assert_eq!(actor.run.is_some(), !held);
+    assert!(actor.run.is_some());
     actor.run_to_end().await;
     session = actor.into_session();
     let calls = runner.provider.inner.calls();
     assert!(tools.lock().unwrap().is_empty());
-    if held {
-        assert_eq!(session.next_seq(), before);
-        assert_eq!(session.operations().queue, expected);
-        assert!(calls.is_empty());
-        assert!(runner.rebuild_points.lock().unwrap().is_empty());
-    } else {
-        assert!(session.operations().queue.is_empty());
-        let run = session.operations().run.as_ref().unwrap();
-        assert_eq!(
-            run.start.as_ref().unwrap().submission_id.as_deref(),
-            Some(FRONT)
-        );
-        assert_eq!(calls.len(), 1);
-        let input = serde_json::to_string(&calls[0].prompt).unwrap();
-        assert!(input.contains(CURRENT));
-        assert!(!input.contains(OLD));
-    }
+    assert!(session.operations().queue.is_empty());
+    let start = session
+        .operations()
+        .run
+        .as_ref()
+        .unwrap()
+        .start
+        .as_ref()
+        .unwrap();
+    assert_eq!(start.submission_id.as_deref(), Some(FRONT));
+    assert_eq!(start.refuse_spend_limit, refuse.then_some(true));
+    assert_eq!(calls.len(), 1);
+    let input = serde_json::to_string(&calls[0].prompt).unwrap();
+    assert!(input.contains(CURRENT));
+    assert!(!input.contains(OLD));
     session.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn refusal_order_starter_checks_the_original_of_the_current_occurrence() {
     for selected in [false, true] {
-        for held in [false, true] {
+        for refuse in [false, true] {
             let (mut session, backend, mut parts) = fresh().await;
             name_readers(&mut session, &mut parts, selected).await;
-            let first = send(&mut parts, FRONT, OLD, true);
+            let first = send(&mut parts, FRONT, OLD, !refuse);
             session.append(&[first], true).await.unwrap();
-            if held {
-                session.operations.queue[0].refuse_spend_limit = None;
-                session.operations.marked_send_count = 0;
-            } else {
-                let current = send(&mut parts, FRONT, CURRENT, false);
-                session
-                    .append(&[retract_record(FRONT), current], true)
-                    .await
-                    .unwrap();
-            }
+            let current = send(&mut parts, FRONT, CURRENT, refuse);
+            session
+                .append(&[retract_record(FRONT), current], true)
+                .await
+                .unwrap();
             let session = reopen_checkpoint(session, backend).await;
             assert_eq!(
                 session
@@ -110,13 +105,13 @@ async fn refusal_order_starter_checks_the_original_of_the_current_occurrence() {
                     .any(|feature| feature == broca_records::floor::SELECTED_TURN_FEATURE),
                 selected
             );
-            check_starter(session, parts, held, if held { OLD } else { CURRENT }).await;
+            check_starter(session, parts, refuse).await;
         }
     }
 }
 
 #[tokio::test]
-async fn refusal_order_duplicate_originals_hold_in_either_order() {
+async fn refusal_order_rejects_conflicting_originals_in_either_order() {
     for selected in [false, true] {
         for marked_first in [false, true] {
             let (mut session, backend, mut parts) = fresh().await;
@@ -175,12 +170,7 @@ async fn refusal_order_duplicate_originals_hold_in_either_order() {
                     (!marked_first).then_some(true)
                 ]
             );
-            let title = if marked_first {
-                "first original"
-            } else {
-                "second original"
-            };
-            check_starter(session, parts, true, title).await;
+            session.close().await.unwrap();
         }
     }
 }

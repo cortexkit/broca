@@ -152,6 +152,9 @@ async fn selected_turn_holds_stored_waits_and_later_commands_on_each_open() {
         .await
         .unwrap();
     session.operations.queue[2].spend_retry = Some(spend_retry("sub-spending"));
+    for pending in &mut session.operations.queue[..3] {
+        pending.selected_turn = None;
+    }
     session.seal(None, 3).await.unwrap();
     let expected = session.operations().queue.clone();
     assert!(expected[0].vault_wait().is_some());
@@ -498,16 +501,17 @@ async fn selected_turn_recorded_start_or_refusal_does_not_dispatch_on_open() {
 }
 
 #[tokio::test]
-async fn selected_turn_vault_deadlines_do_not_arm_for_held_entries() {
+async fn selected_turn_vault_deadlines_do_not_arm_when_the_original_disagrees() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     for marked in [false, true] {
         let (mut session, backend, mut parts) = fresh().await;
+        select_reader(&mut session, &mut parts).await;
         let first = 10;
         let deadline = first + cortexkit_role_llm_runner::send::CREDENTIAL_VAULT_WAIT_MS;
         session
             .append(
                 &[
-                    send_record(&mut parts, FRONT, "held vault wait", true),
+                    send_record(&mut parts, FRONT, "held vault wait", !marked),
                     vault_wait(FRONT, first),
                     Record::DeliveryOrdered(DeliveryOrdered {
                         submission_id: NEXT.into(),
@@ -577,6 +581,7 @@ async fn selected_turn_mailbox_wakes_for_the_ordinary_vault_wait_only() {
         let mut session = Session::create(backend, addr(), triple(), &deployment(), false)
             .await
             .unwrap();
+        select_reader(&mut session, &mut fixture.parts).await;
         let deadline = START + cortexkit_role_llm_runner::send::CREDENTIAL_VAULT_WAIT_MS;
         let follower_wait = START + 1_000;
         let follower_deadline = deadline + 1_000;
@@ -584,7 +589,7 @@ async fn selected_turn_mailbox_wakes_for_the_ordinary_vault_wait_only() {
         session
             .append(
                 &[
-                    send_record(&mut fixture.parts, FRONT, "held vault wait", true),
+                    send_record(&mut fixture.parts, FRONT, "held vault wait", !marked),
                     vault_wait(FRONT, START),
                     send_record(&mut fixture.parts, NEXT, "waiting follower", false),
                     vault_wait(NEXT, follower_wait),

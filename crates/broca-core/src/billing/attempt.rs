@@ -23,6 +23,7 @@ use std::collections::HashMap;
 
 use broca_protocol::{BindIdentity, RunId, Usage};
 use broca_records::record::{AttemptServiceTierEvidence, RunConfig};
+use broca_records::PaidCreditDetails;
 use cortexkit_role_llm_runner::service_tier::{check_applied, TierProblem};
 
 use super::input::{BillingEvent, BillingRecord};
@@ -67,6 +68,8 @@ pub struct AttemptEvidence {
     pub stopped_usage: Option<Usage>,
     /// Logical tiers and independent provider observations owned by this attempt, if recorded.
     pub service_tiers: Option<AttemptServiceTierEvidence>,
+    /// Both credit facts come from this attempt's record, never the run's selection at export.
+    pub credit_details: PaidCreditDetails,
 }
 
 /// Producer-side check before sending. Standard may be explicit in a frozen request, even
@@ -158,6 +161,12 @@ pub struct AttemptFact (legacy_overrides = false) {
     pub account_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_account_ref: Option<String>,
+    /// The choice used by this attempt, not the last choice of its run or sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub paid_credits: Option<super::PaidCredits>,
+    /// The provider's statement about this attempt takes precedence over the routing estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub provider_paid_credits: Option<bool>,
     charge_basis_group,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_ms: Option<u64>,
@@ -710,6 +719,8 @@ fn attempt_fact(
             .and_then(|selection| selection.resolved_credential_id.clone()),
         account_ref: selection.and_then(|selection| selection.account_ref.clone()),
         served_account_ref: attempt.served_account_ref.clone(),
+        paid_credits: attempt.credit_details.paid_credits,
+        provider_paid_credits: attempt.credit_details.provider_paid_credits,
         // The spending tracker values new usage, so new facts carry no charge basis.
         charge_basis: None,
         charge_basis_mapping_version: None,

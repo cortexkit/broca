@@ -154,8 +154,18 @@ impl ToolRig {
         store: SystemOneStore,
         grants: GrantsStore,
     ) -> Self {
+        Self::with_model(asks, store, grants, JEV)
+    }
+
+    fn with_model(
+        asks: Arc<dyn Asks>,
+        store: SystemOneStore,
+        grants: GrantsStore,
+        model: &str,
+    ) -> Self {
         let store = Arc::new(store);
         let router = Router::new(true, true);
+        *router.models.lock().unwrap() = vec![model.to_owned()];
         let provider = Arc::new(StandIn::default());
         provider.script("sample", vec![Script::Answer(answered(Some(19)))]);
         let credentials = Arc::new(Mutex::new(vec![]));
@@ -176,7 +186,11 @@ impl ToolRig {
             store.clone(),
             "tool-process",
             catalog.clone(),
-            vec![ModelPin::jev(pin)],
+            vec![if model == CLEF {
+                ModelPin::clef(pin)
+            } else {
+                ModelPin::jev(pin)
+            }],
             Config::default(),
             Arc::default(),
         )
@@ -495,6 +509,50 @@ async fn classify_tool_unusable_routed_answer_keeps_its_measured_cost() {
         refused
     );
     assert_eq!(rig.provider.calls("sample"), 1);
+}
+
+#[tokio::test]
+async fn classify_tool_fallback_report_matches_own_refusal_without_the_spend_mark() {
+    for (model, expected, script, sends) in [
+        (JEV, "auth_failed", Script::Status(401, None), 2),
+        (CLEF, "account_not_entitled", billing::workers_payment(), 1),
+    ] {
+        let rig = ToolRig::with_model(
+            Arc::new(Unmarked),
+            SystemOneStore::open_in_memory().unwrap(),
+            GrantsStore::open_in_memory().unwrap(),
+            model,
+        );
+        rig.router
+            .describe
+            .lock()
+            .unwrap()
+            .capabilities
+            .retain(|cap| cap != "report_usage_run_id");
+        rig.provider.script("sample", vec![script]);
+        let scope = stamp();
+        let refused = rig.call(&scope, "refusal", None).await.unwrap_err();
+        let refusal = refusal_of(&refused);
+        assert_eq!(refusal["code"], expected);
+        assert_eq!(refusal["detail"]["no_spend"], true);
+        let reports = rig.router.bodies("route.report");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["runner_code"], expected);
+        assert_eq!(reports[0]["refusal_class"], "credential_refused");
+        assert_eq!(rig.router.selects.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.provider.calls("sample"), sends);
+        let observations = rig.router.bodies("route.account_observe");
+        assert_eq!(observations[sends]["kind"], "credential_refused");
+        if sends == 2 {
+            assert_eq!(observations[1]["kind"], "attempt");
+        }
+        assert_eq!(
+            rig.call(&scope, "refusal", None).await.unwrap_err(),
+            refused
+        );
+        assert_eq!(rig.router.bodies("route.report").len(), 1);
+        assert_eq!(rig.provider.calls("sample"), sends);
+    }
 }
 
 /// The disk stops taking writes once the request is out. The call can't be recorded, and its answer

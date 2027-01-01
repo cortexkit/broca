@@ -877,7 +877,7 @@ async fn a_refresh_equal_to_the_noted_state_preserves_the_rendered_prefix_after_
 }
 
 #[tokio::test]
-async fn undoing_a_tool_removal_only_restores_calls_when_the_writer_is_enabled() {
+async fn a_tool_that_comes_back_can_be_called_again_and_the_model_is_told() {
     use broca_session_store::record::PlanNoteKind;
 
     let original = manifest(&plan("You are a worker.", &["read"], None, None), "plan-1");
@@ -898,7 +898,6 @@ async fn undoing_a_tool_removal_only_restores_calls_when_the_writer_is_enabled()
     assert_accepts(note_refresh(&module, 3, &removed, None).await, false);
     send(&module, "r5", None).await;
 
-    let enabled = crate::plan_notes::WRITE_TOOL_RESTORATIONS;
     let calls = executor.provider.inner.calls();
     let removal = broca_core::plan_notes::tool_removal("read");
     let restoration = "Tool \"read\" is now available.";
@@ -910,12 +909,7 @@ async fn undoing_a_tool_removal_only_restores_calls_when_the_writer_is_enabled()
             .filter(|(_, turn_system, _)| *turn_system)
             .map(|(_, _, text)| text.as_str())
             .collect::<Vec<_>>();
-        let expected = if enabled {
-            vec![removal.as_str(), restoration]
-        } else {
-            vec![removal.as_str()]
-        };
-        assert_eq!(texts, expected);
+        assert_eq!(texts, [removal.as_str(), restoration]);
     }
     let log = records(&module).await;
     let dispatches = log
@@ -925,7 +919,7 @@ async fn undoing_a_tool_removal_only_restores_calls_when_the_writer_is_enabled()
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(dispatches, if enabled { vec!["r3", "r4"] } else { vec![] });
+    assert_eq!(dispatches, ["r3", "r4"]);
     let deliveries = log
         .iter()
         .filter_map(|record| match record {
@@ -933,16 +927,14 @@ async fn undoing_a_tool_removal_only_restores_calls_when_the_writer_is_enabled()
             _ => None,
         })
         .collect::<Vec<_>>();
-    let expected = if enabled {
-        vec![
+    assert_eq!(
+        deliveries,
+        [
             (1, PlanNoteKind::ToolRemoval),
             (2, PlanNoteKind::ToolRestored),
             (3, PlanNoteKind::ToolRemoval),
         ]
-    } else {
-        vec![(1, PlanNoteKind::ToolRemoval)]
-    };
-    assert_eq!(deliveries, expected);
+    );
     assert!(!log
         .iter()
         .any(|record| matches!(record, Record::RefreshApplied(_))));

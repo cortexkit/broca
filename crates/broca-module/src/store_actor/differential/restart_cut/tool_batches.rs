@@ -52,11 +52,11 @@ fn call(id: &str, name: &str, input: Value) -> ContentBlock {
     })
 }
 
-fn read_call(id: &str) -> ContentBlock {
+pub(super) fn read_call(id: &str) -> ContentBlock {
     call(id, "read", json!({"path": "synthetic.txt"}))
 }
 
-fn tool_step(n: u64, content: Vec<ContentBlock>) -> Vec<NormalizedEvent> {
+pub(super) fn tool_step(n: u64, content: Vec<ContentBlock>) -> Vec<NormalizedEvent> {
     vec![
         NormalizedEvent::Control(ProviderControl::AssistantMessage {
             message: AssistantMessage {

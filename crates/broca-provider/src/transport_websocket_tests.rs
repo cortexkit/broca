@@ -2825,6 +2825,7 @@ async fn paused_run(provider: &impl Provider, label: &str) -> Vec<Record> {
         retention: None,
         retention_policy: None,
         on_restart: None,
+        refuse_spend_limit: false,
         keep_warm: None,
         send_id: None,
         request_identity_digest: None,
@@ -3500,7 +3501,7 @@ async fn codex_socket_from_before_a_sleep_is_not_used_again() {
 
 fn tool_run_request(bind: &BindIdentity) -> RunRequest {
     RunRequest { route_decision_id: None, account_route: None,
-    input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, on_restart: None, keep_warm: None, send_id: None, request_identity_digest: None, title: None,
+    input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, on_restart: None, refuse_spend_limit: false, keep_warm: None, send_id: None, request_identity_digest: None, title: None,
     project_id: None, principal: None, scope: None, run_id: RunId("ws-run".into()), session: bind.clone(),
     model: ModelHandle::new("openai", "m"),
     input: vec![Message { turn_system: false, tool_addition: None, role: Role::User, content: vec![ContentBlock::Text { text: "lookup".into() }], cache_prefix_blocks: None, origin: None, ordinal: None, tags: Default::default() }],

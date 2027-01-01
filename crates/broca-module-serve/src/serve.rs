@@ -420,6 +420,27 @@ async fn recorded_scope_folder<H: ServeHandler>(
     }
 }
 
+async fn checked_send_root<H: ServeHandler>(
+    handler: &Arc<H>,
+    session: &BrocaBindIdentity,
+    bind: &BindObservation,
+) -> Option<String> {
+    if handler.follows_folder_enabled() {
+        if matches!(bind.scope, broca_protocol::SendScope::Stamped(_))
+            || handler.frozen_scope(session).await.is_some()
+        {
+            return None;
+        }
+        return execute_class_root_refusal(session, None).await;
+    }
+    send_root_refusal(
+        session,
+        bind.stamped_project.as_ref(),
+        recorded_scope_folder(handler, session),
+    )
+    .await
+}
+
 fn to_broca_identity(id: &SubcBindIdentity) -> BrocaBindIdentity {
     BrocaBindIdentity {
         project_root: broca_protocol::session::UNSCOPED_SESSION_ROOT.into(),
@@ -3766,12 +3787,14 @@ async fn send_serve_error(
             outcome,
             reason,
             cause,
+            detail,
         } => {
-            let reply = broca_wire::ordered_send_ended_reply_with_cause(
+            let reply = broca_wire::ordered_send_ended_reply_with_detail(
                 submission_id,
                 outcome,
                 *reason,
                 *cause,
+                detail.as_deref(),
             );
             return send_json_response(writer, ver, channel, epoch, corr, &reply).await;
         }

@@ -574,6 +574,7 @@ pub enum SendOutcome {
         submission_id: SubmissionId,
         reason: &'static str,
         cause: Option<&'static str>,
+        detail: Option<Box<serde_json::Value>>,
     },
     /// An input hook refused a steer or queued send before any durable write or interrupt.
     PreUserUnavailable {

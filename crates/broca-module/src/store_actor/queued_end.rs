@@ -1,5 +1,19 @@
 use super::*;
 
+pub(super) fn declined_spending(
+    error: &broca_core::RunError,
+    refuse_at_limit: bool,
+) -> Option<broca_protocol::SpendDeclined> {
+    let broca_core::RunError::AccountSelectionRefused(refusal) = error else {
+        return None;
+    };
+    if refusal.routing_code != broca_protocol::spend_budget::SPEND_LIMIT_REACHED {
+        return None;
+    }
+    let detail = serde_json::from_value(refusal.routing_detail.as_deref()?.clone()).ok()?;
+    broca_protocol::SpendDeclined::for_policy(&detail, refuse_at_limit)
+}
+
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Ends a queued send whose run never started, with that run's `error`. With `ended`, the send
     /// ends undelivered for that reason and its sender can send the words again; without, the

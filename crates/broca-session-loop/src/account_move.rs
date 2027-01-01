@@ -35,6 +35,7 @@ use serde_json::Value;
 use crate::run::{Admission, LoopError, Seams};
 use crate::writer::Writer;
 
+pub mod paid;
 mod refusals;
 mod reset_wait;
 pub use refusals::{refused_in_step, Refusal, RefusalCause};
@@ -98,6 +99,18 @@ impl Wall<'_> {
     pub fn excludes(&self, is_it: impl Fn(&str) -> bool) -> bool {
         refusals::exclude(self.refusals, self.limit_window != SIGNED_OUT, is_it)
     }
+
+    pub fn matched_account<'a>(
+        &self,
+        selection: &'a broca_records::record::AuthSelection,
+        offered: &str,
+    ) -> Option<&'a str> {
+        if self.limit_window == broca_protocol::error::BILLING_EXHAUSTED {
+            paid::matched_account(self, selection, offered)
+        } else {
+            selection.account_ref.as_deref()
+        }
+    }
 }
 
 /// What the executor answers.
@@ -122,6 +135,7 @@ pub enum Answer<P> {
     /// The run may not go on. It ends with this error at once, whatever it would wait for
     /// otherwise.
     End(Box<ProviderError>),
+    SpendDeclined(broca_protocol::SpendDeclined),
 }
 
 /// Scheduling information for the actor owning a sign-in pause. Never persisted or inferred
@@ -175,6 +189,22 @@ pub struct Sending<'a> {
 /// The executor's side of a move at a wall (see the module docs).
 #[async_trait::async_trait]
 pub trait AccountContinue<P>: Send + Sync {
+    /// Permit a paid continuation only when the writer's feature is enabled.
+    fn paid_key_enabled(&self) -> bool {
+        false
+    }
+
+    /// The caller's auth before selection. The outer `None` means it was not established.
+    fn initial_auth(&self) -> Option<Option<&broca_protocol::request::AuthRequest>> {
+        None
+    }
+
+    async fn report_prepaid(&self, _event_id: &str, _wall: &Wall<'_>) {}
+
+    async fn ask_paid(&self, _wall: &Wall<'_>, _question: paid::Question) -> Answer<P> {
+        Answer::Ignored
+    }
+
     /// Asks routing for another account at `wall`, within the same budget an admission has.
     async fn ask(&self, wall: &Wall<'_>) -> Answer<P>;
     /// The move to `selection` is durable and the run sends on it from now on. Called once per
@@ -224,6 +254,9 @@ pub trait AccountContinue<P>: Send + Sync {
     fn spend_at_admission(&self) -> Option<&broca_session_store::record::SpendLimitPause> {
         None
     }
+    fn spend_declined_at_admission(&self) -> Option<&broca_protocol::SpendDeclined> {
+        None
+    }
     /// The exact request routing refused at that spending limit, which the run's new pause
     /// keeps so the same request can be asked again once the spend is approved.
     fn refused_admission(&self) -> Option<&broca_session_store::record::RoutingAdmission> {
@@ -252,6 +285,7 @@ pub(crate) enum AtWall<P> {
     Ignored,
     /// The run ends with this error, in place of the one it met at the wall.
     Ended(Box<ProviderError>),
+    SpendDeclined(broca_protocol::SpendDeclined),
     /// The run was cancelled, or the runner asked to stop, while routing was being asked:
     /// nothing was recorded and the question was dropped. The run ends or pauses as it would
     /// at a step's boundary.
@@ -441,13 +475,14 @@ pub(crate) async fn prepare_quota<W: Writer, P, T>(
     // An offer is taken only while routing still reserves its account. One that lapsed before
     // the move could be written is dead: routing is asked once more, under a new selection id,
     // within what is left of the wall's budget, and a second unusable answer ends the run.
-    Ok(Some(prepare(seams, wall, next_attempt).await))
+    Ok(Some(prepare(seams, wall, next_attempt, None).await))
 }
 
 async fn prepare<P, T>(
     seams: &Seams<'_, P, T>,
     mut wall: Wall<'_>,
     next_attempt: Option<u32>,
+    paid: Option<paid::Question>,
 ) -> AtWall<P> {
     let continuer = seams
         .account_continue
@@ -457,15 +492,30 @@ async fn prepare<P, T>(
         // A cancel or a stop does not wait for routing: an answer that arrives after either
         // would move a run that must end or pause.
         let answer = tokio::select! {
-            answer = continuer.ask(&wall) => answer,
+            answer = async {
+                match paid {
+                    Some(question) => continuer.ask_paid(&wall, question).await,
+                    None => continuer.ask(&wall).await,
+                }
+            } => answer,
             () = seams.cancel.cancelled() => return AtWall::Stopped,
             () = seams.stop.cancelled() => return AtWall::Stopped,
         };
+        if let Answer::Hold(answer) | Answer::Stay(Some(answer)) | Answer::AskAgain { answer, .. } =
+            &answer
+        {
+            if let Some(detail) = &answer.spend_limit {
+                if let Some(declined) = broca_protocol::SpendDeclined::from_answer(detail) {
+                    return AtWall::SpendDeclined(declined);
+                }
+            }
+        }
         let moved = match answer {
             Answer::Stay(answer) => return AtWall::Stayed(answer),
             Answer::Hold(answer) => return AtWall::Held(answer),
             Answer::Ignored => return AtWall::Ignored,
             Answer::End(error) => return AtWall::Ended(error),
+            Answer::SpendDeclined(declined) => return AtWall::SpendDeclined(declined),
             Answer::AskAgain {
                 at_ms,
                 answer,
@@ -504,20 +554,24 @@ async fn prepare<P, T>(
                 || (broca_records::account_identity::selection_uses_oauth(wall.selection)
                     && broca_records::account_identity::same_account(left, right))
         };
-        let Some(served) = moved.selection.account_ref.as_deref() else {
+        let Some(served) = wall.matched_account(&moved.selection, &moved.account) else {
             return AtWall::Ignored;
         };
-        if wall.excludes(|account| {
-            account_matches(account, &moved.account) || account_matches(account, served)
-        }) || !account_matches(served, &moved.account)
-        {
+        let excluded = if paid.is_some() {
+            wall.excludes(|key| key == moved.selection.credential_id)
+        } else {
+            wall.excludes(|account| {
+                account_matches(account, &moved.account) || account_matches(account, served)
+            })
+        };
+        if excluded || !account_matches(served, &moved.account) {
             return AtWall::Ignored;
         }
         let now = (seams.now_ms)();
         if now < moved.valid_until_ms {
             break moved;
         }
-        if wall.reask {
+        if paid.is_some() || wall.reask {
             return AtWall::Ignored;
         }
         wall.reask = true;
@@ -584,6 +638,7 @@ pub(crate) async fn signed_out<W: Writer, P: broca_core::Provider, T>(
                 waited: 0,
             },
             None,
+            None,
         )
         .await,
     ))
@@ -600,7 +655,11 @@ pub(crate) fn sign_in_outcome<P>(
         AtWall::Held(answer) => (SignInOutcome::hold(answer.until_ms, now_ms), Some(answer)),
         AtWall::Stayed(Some(answer)) => (SignInOutcome::Refuse, Some(answer)),
         AtWall::Stayed(None) => (SignInOutcome::Unreachable, None),
-        AtWall::Moved(_) | AtWall::Ended(_) | AtWall::Ignored | AtWall::Stopped => return None,
+        AtWall::Moved(_)
+        | AtWall::Ended(_)
+        | AtWall::SpendDeclined(_)
+        | AtWall::Ignored
+        | AtWall::Stopped => return None,
     };
     error.account_continue = answer.map(Box::new);
     Some(outcome)
@@ -660,6 +719,7 @@ pub(crate) async fn record_move<W: Writer, P, T>(
         }));
     }
     records.push(Record::AuthRefrozen(AuthRefrozen {
+        replaces: None,
         run_id: admission.run_id.clone(),
         ts_ms,
         auth_selection: serde_json::to_value(&moved.selection)
@@ -834,6 +894,7 @@ mod tests {
 
     fn refrozen(run_id: &str) -> Record {
         Record::AuthRefrozen(AuthRefrozen {
+            replaces: None,
             run_id: run_id.into(),
             ts_ms: None,
             auth_selection: json!({"credential_id": "c"}),

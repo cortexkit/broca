@@ -160,6 +160,7 @@ pub(super) fn add_lost_attempts(
             estimated: Vec::new(),
             stopped_usage: None,
             service_tiers: None,
+            credit_details: PaidCreditDetails::default(),
         });
     }
     attempts.sort_by_key(|attempt| attempt.seq);

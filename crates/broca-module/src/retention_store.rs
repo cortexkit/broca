@@ -37,6 +37,8 @@ use crate::store_open::StoreRuntime;
 
 #[path = "retention_store_counters.rs"]
 pub(crate) mod counters;
+#[path = "retention_store_cuts.rs"]
+mod cuts;
 #[path = "retention_store_forget.rs"]
 mod forget;
 #[path = "retention_store_held.rs"]
@@ -53,6 +55,8 @@ mod repair;
 /// What retention keeps between passes about the sessions in the session store.
 #[derive(Default)]
 pub(super) struct StoreRetention {
+    /// Last cut filename visited by retention, to give each cut a turn across bounded passes.
+    cut_after: tokio::sync::Mutex<String>,
     /// Each session's deadline, as its records said at the stored position it was read at, by
     /// address. A pass reads a session's records again only once the session has changed. Kept
     /// on disk too ([`kept`]), so a restart's first pass doesn't read every session again.

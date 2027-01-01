@@ -265,6 +265,7 @@ fn leading_code(reason: &str) -> Option<&str> {
 
 pub fn send_field_of(differing: &str) -> Option<&'static str> {
     Some(match differing {
+        "on_spend_limit" => cortexkit_role_llm_runner::send::ON_SPEND_LIMIT_FIELD,
         "speaks_for" => "speaks_for",
         "notice" => "notice",
         "keep" => "keep",

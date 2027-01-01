@@ -8,7 +8,7 @@ use broca_module_serve::account_routing::{
 };
 use broca_module_serve::CredentialId;
 use broca_protocol::spend_budget::VerdictRequest;
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, RunBudget};
+use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, HoldRelease, Question, RunBudget};
 use broca_session_store::record::{BillingBinding, Record};
 use tokio::time::{Duration, Instant};
 
@@ -71,7 +71,7 @@ async fn routed(req: &RunRequest, estimate: FirstStepEstimate) -> AccountChoice 
         Instant::now() + Duration::from_secs(3),
         None,
         &mut None,
-        Some(estimate),
+        (Some(estimate), false),
     )
     .await
     .unwrap()
@@ -97,27 +97,79 @@ impl BudgetOwner for NoCalls {
     ) -> BudgetReply {
         panic!("grant bookkeeping does not ask the Tracker")
     }
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: HoldRelease<'_>) -> bool {
         panic!("no release is expected")
     }
 }
 
-#[tokio::test]
-async fn first_step_pricing_does_not_apply_a_routed_grant_to_a_linked_payer() {
-    let req = request();
-    let accepted = accepted();
-    let control = RunControl::default();
-    let conversation = Conversation::new(false);
-    let choice = routed(
-        &req,
+async fn priced_choice(req: &RunRequest) -> AccountChoice {
+    routed(
+        req,
         FirstStepEstimate {
             input_tokens: 100,
             cached: None,
             names_run: false,
         },
     )
-    .await;
-    let selection = serde_json::from_value(json!({"credential_id": COLD})).unwrap();
+    .await
+}
+
+fn remembers_grant(
+    req: &RunRequest,
+    operations: &Operations,
+    choice: &AccountChoice,
+    fresh: bool,
+    selected_credential: &str,
+) -> bool {
+    let budget = RunBudget::new(Arc::new(NoCalls), req.session.clone());
+    let selection = serde_json::from_value(json!({"credential_id": selected_credential})).unwrap();
+    let job = EpisodeJob {
+        payer: &Default::default(),
+        model_list: &Default::default(),
+        req,
+        kind: RunKind::FreshOrResume,
+        auth: &None,
+        conversation_key: &None,
+        queued_service_tier: &None,
+        media_profile: &None,
+        compaction_media_limits: false,
+        clock: None,
+        continue_offer: None,
+        routing_serves_continuation: false,
+        probe_sign_in: false,
+        spend_budget: Some(&budget),
+        recheck_spend_admission: false,
+        saved_admission: None,
+        moved_here: false,
+        send_disabled_tools: false,
+        selected_turn: false,
+        queued: false,
+    };
+    let history = EpisodeHistory {
+        first_step: Some(History {
+            conversation: &Conversation::new(false),
+            operations,
+            control: &RunControl::default(),
+            last_accepted: Some(&accepted()),
+        }),
+        prior_run: None,
+        prior_folded_run: None,
+        last_config: None,
+        head_seq: 0,
+        persona: PersonaHistory {
+            first_user: None,
+            first_user_sealed: false,
+            human_prompts: 0,
+        },
+    };
+    remember_grant(&job, &history, fresh, choice, Some(&selection));
+    budget.has_hold()
+}
+
+#[tokio::test]
+async fn first_step_pricing_does_not_apply_a_routed_grant_to_a_linked_payer() {
+    let req = request();
+    let choice = priced_choice(&req).await;
     for linked in [false, true] {
         let mut operations = Operations::default();
         if linked {
@@ -127,48 +179,35 @@ async fn first_step_pricing_does_not_apply_a_routed_grant_to_a_linked_payer() {
                 ))
                 .unwrap();
         }
-        let budget = RunBudget::new(Arc::new(NoCalls), req.session.clone());
-        let job = EpisodeJob {
-            payer: &Default::default(),
-            model_list: &Default::default(),
-            req: &req,
-            kind: RunKind::FreshOrResume,
-            auth: &None,
-            conversation_key: &None,
-            queued_service_tier: &None,
-            media_profile: &None,
-            compaction_media_limits: false,
-            clock: None,
-            continue_offer: None,
-            routing_serves_continuation: false,
-            probe_sign_in: false,
-            spend_budget: Some(&budget),
-            recheck_spend_admission: false,
-            saved_admission: None,
-            moved_here: false,
-            send_disabled_tools: false,
-            selected_turn: false,
-        };
-        let history = EpisodeHistory {
-            first_step: Some(History {
-                conversation: &conversation,
-                operations: &operations,
-                control: &control,
-                last_accepted: Some(&accepted),
-            }),
-            prior_run: None,
-            prior_folded_run: None,
-            last_config: None,
-            head_seq: 0,
-            persona: PersonaHistory {
-                first_user: None,
-                first_user_sealed: false,
-                human_prompts: 0,
-            },
-        };
-        remember_grant(&job, &history, true, &choice, Some(&selection));
-        assert_eq!(budget.has_hold(), !linked);
+        assert_eq!(
+            remembers_grant(&req, &operations, &choice, true, COLD),
+            !linked
+        );
     }
+}
+
+#[tokio::test]
+async fn first_step_pricing_does_not_remember_a_grant_on_resume_without_saved_admission() {
+    let req = request();
+    let choice = priced_choice(&req).await;
+    let operations = Operations::default();
+    assert!(remembers_grant(&req, &operations, &choice, true, COLD));
+    assert!(!remembers_grant(&req, &operations, &choice, false, COLD));
+}
+
+#[tokio::test]
+async fn first_step_pricing_does_not_remember_a_grant_for_another_key() {
+    let req = request();
+    let choice = priced_choice(&req).await;
+    let operations = Operations::default();
+    assert!(remembers_grant(&req, &operations, &choice, true, COLD));
+    assert!(!remembers_grant(
+        &req,
+        &operations,
+        &choice,
+        true,
+        CREDENTIAL
+    ));
 }
 
 #[tokio::test]

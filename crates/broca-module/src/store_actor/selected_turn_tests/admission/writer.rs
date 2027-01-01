@@ -32,7 +32,13 @@ impl BudgetOwner for HeldBudget {
         panic!("a known hold does not need a spending lookup to release it")
     }
 
-    async fn release(&self, run_id: &str, hold_id: String) -> bool {
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        assert_eq!(
+            release.dispatch,
+            broca_session_loop::spend_limit::ModelDispatch::NothingSent
+        );
+        let run_id = release.run_id;
+        let hold_id = release.hold_id.to_owned();
         self.released.lock().unwrap().push((run_id.into(), hold_id));
         true
     }
@@ -81,6 +87,17 @@ async fn deliver(commands: &tokio::sync::mpsc::UnboundedSender<LineageCmd>) -> S
 }
 
 async fn intake(actor: &mut Actor, key: SendKey, prompt: &str) -> SendOutcome {
+    intake_with_mode(actor, key, prompt, false).await
+}
+
+async fn intake_with_mode(
+    actor: &mut Actor,
+    key: SendKey,
+    prompt: &str,
+    refuse: bool,
+) -> SendOutcome {
+    let mut request = submitted(prompt);
+    request.refuse_spend_limit = refuse;
     let (reply, answer) = tokio::sync::oneshot::channel();
     assert!(
         !actor
@@ -94,7 +111,7 @@ async fn intake(actor: &mut Actor, key: SendKey, prompt: &str) -> SendOutcome {
                     conversation_key: None,
                     title: None,
                     run_id: None,
-                    request: Box::new(submitted(prompt)),
+                    request: Box::new(request),
                     kind: crate::executor::RunKind::FreshOrResume,
                     key,
                     skip_materialization: false,
@@ -177,7 +194,7 @@ async fn selected_turns_and_an_ordinary_send_start_in_acceptance_order_after_reo
                     p["prompt"] = id.into();
                 })))
             };
-            let outcome = intake(&mut actor, key, id).await;
+            let outcome = intake_with_mode(&mut actor, key, id, id == "z").await;
             let SendOutcome::Pending { submission_id, .. } = outcome else {
                 panic!("{outcome:?}")
             };
@@ -215,8 +232,13 @@ async fn selected_turns_and_an_ordinary_send_start_in_acceptance_order_after_reo
                 .collect::<Vec<_>>(),
             expected
         );
-        for (start, selected) in starts.into_iter().zip([true, false, true, true]) {
+        for (index, (start, selected)) in starts
+            .into_iter()
+            .zip([true, false, true, true])
+            .enumerate()
+        {
             assert_eq!(start.model_follow.is_some(), selected);
+            assert_eq!(start.refuse_spend_limit, (index == 0).then_some(true));
         }
         session.close().await.unwrap();
     }
@@ -367,7 +389,7 @@ async fn selected_turn_last_writer_guard_sees_changed_choice_and_releases_a_know
 }
 
 #[tokio::test]
-async fn selected_turn_after_reader_reopen_checks_choice_and_ends_without_starting() {
+async fn selected_turn_after_reopen_checks_choice_and_ends_without_starting() {
     for cipher in Cipher::ALL {
         let fixture = Fixture::new(cipher);
         let mut actor = ready(&fixture).await;
@@ -382,7 +404,7 @@ async fn selected_turn_after_reader_reopen_checks_choice_and_ends_without_starti
         .await;
         let mut actor = fixture.reopen(actor).await;
         assert!(
-            matches!(actor.first_to_drain().await.unwrap_or_else(|e| panic!("{e:?}")), FirstToDrain::Held(id) if id == SELECTED)
+            matches!(actor.first_to_drain().await.unwrap_or_else(|e| panic!("{e:?}")), FirstToDrain::Ready(id, Some(_)) if id == SELECTED)
         );
         refresh(
             &mut actor,

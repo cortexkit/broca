@@ -4,6 +4,7 @@ use std::fmt;
 
 use broca_protocol::{json::Json, AuthMethod, PauseReason};
 use broca_records::record::ConversationKeySource;
+use cortexkit_role_routing::account::{OtherKey, MAX_LIMITED_KEYS};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{Pause, Record, RunStart, SpendLimitQuestion};
@@ -93,6 +94,12 @@ impl ValidatedRoutingAdmission {
 }
 
 impl RoutingAdmission {
+    pub(super) fn validate_key_search(&self) -> Result<(), InvalidRoutingAdmission> {
+        let admission = Self::parse_saved(&self.0.parse())?;
+        admission.params.other_key.ok_or(InvalidRoutingAdmission)?;
+        Ok(())
+    }
+
     /// Validates the exact post-negotiation body and local metadata before recording them.
     /// `wire_mode_present` describes the run's frozen render config, not the routing body.
     pub fn from_json(
@@ -113,7 +120,8 @@ impl RoutingAdmission {
         let params = &admission.params;
         // The ordinary pause constructor supplies the run id. The marked reader supplies the
         // queued placement id only after checking the start and the pause's request id.
-        if params.admission_id != expected_id || params.card.is_some() {
+        if params.admission_id != expected_id || params.card.is_some() || params.other_key.is_some()
+        {
             return Err(InvalidRoutingAdmission);
         }
         admission.require_wire_mode(wire_mode_present)
@@ -141,7 +149,9 @@ impl RoutingAdmission {
         submission_id: &str,
     ) -> Result<ValidatedRoutingAdmission, InvalidRoutingAdmission> {
         let admission = Self::parse_saved(value)?;
-        if !is_queued_admission_id(submission_id, &admission.params.admission_id) {
+        if !is_queued_admission_id(submission_id, &admission.params.admission_id)
+            || admission.params.other_key.is_some()
+        {
             return Err(InvalidRoutingAdmission);
         }
         Ok(admission)
@@ -169,6 +179,11 @@ impl RoutingAdmission {
                 ) || broca_protocol::LogicalServiceTier::parse(tier).is_none()
             })
             || !params.first_request_fits()
+            || params.caller.is_some() == params.other_key.is_some()
+            || (params.other_key.is_some()
+                && (params.request_input_tokens.is_some()
+                    || params.expected_cache_read_tokens.is_some()
+                    || params.run_id.is_some()))
             || params.affinity_model != params.model
             || params.model.is_empty()
             || params.provider.is_empty()
@@ -385,7 +400,12 @@ pub struct AdmissionParams {
     pub conversation_key: String,
     pub admission_id: String,
     mode: AdmitMode,
-    caller: Caller,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    caller: Option<Caller>,
     pub initial_input_bytes: u64,
     initial_input_estimated: True,
     pub hold_wait_max_s: u64,
@@ -453,6 +473,13 @@ pub struct AdmissionParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub run_id: Option<String>,
+    /// The current admission and credentials that reached their own limit.
+    #[serde(
+        default,
+        deserialize_with = "read_other_key",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub other_key: Option<OtherKey>,
 }
 
 impl AdmissionParams {
@@ -556,4 +583,33 @@ impl From<True> for bool {
 /// An optional member may be omitted, but explicit null is not its wire type.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     T::deserialize(de).map(Some)
+}
+
+fn read_other_key<'de, D: Deserializer<'de>>(de: D) -> Result<Option<OtherKey>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Members {
+        admission_id: String,
+        limited_keys: Vec<String>,
+    }
+    let members = Members::deserialize(de)?;
+    if members.admission_id.is_empty()
+        || members.admission_id.chars().nth(128).is_some()
+        || !valid_limited_keys(members.limited_keys.iter().map(String::as_str), 1)
+    {
+        return Err(serde::de::Error::custom("invalid other_key members"));
+    }
+    Ok(Some(OtherKey::new(
+        members.admission_id,
+        members.limited_keys,
+    )))
+}
+
+pub(super) fn valid_limited_keys<'a>(
+    mut keys: impl ExactSizeIterator<Item = &'a str>,
+    minimum: usize,
+) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    (minimum..=MAX_LIMITED_KEYS).contains(&keys.len())
+        && keys.all(|key| !key.is_empty() && seen.insert(key))
 }

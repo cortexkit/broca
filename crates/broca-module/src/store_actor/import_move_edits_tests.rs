@@ -16,7 +16,7 @@ const READER: &str = "magic-context";
 const TYPE_OPENCODE: &str = "opencode2";
 type Actor = StoreActor<&'static MemoryBackend>;
 
-struct MoveExecutor;
+pub(super) struct MoveExecutor;
 
 #[async_trait::async_trait]
 impl RunExecutor for MoveExecutor {
@@ -44,7 +44,7 @@ fn seal() -> Value {
     json!({"reader":READER, "preset":"head", "model":{"provider":"stub", "model":"m"}})
 }
 
-fn opencode2() -> (Source, FileImportParams) {
+pub(super) fn opencode2() -> (Source, FileImportParams) {
     let export = include_bytes!(
         "../../../ck-session-import/tests/fixtures/thalamus-export-v1/opencode2/export.json"
     );

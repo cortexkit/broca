@@ -55,13 +55,19 @@ impl RunBudget {
         closed: Arc<CancellationToken>,
         [drain, sealed]: [Option<CancellationToken>; 2],
     ) {
-        let (hold, issuer, expires_at_ms) = {
+        let (hold, issuer, expires_at_ms, ended, dispatch) = {
             let mut state = self.state.lock().unwrap();
             let (Some(hold), Some(issuer)) = (state.hold_id.take(), state.hold_issuer.take())
             else {
                 return;
             };
-            (hold, issuer, state.hold_expires_at_ms.take())
+            (
+                hold,
+                issuer,
+                state.hold_expires_at_ms.take(),
+                state.ended,
+                state.dispatch,
+            )
         };
         let remaining = expires_at_ms
             .zip(broca_core::clock::epoch_millis())
@@ -76,7 +82,14 @@ impl RunBudget {
         tokio::spawn(async move {
             let retry = async {
                 let mut delay = Duration::from_secs(1);
-                while !owner.release_linked_at(&run_id, &hold, &issuer).await {
+                let release = HoldRelease {
+                    run_id: &run_id,
+                    hold_id: &hold,
+                    issuer: Some(&issuer),
+                    mode: ReleaseMode::LinkedRun { ended },
+                    dispatch,
+                };
+                while !owner.release(release).await {
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(Duration::from_secs(15));
                 }

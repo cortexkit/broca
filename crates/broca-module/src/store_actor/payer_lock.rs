@@ -42,7 +42,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.run.is_none() {
             if let Some(run_id) = self.unfinished_run().map(|run| RunId(run.run_id.clone())) {
                 if self.had_linked_payer() {
-                    self.budget_for(&run_id, StoreRunMode::Resume);
+                    self.budget_for(&run_id, StoreRunMode::Resume).await;
                 }
                 self.record_terminal_error(&run_id, &failure.provider_error())
                     .await;

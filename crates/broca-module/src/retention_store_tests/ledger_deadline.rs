@@ -603,6 +603,46 @@ async fn a_read_that_overlaps_an_open_keeps_no_view() {
     assert_eq!(rig.runtime.views().usage(), (0, 0), "after the read");
 }
 
+#[tokio::test]
+async fn retention_keeps_marked_chats_without_reporting_a_failed_deletion() {
+    let rig = Rig::new("closed-restore-retention", Duration::from_secs(600)).await;
+    let marked = rig.key("marked");
+    let readable = rig.key("readable");
+    let damaged = rig.key("damaged");
+    let class = StorageClass::Durable;
+    let root = class.store_root(&rig.root);
+    let records = chat(None, ENDED_MS, vec![kept(Keep::days(1))]);
+    for key in [&marked, &readable, &damaged] {
+        rig.seed_in(class, key, &records, false).await;
+        crate::retention::store::marks::mark(&root, &addr(key)).unwrap();
+    }
+    let head = |key| root.join("heads").join(addr(key).0).join("head");
+    std::fs::write(head(&damaged), b"not a head").unwrap();
+    LocalBackend::new(&root)
+        .mark_restore_key_absent(&addr(&marked))
+        .unwrap();
+    let before = std::fs::read(head(&marked)).unwrap();
+
+    let (deleted, logs) = broca_test_support::capture_logs(rig.service.sweep_store(
+        &rig.runtime,
+        ENDED_MS + DAY_MS,
+        true,
+    ))
+    .await;
+    assert_eq!(deleted.as_slice(), std::slice::from_ref(&readable));
+    assert!(!head(&readable).exists());
+    assert_eq!(std::fs::read(head(&marked)).unwrap(), before);
+    let deferred = |key: &BindIdentity| {
+        logs.iter().any(|entry| {
+            entry.target == "retention"
+                && entry.message().starts_with("deletion deferred;")
+                && entry.fields.get("session") == Some(&addr(key).0)
+        })
+    };
+    assert!(deferred(&damaged), "{logs:?}");
+    assert!(!deferred(&marked), "{logs:?}");
+}
+
 /// The first pass after a start reads the deadline of a chat that isn't due from its ledger too:
 /// it decides chats whose messages it could not have read, and keeps what it found.
 #[tokio::test]

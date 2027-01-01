@@ -258,7 +258,7 @@ impl LiveLoopExecutor {
                     }
                 }),
                 &mut refused,
-                first_step,
+                (first_step, req.refuse_spend_limit),
             )
             .await;
             (chosen, refused)

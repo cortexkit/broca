@@ -245,11 +245,15 @@ async fn first_card_stop_with_a_known_hold_releases_it_without_a_lookup() {
     assert_verdicts(&f, &[None, Some(KNOWN_HOLD)]);
     settle(&mut f).await;
     wait_for_release(&f).await;
+    assert_eq!(
+        *f.executor.budget.release_dispatch.lock().unwrap(),
+        [broca_session_loop::spend_limit::ModelDispatch::NothingSent],
+    );
     assert_verdicts(&f, &[None, Some(KNOWN_HOLD)]);
     assert_stopped(f, &request_id, Some(KNOWN_HOLD)).await;
 }
 
-async fn start_recheck(name: &str) -> (Fixture, Arc<Notify>, Instant) {
+async fn start_recheck(name: &str, reopen: bool) -> (Fixture, Arc<Notify>, Instant) {
     let mut f = start(
         name,
         vec![
@@ -261,6 +265,9 @@ async fn start_recheck(name: &str) -> (Fixture, Arc<Notify>, Instant) {
     .await;
     assert_synced(&f, RUN, &[Card]).await;
     assert_verdicts(&f, &[None]);
+    if reopen {
+        f = f.reopen().await;
+    }
     f.set_time(f.actor.spend_deadline().unwrap());
     let gate = Arc::new(Notify::new());
     let budget = f.executor.budget.clone();
@@ -330,11 +337,24 @@ async fn end_while_recheck_is_blocked(f: &mut Fixture, started: Instant) {
 
 #[tokio::test(start_paused = true)]
 async fn first_card_stop_ends_before_the_recheck_then_releases_the_late_hold() {
-    let (mut f, gate, started) = start_recheck("first-card-stop-in-flight").await;
+    for (name, reopen) in [
+        ("first-card-stop-in-flight", false),
+        ("first-card-stop-after-reopen", true),
+    ] {
+        check_late_hold_release(name, reopen).await;
+    }
+}
+
+async fn check_late_hold_release(name: &str, reopen: bool) {
+    let (mut f, gate, started) = start_recheck(name, reopen).await;
     end_while_recheck_is_blocked(&mut f, started).await;
 
     gate.notify_one();
     wait_for_release(&f).await;
+    assert_eq!(
+        *f.executor.budget.release_dispatch.lock().unwrap(),
+        [broca_session_loop::spend_limit::ModelDispatch::NothingSent],
+    );
     assert_verdicts(&f, &[None, None]);
     assert_eq!(f.executor.budget.replies.lock().unwrap().len(), 1);
     // Let a duplicate release or another verdict run, without waiting for one to happen.
@@ -345,7 +365,7 @@ async fn first_card_stop_ends_before_the_recheck_then_releases_the_late_hold() {
 
 #[tokio::test(start_paused = true)]
 async fn first_card_stop_ends_before_the_recheck_times_out_without_an_answer() {
-    let (mut f, gate, started) = start_recheck("first-card-stop-in-flight-timeout").await;
+    let (mut f, gate, started) = start_recheck("first-card-stop-in-flight-timeout", false).await;
     end_while_recheck_is_blocked(&mut f, started).await;
 
     // The verdict owns the other reference to the gate. It must still be waiting at RunEnd
@@ -362,7 +382,7 @@ async fn first_card_stop_ends_before_the_recheck_times_out_without_an_answer() {
 
 #[tokio::test(start_paused = true)]
 async fn first_card_recheck_without_stop_resumes_the_run_and_releases_the_hold() {
-    let (mut f, gate, _) = start_recheck("first-card-no-stop").await;
+    let (mut f, gate, _) = start_recheck("first-card-no-stop", false).await;
     gate.notify_one();
     settle(&mut f).await;
 
@@ -371,6 +391,10 @@ async fn first_card_recheck_without_stop_resumes_the_run_and_releases_the_hold()
     assert!(f.executor.budget.replies.lock().unwrap().is_empty());
     assert_eq!(f.count_sends(), 1);
     assert_releases(&f, Some(LATE_HOLD));
+    assert_eq!(
+        *f.executor.budget.release_dispatch.lock().unwrap(),
+        [broca_session_loop::spend_limit::ModelDispatch::Sent],
+    );
     tokio::task::yield_now().await;
     assert!(f.executor.budget.withdrawals.lock().unwrap().is_empty());
     clean_up(f);

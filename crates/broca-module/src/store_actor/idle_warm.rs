@@ -49,6 +49,15 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
     }
 
     pub(super) async fn idle_warm_due(&self) -> Result<u64, String> {
+        self.idle_warm_due_for(None).await
+    }
+
+    /// Scheduling need not rebuild the request. The final check before dispatch
+    /// uses the request already rebuilt for the account that owns the prefix.
+    pub(super) async fn idle_warm_due_for(
+        &self,
+        source: Option<&broca_records::record::RunConfig>,
+    ) -> Result<u64, String> {
         if self.current_terminal_quarantined() || self.current_pending_terminal() {
             return Err(crate::spend_card::terminal::REFUSAL.to_owned());
         }
@@ -88,12 +97,18 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         if !held && !keep_warm.warms_when_idle() {
             return Err(broca_core::keep_warm::STOP_RUN_ENDED.into());
         }
-        let config =
-            super::warm::run_config(run, start, &self.parts).map_err(|e| format!("{e:?}"))?;
+        let current;
+        let config = if let Some(source) = source {
+            source
+        } else {
+            current =
+                super::warm::run_config(run, start, &self.parts).map_err(|e| format!("{e:?}"))?;
+            &current
+        };
         let declaration = self
             .registry
             .as_ref()
-            .and_then(|r| r.cache_declaration(&config))
+            .and_then(|r| r.cache_declaration(config))
             .ok_or("cache_policy_unavailable")?;
         declaration.warm?;
         let ttl_ms = declaration
@@ -115,7 +130,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
                 .last_step_usage
                 .and_then(broca_core::cache_warm::prefix_tokens)
                 .ok_or("prefix_tokens_unavailable")?;
-            Some(self.executor.warm_costs(&config, prefix, ttl_ms)?)
+            Some(self.executor.warm_costs(config, prefix, ttl_ms)?)
         } else {
             None
         };
@@ -132,8 +147,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
                     }
                     warms = warms.saturating_add(1);
                     spent += match costs {
-                        Some(_) if super::keep_warm::responses(&config) => {
-                            self.executor.responses_warm_cost(&config, warm.usage)?
+                        Some(_) if super::keep_warm::responses(config) => {
+                            self.executor.responses_warm_cost(config, warm.usage)?
                         }
                         Some(costs) => costs.warm,
                         None => 0.0,
@@ -142,7 +157,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
                 _ => {}
             }
         }
-        let due = WarmTiming::for_ttl(ttl_ms, self.executor.warm_after_send_ms(&config))
+        let due = WarmTiming::for_ttl(ttl_ms, self.executor.warm_after_send_ms(config))
             .next_due_ms(send.sent_at_ms);
         let costs = costs.ok_or_else(|| "not priced".to_owned());
         broca_core::keep_warm::allows_warm(&keep_warm, costs, spent, warms, due)

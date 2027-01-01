@@ -1,11 +1,13 @@
 use super::*;
 use broca_protocol::{PauseReason, SpendLimitReached};
 use broca_records::record::AuthSelection;
-use broca_session_loop::spend_limit::{CheckWait, ReleaseAccount, RunBudget};
+use broca_session_loop::spend_limit::{CheckWait, ModelDispatch, ReleaseAccount, RunBudget};
 use broca_session_store::fold::operations::Run;
 use broca_session_store::session::StoredRecords;
 
 const RECHECK_MS: u64 = 60_000;
+
+mod dispatch;
 
 enum Boundary {
     Limit(u64),
@@ -115,7 +117,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .is_some_and(|item| item.run_id == *run_id && item.budget.disputed())
     }
 
-    pub(super) fn budget_for(
+    pub(super) async fn budget_for(
         &mut self,
         run_id: &RunId,
         mode: StoreRunMode,
@@ -132,6 +134,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .from_recovery(mode != StoreRunMode::Fresh)
                 .with_payer_fence(self.payer_fence.clone(), self.retention_clock.clone()),
         );
+        if mode != StoreRunMode::Fresh {
+            self.recover_budget_dispatch(run_id, &budget).await;
+        }
         if let Some(run) = self
             .session
             .operations()
@@ -251,9 +256,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .map(|item| (item.budget, item.recovered))
         } else if finished.is_some() {
             // Some ends (such as an expired restart pause) have no executor job.
-            self.executor
-                .spend_budget()
-                .map(|owner| (Arc::new(RunBudget::new(owner, self.key.clone())), true))
+            if let Some(owner) = self.executor.spend_budget() {
+                let budget = Arc::new(RunBudget::new(owner, self.key.clone()));
+                self.recover_budget_dispatch(run_id, &budget).await;
+                Some((budget, true))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -341,6 +350,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await;
     }
 
+    async fn recover_budget_dispatch(&self, run_id: &RunId, budget: &RunBudget) {
+        let dispatch = match self.session.open_log_records().await {
+            Ok(records) => dispatch::recovered(&run_id.0, &records),
+            Err(_) => ModelDispatch::Unknown,
+        };
+        budget.recover_model_dispatch(dispatch);
+    }
+
     /// Live snapshots can show a card opening or closing after the pause. The stream and bus
     /// keep the evidence from the pause record so replay at the same cursor stays identical.
     pub(super) fn live_spend_limit(&self) -> Option<SpendLimitReached> {
@@ -385,9 +402,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return None;
             }
             let boundary = match pause.reason {
-                PauseReason::SpendLimit => {
-                    Boundary::Limit(pause.spend_limit.as_ref()?.detail.limit.resets_at_ms)
-                }
+                PauseReason::SpendLimit => Boundary::Limit(if crate::paid_key::recovering(run) {
+                    broca_session_loop::account_move::paid::spend_hold(run, seq, &pause)?
+                } else {
+                    pause.spend_limit.as_ref()?.detail.limit.resets_at_ms
+                }),
                 PauseReason::SpendCheck
                     if pause.spend_limit.is_none()
                         && pause.routing_admission.is_none()
@@ -416,17 +435,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if matches!(first, Boundary::Check(_))
                     || self
                         .budget_for(&run_id, StoreRunMode::RecheckSpendLimit)
+                        .await
                         .is_some() =>
             {
                 let now = (self.now_ms)();
                 let wake_ms = match first {
                     Boundary::Check(check) => check.next(now),
                     Boundary::Limit(_) if at_open => now,
-                    Boundary::Limit(reset) => next_wake(
-                        now,
-                        self.live_spend_limit()
-                            .map_or(reset, |detail| detail.limit.resets_at_ms),
-                    ),
+                    Boundary::Limit(reset) => {
+                        let paid = self
+                            .session
+                            .operations()
+                            .run
+                            .as_ref()
+                            .is_some_and(crate::paid_key::recovering);
+                        let wake = if paid {
+                            reset
+                        } else {
+                            self.live_spend_limit()
+                                .map_or(reset, |detail| detail.limit.resets_at_ms)
+                        };
+                        next_wake(now, wake)
+                    }
                 };
                 Some(Timer {
                     run_id,
@@ -464,7 +494,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             question.filter(|_| self.spend_limit_timer.is_some())
         {
             let id = RunId(question.run_id().to_owned());
-            if let Some(budget) = self.budget_for(&id, StoreRunMode::RecheckSpendLimit) {
+            if let Some(budget) = self.budget_for(&id, StoreRunMode::RecheckSpendLimit).await {
                 budget.recover_spend_check(&question);
                 if watches_roster && self.spend_roster.is_none() {
                     self.spend_roster = budget.spend_roster_changes();

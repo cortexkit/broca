@@ -1,7 +1,7 @@
 use super::with_account_service_tiers;
 use broca_module::chat_parts::PartFolder;
 use broca_module::sealed_history::offer::HistoryStores;
-use cortexkit_role_llm_runner::capabilities::CARD_WITHDRAWAL;
+use cortexkit_role_llm_runner::capabilities::{CARD_WITHDRAWAL, ON_SPEND_LIMIT, SELECTED_TURN};
 
 fn stores() -> HistoryStores {
     HistoryStores::reading(&[PartFolder {
@@ -19,8 +19,11 @@ fn served_role_description_pins_the_complete_writer_reply() {
         true,
     ));
     reply.role = stores().declare(reply.role);
-    // As `serves::describe` adds it while the clean-up of ended cards is on.
-    reply.role.capabilities.push(CARD_WITHDRAWAL.into());
+    // The service adds these three itself, in this order.
+    reply
+        .role
+        .capabilities
+        .extend([CARD_WITHDRAWAL, ON_SPEND_LIMIT, SELECTED_TURN].map(Into::into));
     let bytes = serde_json::to_string(&reply).unwrap();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden/served_role_describe.json");
@@ -54,8 +57,16 @@ fn the_offer_to_move_chats_adds_only_its_two_groups() {
         members.remove("harness_move"),
         Some(json!({"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]}))
     );
-    // The names that the reader of parts takes, which reads every store alike.
-    let readable = broca_session_store::session::readable_features();
+    // The names that the reader of parts takes, which reads every store alike, and that of an
+    // import that keeps a reply's text.
+    let mut readable = broca_session_store::session::readable_features().to_vec();
+    if broca_session_loop::compaction::writes_reply_cleaning_6() {
+        readable.push("reply-section-signs/v1");
+    }
+    // Readers refuse the whole answer when a list has more than 64 names, and then no chat can
+    // change its runner any more. The contract has to allow more, in the programs that people have
+    // installed, before this build may name them.
+    assert!(readable.len() <= 60, "{} names", readable.len());
     assert_eq!(
         members.remove("sealed_history"),
         Some(json!({
@@ -69,7 +80,10 @@ fn the_offer_to_move_chats_adds_only_its_two_groups() {
         let from = list.len() - added.len();
         assert_eq!(list.split_off(from), added);
     };
-    take("/capabilities", &[CARD_WITHDRAWAL]);
+    take(
+        "/capabilities",
+        &[CARD_WITHDRAWAL, ON_SPEND_LIMIT, SELECTED_TURN],
+    );
     take("/capabilities", &[HARNESS_MOVE, SEALED_HISTORY]);
     let methods = [HARNESS_MOVE, SEALED_HISTORY].map(|group| group_ops(group).unwrap());
     take("/majors/0/ops", &methods.concat());

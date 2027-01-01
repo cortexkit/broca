@@ -53,6 +53,7 @@ pub(crate) fn undelivered(
         outcome: cortexkit_role_llm_runner::send::states::NOT_DELIVERED,
         reason: Some(reason),
         cause: None,
+        detail: None,
     }
 }
 

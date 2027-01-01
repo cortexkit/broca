@@ -103,7 +103,7 @@ struct Router {
     invalid_account: AtomicBool,
     override_answer: Mutex<Option<(&'static str, Value)>>,
     observe_failures: AtomicUsize,
-    panic_on_attempt: AtomicBool,
+    panic_on_attempt: AtomicUsize,
     fail_attempts: AtomicBool,
     check_pending: Mutex<Option<Arc<SystemOneStore>>>,
     pending_seen: AtomicBool,
@@ -166,7 +166,7 @@ impl Router {
             invalid_account: AtomicBool::new(false),
             override_answer: Mutex::new(None),
             observe_failures: AtomicUsize::new(0),
-            panic_on_attempt: AtomicBool::new(false),
+            panic_on_attempt: AtomicUsize::new(0),
             fail_attempts: AtomicBool::new(false),
             check_pending: Mutex::new(None),
             pending_seen: AtomicBool::new(false),
@@ -414,8 +414,13 @@ impl RoutingTransport for Router {
                 answer
             }
             "route.account_observe" => {
-                if params["kind"] == "attempt"
-                    && self.panic_on_attempt.swap(false, Ordering::SeqCst)
+                if matches!(
+                    params["kind"].as_str(),
+                    Some("attempt" | "credential_refused")
+                ) && self
+                    .panic_on_attempt
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    == Ok(1)
                 {
                     panic!("crash at post-provider observation delivery");
                 }
@@ -599,6 +604,36 @@ struct RoutedRig {
     catalog: Arc<FrozenCatalog>,
 }
 
+fn fixture_journal(rig: &RoutedRig) -> Value {
+    let row = rig.store.routing(STORE_ROLE, "routed").unwrap().unwrap();
+    serde_json::from_str(&row.runs).unwrap()
+}
+
+fn save_fixture_journal(rig: &RoutedRig, journal: &Value) {
+    assert!(rig
+        .store
+        .claim_routing_recovery(
+            STORE_ROLE,
+            "routed",
+            &rig.service.owner,
+            rig.router.now() as i64,
+        )
+        .unwrap());
+    assert!(rig
+        .store
+        .save_routing_runs(
+            STORE_ROLE,
+            "routed",
+            &rig.service.owner,
+            &journal.to_string(),
+            true,
+        )
+        .unwrap());
+    rig.store
+        .release(STORE_ROLE, "routed", &rig.service.owner)
+        .unwrap();
+}
+
 fn routed_rig(run_reports: bool, fields: bool) -> RoutedRig {
     let store = Arc::new(SystemOneStore::open_in_memory().unwrap());
     routed_rig_with_store(store, Router::new(run_reports, fields))
@@ -774,7 +809,9 @@ async fn audit_paid_answer_is_committed_before_observation_crash() {
         }
         rig.provider
             .script("paid", vec![Script::Answer(answered(Some(7)))]);
-        router.panic_on_attempt.store(crash, Ordering::SeqCst);
+        router
+            .panic_on_attempt
+            .store(usize::from(crash), Ordering::SeqCst);
         router.fail_attempts.store(!crash, Ordering::SeqCst);
         let first = call(&rig, &routed_request(&["paid"])).await;
         if !crash {
@@ -938,12 +975,12 @@ async fn audit_invalid_routing_answer_is_permanent_internal_error() {
 #[tokio::test]
 async fn audit_unservable_reselection_preserves_original_decision() {
     let rig = routed_rig(true, true);
-    *rig.router.models.lock().unwrap() = vec![JEV.into(), "openai/gated".into()];
-    rig.provider.script("x", vec![Script::AccountError]);
+    *rig.router.models.lock().unwrap() = vec![CLEF.into(), "openai/gated".into()];
+    rig.provider.script("x", vec![billing::workers_payment()]);
     let params = routed_request(&["x"]);
     let reply: Value = serde_json::from_str(call(&rig, &params).await.unwrap().get()).unwrap();
     assert_eq!(reply["decision_id"], "decision-0");
-    assert_eq!(reply["model"], JEV);
+    assert_eq!(reply["model"], CLEF);
     assert_eq!(
         rig.router.bodies("route.report").last().unwrap()["outcome"],
         "launch_failed"
@@ -1971,10 +2008,13 @@ async fn routed_unknown_spend_uses_the_charge_ceiling_on_resend() {
 #[tokio::test]
 async fn routed_account_failure_reselects_once_before_any_answer() {
     let rig = routed_rig(true, true);
-    *rig.router.models.lock().unwrap() = vec![JEV.into(), CLEF.into()];
+    *rig.router.models.lock().unwrap() = vec![CLEF.into(), JEV.into()];
     rig.provider.script(
         "retry",
-        vec![Script::AccountError, Script::Answer(answered(Some(7)))],
+        vec![
+            billing::workers_payment(),
+            Script::Answer(answered(Some(7))),
+        ],
     );
     rig.provider
         .script("second", vec![Script::Answer(answered(Some(11)))]);
@@ -1985,7 +2025,7 @@ async fn routed_account_failure_reselects_once_before_any_answer() {
             .get(),
     )
     .unwrap();
-    assert_eq!(reply["model"], CLEF);
+    assert_eq!(reply["model"], JEV);
     assert_eq!(reply["decision_id"], "decision-1");
     assert_eq!(rig.router.bodies("route.select").len(), 2);
     assert_eq!(
@@ -2144,11 +2184,17 @@ async fn routed_account_failure_after_answer_is_frozen_and_replayed() {
 #[tokio::test]
 async fn routed_second_account_failure_cannot_reselect_again() {
     let rig = routed_rig(true, true);
-    rig.provider.script("bad", vec![Script::AccountError]);
+    *rig.router.models.lock().unwrap() = vec![CLEF.into(), CLEF.into()];
+    rig.provider.script("bad", vec![billing::workers_payment()]);
     let params = routed_request(&["bad"]);
     let first = call(&rig, &params).await.unwrap();
     assert_eq!(rig.router.bodies("route.select").len(), 2);
     assert_eq!(rig.provider.calls("bad"), 2);
+    let reports = rig.router.bodies("route.report");
+    assert_eq!(reports.len(), 2);
+    assert!(reports
+        .iter()
+        .all(|report| report["refusal_class"] == "credential_refused"));
     rig.router.clear();
     assert_eq!(call(&rig, &params).await.unwrap().get(), first.get());
     assert!(rig.router.calls.lock().unwrap().is_empty());

@@ -9,7 +9,9 @@ use broca_provider::spec::CostSchedule;
 use broca_provider::wire::CacheTtl;
 use broca_records::record::AuthSelection;
 use broca_session_loop::account_move::{AccountContinue, Answer, Sending, Wall};
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, RunBudget};
+use broca_session_loop::spend_limit::{
+    BudgetOwner, BudgetReply, HoldRelease, ModelDispatch, Question, RunBudget,
+};
 
 tokio::task_local! {
     static SPENDING: Arc<Spending>;
@@ -29,6 +31,7 @@ struct Owner {
     own_price: Option<f64>,
     missing_write: Option<&'static str>,
     requests: Mutex<Vec<VerdictRequest>>,
+    releases: Mutex<Vec<ModelDispatch>>,
 }
 
 impl Owner {
@@ -139,14 +142,15 @@ impl BudgetOwner for Owner {
             Verdict::allow_with_hold("run-hold", harness_now() + 60_000)
         })
     }
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, release: HoldRelease<'_>) -> bool {
+        self.releases.lock().unwrap().push(release.dispatch);
         true
     }
 }
 
 struct Spending {
     owner: Arc<Owner>,
-    budget: RunBudget,
+    budget: Arc<RunBudget>,
     /// Models the catalog no longer sells at the level their render froze.
     gone: Vec<&'static str>,
     /// The catalog drops `gone` only once a fallback was reserved.
@@ -264,6 +268,7 @@ struct Case {
     gone: Vec<&'static str>,
     gone_later: bool,
     not_loaded: bool,
+    check_released_dispatch: bool,
 }
 
 fn at(level: LogicalServiceTier) -> Case {
@@ -294,9 +299,14 @@ async fn spend_from(
         own_price: case.own_price,
         missing_write: case.missing_write,
         requests: Default::default(),
+        releases: Default::default(),
     });
+    let budget = Arc::new(RunBudget::new(owner.clone(), bind()));
+    if case.check_released_dispatch {
+        budget.recover_model_dispatch(ModelDispatch::NothingSent);
+    }
     let spending = Arc::new(Spending {
-        budget: RunBudget::new(Arc::clone(&owner) as _, bind()),
+        budget: budget.clone(),
         owner: Arc::clone(&owner),
         gone: case.gone,
         gone_later: case.gone_later,
@@ -321,6 +331,18 @@ async fn spend_from(
             }),
         )
         .await;
+    if case.check_released_dispatch {
+        let run = source
+            .records
+            .iter()
+            .find_map(|record| match record {
+                Record::RunStart(start) => Some(start.run_id.as_str()),
+                _ => None,
+            })
+            .expect("the test turn started");
+        budget.release(run, || async { Ok(None) }).await;
+        assert_eq!(*owner.releases.lock().unwrap(), [ModelDispatch::Sent]);
+    }
     let retries = retries.lock().unwrap().clone();
     let asked = owner.asked();
     (source, retries, asked)
@@ -433,6 +455,22 @@ async fn a_second_fallback_send_reserves_under_the_next_id() {
     assert_eq!(retries.len(), 2);
     let ids: Vec<_> = asked.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["step-1", "step-1:fallback-1", "step-1:fallback-2"]);
+}
+
+#[tokio::test]
+async fn failed_model_handoffs_do_not_release_the_turn_hold_as_unused() {
+    let reject = || attempted(rejected(400, &wrong_model_body()), complete());
+    for (steps, count, fallback) in [
+        (vec![reject()], 1, false),
+        (vec![vec![]], 1, false),
+        (vec![refusal(), reject(), reject()], 3, true),
+    ] {
+        let mut case = at(Fast);
+        case.check_released_dispatch = true;
+        let (source, retries, _) = spend(case, steps).await;
+        assert_eq!(source.outcome.requests.len(), count);
+        assert_eq!(!retries.is_empty(), fallback);
+    }
 }
 
 /// A round goes on to later steps, each reserved at the round's model. Once that model can't be

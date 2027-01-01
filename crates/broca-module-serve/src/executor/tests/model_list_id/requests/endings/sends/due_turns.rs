@@ -37,12 +37,14 @@ pub(super) async fn send_status(broca: &Broca, id: &str) -> Value {
             outcome,
             reason,
             cause,
+            detail,
         }) => {
-            let reply = broca_wire::ordered_send_ended_reply_with_cause(
+            let reply = broca_wire::ordered_send_ended_reply_with_detail(
                 &submission_id,
                 outcome,
                 reason,
                 cause,
+                detail.as_deref(),
             );
             serde_json::to_value(reply).unwrap()
         }
@@ -126,14 +128,20 @@ async fn pending_ends_due_turns_using_only_settings_frozen_before_the_turn() {
                 assert_eq!(ended.reason, json!({"kind": "catalog_withdrawn"}));
                 assert_eq!(status["error"]["provider_code"], "catalog_withdrawn");
                 assert_eq!(status["error"]["cause"], "model_list_replaced");
+                let error = json!({
+                    "class": "transient",
+                    "message": "The model list changed. Nothing was sent.",
+                    "provider_code": "catalog_withdrawn",
+                    "cause": "model_list_replaced",
+                });
                 assert_eq!(
                     terminal.failure,
-                    Some(json!({"run_id": "due", "error": status["error"]}))
+                    Some(json!({"run_id": "due", "error": error}))
                 );
                 let send = send_status(&broca, "due").await;
                 assert_eq!(send["state"], "not_delivered");
                 let answers = broca.answers("due").await;
-                assert_ended_with(&answers, &status["error"], ended.at_ms);
+                assert_ended_without_request(&answers, &error, ended.at_ms);
                 if !remembered {
                     capture_sample("pending-frozen-due", &json!({"send": send, "run": answers}));
                 }
@@ -189,7 +197,7 @@ pub(super) async fn undelivered(broca: &Broca, model: &mut Model, cause: Option<
         end.failure,
         Some(json!({"run_id": "due", "error": error.clone()}))
     );
-    assert_ended_with(&answers, &error, ended.at_ms);
+    assert_ended_without_request(&answers, &error, ended.at_ms);
 
     let send = send_status(broca, "due").await;
     assert_eq!(send["state"], "not_delivered", "{send}");
@@ -623,7 +631,7 @@ async fn a_list_withdrawn_after_the_start_ends_the_run_of_a_delivered_send() {
     model.assert_no_request();
     let records = broca.records().await;
     let run = journal(&records, "due");
-    assert_ended_with(&answers, &sampled(None), run.ended_at_ms.unwrap());
+    assert_ended_without_request(&answers, &sampled(None), run.ended_at_ms.unwrap());
     assert_eq!(run.trust_id.as_deref(), Some(A));
     assert!(run.attempts.is_empty());
     let ends = |record: &Record| matches!(record, Record::Retraction(_) | Record::SendEnded(_));

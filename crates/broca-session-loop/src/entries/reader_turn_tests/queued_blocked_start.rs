@@ -70,7 +70,7 @@ impl BudgetOwner for NoSpendingCalls {
         panic!("a blocked fresh start has nothing to reserve or recheck")
     }
 
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: crate::spend_limit::HoldRelease<'_>) -> bool {
         panic!("a blocked fresh start has nothing to release")
     }
 }

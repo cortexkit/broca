@@ -172,6 +172,21 @@ pub(super) fn starting_record<P, T>(
         }
         return Ok(Some((end, StartsAt::Refused)));
     }
+    if let Some(declined) = declined_at_admission(seams) {
+        let (reason, starts_at) = if seams.cancel.is_cancelled() {
+            (RunFinishReason::Cancelled, StartsAt::Cancelled)
+        } else {
+            (RunFinishReason::Error, StartsAt::Refused)
+        };
+        let mut end = super::close_out::unstepped_end(run_id, reason, (seams.now_ms)());
+        if let Record::RunEnd(end) = &mut end {
+            if reason == RunFinishReason::Error {
+                end.error = Some(declined.error().into());
+                end.usage = None;
+            }
+        }
+        return Ok(Some((end, starts_at)));
+    }
     let Some(evidence) = seams
         .account_continue
         .and_then(|accounts| accounts.spend_at_admission())
@@ -186,6 +201,12 @@ pub(super) fn starting_record<P, T>(
     }
     let pause = spend_pause(seams, admission, Box::new(evidence.clone()), None);
     Ok(Some((Record::Pause(pause), StartsAt::Paused)))
+}
+
+pub(super) fn declined_at_admission<'a, P, T>(
+    seams: &'a Seams<'_, P, T>,
+) -> Option<&'a broca_protocol::SpendDeclined> {
+    seams.account_continue?.spend_declined_at_admission()
 }
 
 /// A fresh run whose start's batch held its spending pause is paused. Its compaction state is set
@@ -418,6 +439,7 @@ fn dispatch_blocked(
     asked_at: u64,
 ) -> Result<Option<Box<Pause>>, CheckError> {
     let message = match error {
+        DispatchBlocked::Declined(declined) => return Err(CheckError::Declined(declined)),
         DispatchBlocked::AwaitingVerdict => {
             return Ok(Some(Box::new(Pause {
                 run_id: run_id.to_owned(),
@@ -480,6 +502,7 @@ pub(super) enum CheckError {
     Read(LoopError),
     Request(Box<ProviderError>),
     ExactEnded(Box<ProviderError>, Option<Value>),
+    Declined(broca_protocol::SpendDeclined),
     PayerWaitInterrupted,
 }
 
@@ -558,6 +581,10 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
             routed_first_step::Price::Full
         };
     if matches!(granted, routed_first_step::Price::Covered) {
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        if let Some(placement) = budget.exact_placement(&admission.run_id) {
+            crate::billing_evidence::grant(&admission.run_id, step, placement);
+        }
         return exact_check_result(seams, admission, super::spend_check::ResultOfCheck::Ready);
     }
     // Keep the original counts for a wake: the two possible models do not
@@ -625,6 +652,7 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
                 Recheck::Ready => None,
                 Recheck::Refused(next) => Some(replacement(seams, admission, next, saved.ts_ms)),
                 Recheck::Waiting => Some(saved),
+                Recheck::Declined(declined) => return Err(CheckError::Declined(declined)),
             });
         }
     }
@@ -725,6 +753,7 @@ fn exact_check_result<P, T>(
         ResultOfCheck::Ended(error, causes) => Err(CheckError::ExactEnded(error, causes)),
         ResultOfCheck::PayerRefused(error) => Err(CheckError::Request(error)),
         ResultOfCheck::PayerWaitInterrupted => Err(CheckError::PayerWaitInterrupted),
+        ResultOfCheck::Declined(declined) => Err(CheckError::Declined(declined)),
     }
 }
 
@@ -765,6 +794,13 @@ async fn recorded_question<W: Writer>(
     for (_, record) in records.into_iter().rev() {
         match record {
             Record::StepEnd(end) if end.run_id == run_id && end.stopped != Some(true) => break,
+            Record::Attempt(attempt)
+                if attempt.run_id == run_id
+                    && attempt.step_id == step
+                    && attempt.prepaid_refusal.is_some() =>
+            {
+                break
+            }
             Record::Pause(pause)
                 if pause.run_id == run_id && pause.reason == PauseReason::SpendLimit =>
             {
@@ -805,6 +841,7 @@ pub(super) enum Wake<P> {
     /// The run ends with this error instead of waiting on.
     Ended(Box<ProviderError>),
     ExactEnded(Box<ProviderError>, Option<Value>),
+    Declined(broca_protocol::SpendDeclined),
 }
 
 /// The fallback the running refusal round goes to, if there is one, and whether the round has
@@ -839,6 +876,14 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
         Ok(linked) => linked,
         Err(error) => return Ok(Wake::Ended(error)),
     };
+    let run = run_state(writer);
+    if run.paused == Some(PauseReason::SpendCheck)
+        && run.key_search().is_some()
+        && run.step_spend_question().is_none()
+    {
+        // A reader without key search support checks the step on the present sign-in as usual.
+        return Ok(Wake::Ready(None));
+    }
     if let Some(wake) = wake_exact(writer, seams, admission, linked.as_ref()).await? {
         return Ok(wake);
     }
@@ -1088,6 +1133,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             }
             match rechecked {
                 Recheck::Ready => Wake::Ready(None),
+                Recheck::Declined(declined) => Wake::Declined(declined),
                 Recheck::Refused(next)
                     if evidence.is_none_or(|prior| {
                         next.request_id != prior.request_id
@@ -1149,6 +1195,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                     Wake::Waiting
                 }
                 Some(AtWall::Ended(error)) => Wake::Ended(error),
+                Some(AtWall::SpendDeclined(declined)) => Wake::Declined(declined),
                 _ => Wake::Waiting,
             }
         }
@@ -1209,6 +1256,7 @@ async fn wake_exact<W: Writer, P, T>(
             ResultOfCheck::Ended(error, causes) => Wake::ExactEnded(error, causes),
             ResultOfCheck::PayerRefused(error) => Wake::Ended(error),
             ResultOfCheck::PayerWaitInterrupted => Wake::PayerWaitInterrupted,
+            ResultOfCheck::Declined(declined) => Wake::Declined(declined),
             ResultOfCheck::Limit(next, _)
                 if next.request_id != limit.request_id
                     || (next.detail.card_id.is_some()
@@ -1282,5 +1330,6 @@ async fn wake_exact<W: Writer, P, T>(
         ResultOfCheck::Ended(error, causes) => Wake::ExactEnded(error, causes),
         ResultOfCheck::PayerRefused(error) => Wake::Ended(error),
         ResultOfCheck::PayerWaitInterrupted => Wake::PayerWaitInterrupted,
+        ResultOfCheck::Declined(declined) => Wake::Declined(declined),
     }))
 }

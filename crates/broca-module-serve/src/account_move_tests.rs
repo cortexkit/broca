@@ -917,6 +917,7 @@ async fn admit_chatgpt_resume_capturing_requests(
                 moved_here: false,
                 send_disabled_tools: false,
                 selected_turn: false,
+                queued: false,
             },
             &history,
         )
@@ -960,7 +961,7 @@ impl broca_session_loop::spend_limit::BudgetOwner for NoVerdicts {
     ) -> broca_session_loop::spend_limit::BudgetReply {
         unreachable!("routing, not the runner, checks the admission")
     }
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
         true
     }
 }
@@ -1858,6 +1859,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
                 moved_here,
                 send_disabled_tools: false,
                 selected_turn: false,
+                queued: false,
             },
             &history,
         )

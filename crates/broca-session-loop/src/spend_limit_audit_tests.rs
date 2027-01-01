@@ -98,7 +98,7 @@ impl BudgetOwner for Owner {
         }
         reply
     }
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: crate::spend_limit::HoldRelease<'_>) -> bool {
         true
     }
 }
@@ -337,7 +337,8 @@ impl BudgetOwner for HoldsByRequestId {
         };
         BudgetReply::answer(Verdict::allow_with_hold(hold, 60_000))
     }
-    async fn release(&self, _: &str, hold_id: String) -> bool {
+    async fn release(&self, release: crate::spend_limit::HoldRelease<'_>) -> bool {
+        let hold_id = release.hold_id.to_owned();
         self.released.lock().unwrap().push(hold_id);
         true
     }

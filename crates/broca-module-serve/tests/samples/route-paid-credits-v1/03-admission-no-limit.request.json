@@ -1,0 +1,1 @@
+{"method":"route.account_for","params":{"admission_id":"sample-extra-no-limit","conversation_key":"sample-extra-no-limit","initial_input_bytes":4096,"model":"model-c","provider":"example-subscription"}}

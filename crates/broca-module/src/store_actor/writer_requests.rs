@@ -75,6 +75,31 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         // A seal's own deletions come due a grace period after it, but earlier ones may be due.
         let seals = matches!(request, Request::Seal { .. });
+        let may_start = match &request {
+            Request::Append { records, .. } => {
+                records.iter().any(|r| matches!(r, Record::RunStart(_)))
+            }
+            Request::Hold { .. } => true,
+            _ => false,
+        };
+        if may_start {
+            if let Some(permit) = self.run.as_mut().and_then(|run| run.folder_permit.as_mut()) {
+                if permit.before_append().is_err() {
+                    use broca_session_store::{backend::BackendError, session::SessionError};
+                    let error = SessionError::Backend(BackendError::Fenced);
+                    match request {
+                        Request::Append { reply, .. } => {
+                            let _ = reply.send(Err(error));
+                        }
+                        Request::Hold { reply, .. } => {
+                            let _ = reply.send(Err(error));
+                        }
+                        _ => unreachable!("checked the start request"),
+                    }
+                    return;
+                }
+            }
+        }
         let retry = self.serve_run_writer(Some(request)).await;
         if let Some(run) = retry {
             if self.terminal_spending.verified_end(&run) {
@@ -88,6 +113,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         self.close_releases_of_closing_run();
         self.answer_admission();
+        if may_start && !self.session.poisoned() {
+            if let Some(permit) = self.run.as_mut().and_then(|run| run.folder_permit.as_mut()) {
+                // The write request ended without applying RunStart. The actor can still
+                // have a tentative run while its executor handles the refusal.
+                permit.append_refused();
+            }
+        }
         self.refresh_warm_config();
         if seals {
             self.collect_due = true;
@@ -113,7 +145,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         // RunEnd clears pending prepaid refusal evidence. Remember the restriction before
         // serving the writer, but carry it to spending cleanup only for a committed cancellation.
-        let marked_before_write = self.unfinished_run().is_some_and(|run| run.is_marked());
+        let marked_before_write = self
+            .unfinished_run()
+            .is_some_and(broca_session_loop::inert::held_run);
         let disputed = self
             .run
             .as_ref()

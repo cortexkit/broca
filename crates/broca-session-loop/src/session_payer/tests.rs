@@ -932,7 +932,7 @@ async fn ordinary_attribution_and_incomparable_parents_leave_the_ordinary_run_un
             self.0.fetch_add(1, Ordering::Relaxed);
             BudgetReply::answer(Verdict::allow())
         }
-        async fn release(&self, _: &str, _: String) -> bool {
+        async fn release(&self, _: crate::spend_limit::HoldRelease<'_>) -> bool {
             true
         }
     }

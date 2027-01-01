@@ -5,6 +5,9 @@
 //! shows here.
 
 use super::*;
+
+#[path = "paid_routing_replay.rs"]
+mod paid_routing_replay;
 use broca_protocol::{AttemptAccountLimit, AttemptAccountObservation, AttemptOutcome};
 use broca_subc::vault::ScopedCredential;
 use std::sync::atomic::AtomicUsize;
@@ -1556,6 +1559,7 @@ async fn a_routing_answer_names_the_credential_and_the_decision() {
                 admission_id: Some("run-1".into()),
                 decision_id: Some("acd-7".into()),
                 routed_ref: None,
+                paid_credits: None,
             },
             view_digest: "vault-view-1".into(),
         }
@@ -2214,6 +2218,7 @@ async fn auth_required_admits_for_a_fresh_login() {
             admission_id: None,
             decision_id: Some("acd-9".into()),
             routed_ref: None,
+            paid_credits: None,
         })
     );
 }
@@ -3179,6 +3184,7 @@ async fn legacy_unheld_admissions_never_start_reporters() {
             admission_id: Some("fabricated-by-an-older-runner".into()),
             decision_id: None,
             routed_ref: None,
+            paid_credits: None,
         };
         let started = report_key_limit(Arc::clone(&client), &decision);
         drop(client);
@@ -3219,6 +3225,7 @@ fn attempt_with_headers_matches_routings_pinned_body() {
             ]),
             limit: None,
             model_retired: None,
+            empty_balance_proof: None,
         },
     );
     assert_eq!(
@@ -3259,6 +3266,7 @@ fn account_limit_exhausted_uses_receipt_time_not_attempt_end() {
                 limit_window: None,
             }),
             model_retired: None,
+            empty_balance_proof: None,
         },
     );
     observed.ts_ms = 19_000;
@@ -3294,6 +3302,7 @@ fn account_limit_exhausted_matches_routings_pinned_body() {
             ratelimit_headers: BTreeMap::new(),
             limit: Some(limit.clone()),
             model_retired: None,
+            empty_balance_proof: None,
         },
     );
     observed.ts_ms = (NOW + 1_000) as u64;
@@ -3378,6 +3387,7 @@ fn headers_pass_through_unknown_names_and_odd_values_verbatim() {
             ratelimit_headers: odd.clone(),
             limit: None,
             model_retired: None,
+            empty_balance_proof: None,
         },
     );
     let body = attempt_body("e", "adm", &observed, None);
@@ -3894,7 +3904,7 @@ fn terminal_error(extra: Value) -> broca_protocol::ProviderError {
 }
 
 #[tokio::test]
-async fn credential_refused_billing_precedes_finish_for_every_routed_method() {
+async fn credential_refused_without_balance_proof_does_not_block_any_method() {
     for method in ["apikey", "oauth", "chatgpt"] {
         for code in [
             "billing_exhausted",
@@ -3908,31 +3918,69 @@ async fn credential_refused_billing_precedes_finish_for_every_routed_method() {
                 Some("vault-key"),
             )
             .await;
-            assert_eq!(
-                reports
-                    .iter()
-                    .map(|body| body["kind"].clone())
-                    .collect::<Vec<_>>(),
-                vec![
-                    json!("admission_started"),
-                    json!("attempt"),
-                    json!("credential_refused"),
-                    json!("run_finished")
-                ],
-                "{method}: {code}"
-            );
-            assert_eq!(reports[2]["admission_id"], "adm-refused");
-            assert_eq!(reports[2]["credential_id"], "vault-key");
-            assert_eq!(reports[2]["provider_code"], code);
-            assert!(reports[2].get("retry_at_ms").is_none());
-            assert_ne!(reports[2]["event_id"], reports[3]["event_id"]);
-            assert_eq!(
-                reports[2]["event_id"],
-                format!(
-                    "{}:credential_refused",
-                    reports[3]["event_id"].as_str().unwrap()
-                )
-            );
+            assert_eq!(reports.len(), 3, "{method}: {code}: {reports:?}");
+            assert_eq!(reports[0]["kind"], "admission_started");
+            assert_eq!(reports[1]["kind"], "attempt");
+            assert_eq!(reports[2]["kind"], "run_finished");
+        }
+    }
+}
+
+#[tokio::test]
+async fn credential_refused_proof_must_name_the_terminal_key() {
+    use broca_protocol::provider::EmptyBalanceProof;
+
+    for (proof, credential, reports_refusal) in [
+        (Some(EmptyBalanceProof::OpenAi), "credential-a", true),
+        (Some(EmptyBalanceProof::OpenAi), "credential-b", false),
+        (None, "credential-a", false),
+    ] {
+        let routing = Arc::new(FakeRouting {
+            backoff: true,
+            credential_refused: true,
+            ..FakeRouting::default()
+        });
+        let reporter = RunReporter::start(
+            Arc::new(client(&routing)),
+            "admitted".into(),
+            "run".into(),
+            None,
+            Arc::new(AtomicU64::new(3)),
+            next_session_id(),
+        );
+        let mut selection = continue_selection();
+        selection.auth_method = Some("apikey".into());
+        reporter.admitted_on("acct-a".into(), "credential-a".into());
+        let mut failed = attempt(
+            Some(429),
+            AttemptAccountObservation {
+                empty_balance_proof: proof,
+                ..Default::default()
+            },
+        );
+        failed.sent_at_ms = Some(NOW as u64);
+        failed.transport = Some("https".into());
+        reporter.attempt_recorded_on(2, &failed, Some(&selection));
+        let error = terminal_error(json!({"provider_code":"billing_exhausted","status":429}));
+        reporter.terminal_credential_refused(3, &error, Some("apikey"), Some(credential));
+        reporter.finish(3, RunFinishReason::Error);
+        let reports = broca_test_support::wait_until("payment release report", || async {
+            let reports = routing.observed();
+            if reports
+                .last()
+                .is_some_and(|body| body["kind"] == "run_finished")
+            {
+                Ok(reports)
+            } else {
+                Err(format!("reports: {reports:?}"))
+            }
+        })
+        .await;
+        assert_eq!(reports.len(), 2 + usize::from(reports_refusal));
+        if reports_refusal {
+            assert_eq!(reports[1]["kind"], "credential_refused");
+            assert_eq!(reports[1]["credential_id"], credential);
+            assert_eq!(reports[1]["provider_code"], "billing_exhausted");
         }
     }
 }
@@ -4003,16 +4051,16 @@ async fn credential_refused_auth_without_provider_code_still_blocks_key() {
 
 #[tokio::test]
 async fn credential_refused_excludes_resettable_and_transient_limits() {
-    for (code, class, refused, attempt_kind, backoff) in [
-        ("billing_exhausted", "permanent", true, "attempt", false),
+    for (code, class, attempt_kind, backoff) in [
+        // A billing code alone does not prove that the key's prepaid balance is empty.
+        ("billing_exhausted", "permanent", "attempt", false),
         (
             "account_limit_exhausted",
             "transient",
-            false,
             "account_limit_exhausted",
             false,
         ),
-        ("rate_limited", "transient", false, "attempt", true),
+        ("rate_limited", "transient", "attempt", true),
     ] {
         let reports = terminal_credential_reports(
             terminal_error(
@@ -4028,7 +4076,7 @@ async fn credential_refused_excludes_resettable_and_transient_limits() {
                 .iter()
                 .filter(|body| body["kind"] == "credential_refused")
                 .count(),
-            usize::from(refused),
+            0,
             "{code}"
         );
         assert_eq!(
@@ -4114,6 +4162,7 @@ async fn an_attempt_is_reported_only_once_its_record_is_durable_and_in_order() {
             ratelimit_headers: headers(&[("anthropic-ratelimit-unified-5h-utilization", "0.25")]),
             limit: None,
             model_retired: None,
+            empty_balance_proof: None,
         },
     );
     let second = attempt(Some(200), AttemptAccountObservation::default());
@@ -4665,6 +4714,113 @@ fn a_continue_request_is_built_from_the_wall_and_the_runs_selection() {
         serde_json::to_value(&request).unwrap()["exhausted"]["retry_after_s"],
         604_800
     );
+}
+
+#[test]
+fn paid_continuation_repeats_identical_bytes_until_a_confirmed_hold() {
+    use cortexkit_role_routing::account_continue::parse_continue_request;
+    use cortexkit_role_routing::capabilities::{
+        ACCOUNT_CONTINUE, ACCOUNT_CONTINUE_BILLING, ACCOUNT_FOR_CARD,
+    };
+    use cortexkit_role_routing::describe::RoleDescribe;
+
+    let selection = continue_selection();
+    let config = continue_config();
+    let mut wall = continue_wall(&selection, &config, &[], false);
+    wall.limit_window = "billing_exhausted";
+    wall.resets_at_ms = None;
+    let build = |hold_seq| paid_continue_request(&wall, hold_seq).unwrap();
+    let request = build(None);
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(
+        json["exhausted"],
+        json!({
+            "credential_id": "credential-a", "account": "acct-a",
+            "limit_window": "billing_exhausted", "observed_at_ms": NOW as u64,
+        })
+    );
+    assert_eq!(
+        serde_json::to_vec(&request).unwrap(),
+        serde_json::to_vec(&build(None)).unwrap()
+    );
+    assert_ne!(request.selection_id, build(Some(8)).selection_id);
+    assert_ne!(build(Some(8)).selection_id, build(Some(11)).selection_id);
+    assert_eq!(
+        serde_json::to_vec(&build(Some(8))).unwrap(),
+        serde_json::to_vec(&build(Some(8))).unwrap()
+    );
+    let normal = RoleDescribe::new(Vec::new(), false).with_capability(ACCOUNT_CONTINUE);
+    assert!(parse_continue_request(&json, &normal).is_err());
+    assert!(parse_continue_request(
+        &json,
+        &normal.clone().with_capability(ACCOUNT_CONTINUE_BILLING)
+    )
+    .is_ok());
+    assert!(json.get("card").is_none());
+    let mut required = vec![
+        ACCOUNT_CONTINUE,
+        crate::routing_capabilities::ACCOUNT_CONTINUE_RESUME,
+    ];
+    paid_continuation::require(&build(None), true, &mut required);
+    assert_eq!(
+        required,
+        [
+            ACCOUNT_CONTINUE,
+            crate::routing_capabilities::ACCOUNT_CONTINUE_RESUME,
+            ACCOUNT_CONTINUE_BILLING,
+            ACCOUNT_FOR_CARD
+        ]
+    );
+}
+
+#[tokio::test]
+async fn paid_continuation_never_sends_a_cardless_question_without_both_declarations() {
+    use cortexkit_role_routing::capabilities::{
+        ACCOUNT_CONTINUE, ACCOUNT_CONTINUE_BILLING, ACCOUNT_FOR_CARD,
+    };
+    let selection = continue_selection();
+    let config = continue_config();
+    let mut wall = continue_wall(&selection, &config, &[], false);
+    wall.limit_window = "billing_exhausted";
+    wall.resets_at_ms = None;
+    let request = paid_continue_request(&wall, None).unwrap();
+    for (cards, billing) in [(false, true), (true, false), (true, true)] {
+        let mut declared = vec![
+            ACCOUNT_CONTINUE,
+            crate::routing_capabilities::ACCOUNT_CONTINUE_RESUME,
+        ];
+        if cards {
+            declared.push(ACCOUNT_FOR_CARD);
+        }
+        if billing {
+            declared.push(ACCOUNT_CONTINUE_BILLING);
+        }
+        let peer = Arc::new(FakeRouting {
+            declared: Some(declared),
+            ..FakeRouting::default()
+        });
+        let client = RoutingClient::new(peer.clone(), AccountSelectionConfig::default());
+        let ask = || {
+            client.account_continue_for_turn(
+                &request,
+                tokio::time::Instant::now() + Duration::from_secs(3),
+                Some(true),
+            )
+        };
+        if cards && billing {
+            let _ = ask().await;
+            let _ = ask().await;
+            let bytes = peer.request_bytes.lock().unwrap();
+            assert_eq!(bytes.len(), 2);
+            assert_eq!(bytes[0], bytes[1]);
+            let body: Value = serde_json::from_slice(&bytes[0]).unwrap();
+            assert_eq!(body["params"]["card"], "never");
+            assert_eq!(body["params"]["selection_id"], request.selection_id);
+        } else {
+            assert!(matches!(ask().await, ContinueOutcome::NotDeclared));
+            assert!(peer.request_bytes.lock().unwrap().is_empty());
+        }
+    }
 }
 
 #[test]

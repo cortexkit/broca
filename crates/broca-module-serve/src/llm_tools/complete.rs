@@ -1575,7 +1575,8 @@ fn finish_spending(
         }
         _ => return None,
     };
-    let usage = &result.usage;
+    let no_usage = broca_protocol::usage::RunUsage::default();
+    let usage = result.usage.as_ref().unwrap_or(&no_usage);
     let measured = tool_usage(usage);
     let (spend, debit) = match cost_of(usage, frozen) {
         Some(nanos) => (Spend::Measured(usd(nanos)), nanos),
@@ -1605,7 +1606,8 @@ fn finish(
     stop: Option<Stop>,
     ceiling_nanos: u64,
 ) -> FinishedAttempt {
-    let usage = &result.usage;
+    let no_usage = broca_protocol::usage::RunUsage::default();
+    let usage = result.usage.as_ref().unwrap_or(&no_usage);
     let measured = tool_usage(usage);
     let tokens = (measured.input_tokens, measured.output_tokens);
     let ran = usage.steps > 0 || usage.stopped_steps.unwrap_or(0) > 0;

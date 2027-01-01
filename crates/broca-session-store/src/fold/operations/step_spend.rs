@@ -1,6 +1,6 @@
 //! Admission and batch preflight for private spending questions about a provider step.
 
-use broca_records::record::AuthSelection;
+use broca_records::record::{AuthSelection, ACCOUNT_DECISION_ROUTED};
 use serde::Deserialize as _;
 
 use super::{FoldError, Operations, Run};
@@ -161,6 +161,11 @@ impl<'a> QuestionRun<'a> {
                 self.question = None;
             }
             Record::Pause(_) => self.finished = false,
+            Record::KeySearch(search)
+                if !self.finished && self.question.is_some_and(|q| q.precheck_for(search)) =>
+            {
+                self.question = None;
+            }
             Record::AuthRefrozen(auth) if auth.run_id == self.run_id => {
                 self.refrozen_auth = Some(&auth.auth_selection);
             }
@@ -179,9 +184,14 @@ impl<'a> QuestionRun<'a> {
         if question.run_id() != self.run_id {
             return Err("the question does not name this run");
         }
-        // The hold of a queued message or of a routed start can have an id of its own.
+        // A queued placement remains readable for old questions. A key change can place
+        // the run's next question under the admission frozen with the new sign-in instead.
+        // The writer must prove the admission was replaced; the checkpoint only retains the sign-in.
         let placed = match start.queued_placement_id() {
-            Ok(Some(marker)) => question.placement_id() == marker,
+            Ok(Some(marker)) => {
+                question.placement_id() == marker
+                    || self.current_routed_placement() == Some(question.placement_id())
+            }
             Ok(None) => {
                 broca_records::admission_id::is_of_run(question.placement_id(), self.run_id)
             }
@@ -201,6 +211,16 @@ impl<'a> QuestionRun<'a> {
             return Err("the question does not fit the run's provider step");
         }
         Ok(start)
+    }
+
+    fn current_routed_placement(&self) -> Option<&str> {
+        let decision = self.refrozen_auth?.get("account_decision")?;
+        if decision["path"] != ACCOUNT_DECISION_ROUTED {
+            return None;
+        }
+        decision["admission_id"]
+            .as_str()
+            .filter(|id| broca_records::admission_id::is_of_run(id, self.run_id))
     }
 
     fn check_question(&self, question: &StepSpendQuestion) -> Result<(), &'static str> {

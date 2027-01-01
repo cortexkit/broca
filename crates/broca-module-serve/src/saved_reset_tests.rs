@@ -184,8 +184,7 @@ async fn a_run_waits_for_a_saved_reset_and_goes_on_with_its_own_account() {
     run.rig.routing.replies.lock().unwrap().extend([
         Ok(Ok(recorded!("account-continue"))),
         hold(10),
-        answer(json!({"kind":"offer", "credential_id":CRED_A, "account":A,
-            "decision_id":"decision-again", "valid_until_ms":run.after(70)})),
+        answer(credit_offer(A, CRED_A)),
     ]);
     run.rig.status_a.store(429, Ordering::SeqCst);
     let (_, session) = run.rig.session().await;
@@ -221,11 +220,29 @@ async fn a_run_waits_for_a_saved_reset_and_goes_on_with_its_own_account() {
     let moves: Vec<_> = records
         .iter()
         .filter_map(|(_, record)| match record {
-            Record::AuthRefrozen(refrozen) => Some(&refrozen.auth_selection["account_ref"]),
+            Record::AuthRefrozen(refrozen) => Some(&refrozen.auth_selection),
             _ => None,
         })
         .collect();
-    assert_eq!(moves, [A]);
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0]["account_ref"], A);
+    assert_eq!(moves[0]["account_decision"]["paid_credits"], true);
+    wait_for_choice_routing_finishes(&run.rig, 1).await;
+    let requests = run.rig.routing.requests.lock().unwrap();
+    let started: Vec<_> = requests
+        .iter()
+        .filter(|(_, request)| {
+            request["method"] == "route.account_observe"
+                && request["params"]["kind"] == "admission_started"
+        })
+        .collect();
+    assert_eq!(
+        started.len(),
+        2,
+        "the same-account offer is reported as used"
+    );
+    assert_eq!(started[1].1["params"]["served_account_id"], A);
+    assert!(started[1].1["params"].get("paid_credits").is_none());
     assert!(!records
         .iter()
         .any(|(_, record)| matches!(record, Record::Pause(_))));

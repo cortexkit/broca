@@ -21,6 +21,7 @@ pub struct SpendCheckOwner {
     pub extends_unpriced: bool,
     pub reports_limits: bool,
     pub approves_runs: bool,
+    pub releases_unused: bool,
     pub approves_at_placement: bool,
 }
 
@@ -40,6 +41,7 @@ fn first_step_grant_zero_steps_need_the_placement_approval_capability() {
         extends_unpriced: true,
         reports_limits: true,
         approves_runs: false,
+        releases_unused: false,
         approves_at_placement: false,
     };
     assert!(!owner.accepts_named_step(Some(1)));
@@ -99,7 +101,8 @@ impl RunBudget {
         }
     }
 
-    pub(crate) fn writes_spend_checks(&self) -> bool {
+    /// Whether this budget can name and durably repeat an exact step question.
+    pub fn writes_spend_checks(&self) -> bool {
         self.owner.writes_spend_checks()
     }
 

@@ -47,7 +47,7 @@ fn eligible() -> Operations {
     folded(&[start(RUN), started(RUN, 1)])
 }
 
-fn mark(start: &mut crate::record::RunStart) {
+pub(super) fn mark(start: &mut crate::record::RunStart) {
     start.auth_selection = None;
     start.submission_id = Some(format!("sub-{RUN}"));
     start.send_id = Some("fixture-send".into());

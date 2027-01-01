@@ -65,6 +65,7 @@ impl BudgetOwner for Tracker {
             extends_unpriced: false,
             reports_limits: true,
             approves_runs: false,
+            releases_unused: false,
             approves_at_placement: false,
         })
     }
@@ -116,7 +117,13 @@ impl BudgetOwner for Tracker {
         Some(self.answer(scope, request))
     }
 
-    async fn release(&self, request_id: &str, hold_id: String) -> bool {
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        assert_eq!(
+            release.dispatch,
+            broca_session_loop::spend_limit::ModelDispatch::Sent
+        );
+        let request_id = release.run_id;
+        let hold_id = release.hold_id.to_owned();
         self.released
             .lock()
             .unwrap()

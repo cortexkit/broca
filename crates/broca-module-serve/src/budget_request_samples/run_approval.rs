@@ -1,5 +1,5 @@
 use super::*;
-use broca_session_loop::spend_limit::BudgetOwner;
+use broca_session_loop::spend_limit::{BudgetOwner, HoldRelease, ModelDispatch, ReleaseMode};
 
 #[tokio::test]
 async fn run_approval_final_release_does_not_borrow_another_issuers_capability() {
@@ -29,7 +29,13 @@ async fn run_approval_final_release_does_not_borrow_another_issuers_capability()
         .observe_limits(&root);
         assert!(
             client
-                .release_ended_run(RUN, HOLD.into(), Some(OWNER_MODULE))
+                .release(HoldRelease {
+                    run_id: RUN,
+                    hold_id: HOLD,
+                    issuer: Some(OWNER_MODULE),
+                    mode: ReleaseMode::EndedRun,
+                    dispatch: ModelDispatch::Unknown,
+                })
                 .await
         );
         tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, owner)

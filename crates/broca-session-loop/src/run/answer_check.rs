@@ -4,7 +4,7 @@ use crate::answer_check::{self, Cause, Decision, EndFacts};
 use crate::answer_evidence::ReadError;
 
 pub(super) mod optional;
-#[cfg(all(debug_assertions, feature = "test-answer-check"))]
+#[cfg(all(debug_assertions, feature = "test-clock"))]
 mod test_cut;
 use broca_protocol::ContentBlock;
 
@@ -37,7 +37,7 @@ pub(super) async fn transition<W: Writer, P: Provider, T>(
         let Some((plan_manifest, rule)) = answer_check::rule_of(plan.as_deref()) else {
             return Ok(Transition::End);
         };
-        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
         let live_end = offered.is_some();
         let current_tools;
         let offered = match offered {
@@ -84,7 +84,7 @@ pub(super) async fn transition<W: Writer, P: Provider, T>(
         let model_ended = run
             .last_finish_reason
             .is_some_and(|reason| reason.is_natural_end(raw_finish.as_deref()));
-        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
         if live_end && extendable && run.answer_check_step.is_none() && model_ended {
             test_cut::hold("AnswerCheckAfterEnd").await;
         }
@@ -207,7 +207,7 @@ pub(super) async fn transition<W: Writer, P: Provider, T>(
             )
             .await?;
         if let Some(transition) = transition {
-            #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+            #[cfg(all(debug_assertions, feature = "test-clock"))]
             if matches!(transition, Transition::Reminder(_)) {
                 test_cut::hold("AnswerCheckAfterReminder").await;
             }

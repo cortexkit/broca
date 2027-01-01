@@ -28,6 +28,7 @@
 use broca_core::billing::attempt::AttemptEvidence;
 use broca_core::billing::{BillingEvent, BillingRecord};
 use broca_protocol::{BindIdentity, RunId, StepId};
+use broca_records::PaidCreditDetails;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{Operations, RecordedSettings};
 use broca_session_store::idindex::IdKind;
@@ -75,6 +76,8 @@ pub struct BillingInput {
     assistant: Option<Assistant>,
     accounted_cut: Option<u64>,
     settings: Option<RecordedSettings>,
+    /// Whether a step of the run ended, so that its end has to know what the run used.
+    stepped: bool,
     /// Whether the run's log was repaired, which can have lost any of its records.
     repaired: bool,
 }
@@ -97,6 +100,7 @@ impl BillingInput {
             Record::RunStart(start) if start.run_id == run_id => {
                 self.own = true;
                 self.ended = false;
+                self.stepped = false;
                 self.assistant = None;
                 self.accounted_cut = None;
                 self.settings = Some(RecordedSettings::new(seq, start));
@@ -116,6 +120,10 @@ impl BillingInput {
                 let mut billing = members(warmed.billing.as_ref())?;
                 Some(BillingEvent::Warmed {
                     run_id: RunId(warmed.run_id.clone()),
+                    source_payer: billing
+                        .remove("source_payer")
+                        .map(|payer| decode(payer, "a refresh's original payer"))
+                        .transpose()?,
                     admission_id: billing
                         .remove("admission_id")
                         .map(|id| decode(id, "a warm's spending request id"))
@@ -127,6 +135,7 @@ impl BillingInput {
                         .remove("envelope")
                         .map(|envelope| decode(envelope, "a warm's billing envelope"))
                         .transpose()?,
+                    credit_details: PaidCreditDetails::from_billing(warmed.billing.as_ref()),
                     trigger: warmed.trigger.clone(),
                 })
             }
@@ -153,6 +162,7 @@ impl BillingInput {
                     })
             }
             Record::StepEnd(end) => {
+                self.stepped = true;
                 let usage_owned_by_attempt =
                     self.accounted_cut.take() == Some(end.step_id) && end.usage.is_none();
                 let message = self.assistant.take().filter(|message| {
@@ -193,6 +203,7 @@ impl BillingInput {
                         )
                     })?,
                     usage_owned_by_attempt,
+                    credit_details: Default::default(),
                     retries_used: end.retries_used,
                     service_tier_used: end.service_tier_used.clone(),
                     speed_used: end.speed_used.clone(),
@@ -256,10 +267,11 @@ impl BillingInput {
             // end says nothing about this run.
             Record::RunEnd(end) if end.run_id == run_id => {
                 self.ended = true;
-                // A run end that recorded no usage can't be billed: its facts would claim a
-                // total nobody measured. The end a repair writes names none on purpose, and the
-                // attempt facts say what is unknown.
-                if end.usage.is_none() && !end.by_repair() {
+                // A run that ended a step and whose end recorded no usage can't be billed: its
+                // facts would claim a total nobody measured. The end a repair writes names none on
+                // purpose, and the attempt facts say what is unknown. A run that ended before any
+                // step did, as after a no on its spending card, has no total to name.
+                if end.usage.is_none() && self.stepped && !end.by_repair() {
                     return Err(format!("the end of the run {run_id} records no usage"));
                 }
                 Some(BillingEvent::RunFinished {
@@ -290,17 +302,21 @@ fn run_started(
         |part| crate::parts::value(parts, part),
         || "a carried payload is not an object".to_string(),
     )?;
+    let config = Box::new(decode(Value::Object(config), "a run's config")?);
+    let scope = start
+        .scope
+        .clone()
+        .map(|scope| decode(scope, "a run's scope"))
+        .transpose()?;
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    crate::billing_evidence::usage_scope(&start.run_id, scope.as_ref());
     Ok(BillingEvent::RunStarted {
         run_id: RunId(start.run_id.clone()),
         queued_placement_id: queued_placement_id.map(str::to_owned),
         session: session.clone(),
-        config: Box::new(decode(Value::Object(config), "a run's config")?),
+        config,
         ts_ms: start.ts_ms,
-        scope: start
-            .scope
-            .clone()
-            .map(|scope| decode(scope, "a run's scope"))
-            .transpose()?,
+        scope,
     })
 }
 
@@ -417,6 +433,7 @@ pub fn attempt_evidence(records: &[(u64, Record)], run_id: &str) -> Vec<AttemptE
 pub fn attempt_at(seq: u64, record: &Record, run_id: &str) -> Option<AttemptEvidence> {
     match record {
         Record::Attempt(attempt) if attempt.run_id == run_id => Some(AttemptEvidence {
+            credit_details: PaidCreditDetails::from_billing(attempt.billing.as_ref()),
             service_tiers: broca_records::record::AttemptServiceTierEvidence::from_record(
                 attempt.telemetry.as_ref(),
                 attempt.billing.as_ref(),

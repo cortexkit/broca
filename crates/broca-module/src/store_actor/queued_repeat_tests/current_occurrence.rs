@@ -68,6 +68,17 @@ fn retraction(submission_id: &str) -> Record {
 }
 
 async fn retry(actor: &mut Actor, modes: &[&str], text: &str) -> SendOutcome {
+    retry_with_mode(actor, modes, text, false).await
+}
+
+async fn retry_with_mode(
+    actor: &mut Actor,
+    modes: &[&str],
+    text: &str,
+    refuse: bool,
+) -> SendOutcome {
+    let mut request = untooled(text);
+    request.refuse_spend_limit = refuse;
     let (reply, answer) = oneshot::channel();
     assert!(
         !actor
@@ -81,7 +92,7 @@ async fn retry(actor: &mut Actor, modes: &[&str], text: &str) -> SendOutcome {
                     conversation_key: None,
                     title: None,
                     run_id: Some(RunId("r-reused".into())),
-                    request: Box::new(untooled(text)),
+                    request: Box::new(request),
                     kind: RunKind::FreshOrResume,
                     key: SendKey::SendId("reused".into()),
                     skip_materialization: false,
@@ -191,17 +202,17 @@ async fn check_reopen(marked: bool) {
         .unwrap();
     assert_eq!(templated.input, untooled("surviving input").input);
     is_pending(
-        &retry(&mut actor, current, "surviving input").await,
+        &retry_with_mode(&mut actor, current, "surviving input", marked).await,
         "reused",
     );
     assert_eq!(
-        retry(&mut actor, old, "withdrawn input").await,
+        retry_with_mode(&mut actor, old, "withdrawn input", marked).await,
         SendOutcome::SendIdReuse {
             differing: "delivery"
         }
     );
     assert_eq!(
-        retry(&mut actor, current, "withdrawn input").await,
+        retry_with_mode(&mut actor, current, "withdrawn input", marked).await,
         SendOutcome::SendIdReuse { differing: "input" }
     );
     assert_eq!(actor.session.position(), before);

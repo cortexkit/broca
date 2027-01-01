@@ -440,6 +440,12 @@ fn assert_ended_with(answers: &Value, error: &Value, since_ms: u64) {
     assert_ending_answers(answers, error, &awaits);
 }
 
+fn assert_ended_without_request(answers: &Value, error: &Value, since_ms: u64) {
+    let mut projected = error.clone();
+    projected["nothing_ran"] = json!(true);
+    assert_ended_with(answers, &projected, since_ms);
+}
+
 fn assert_ending_answers(answers: &Value, error: &Value, awaits: &Value) {
     for reply in ["status", "result"] {
         assert_eq!(answers[reply]["state"], "error", "{answers}");
@@ -453,7 +459,9 @@ fn assert_ending_answers(answers: &Value, error: &Value, awaits: &Value) {
     let [.., failed, finished] = answers["units"].as_array().unwrap().as_slice() else {
         panic!("{answers}");
     };
-    assert_eq!(&failed[1]["error"], error, "{answers}");
+    let mut event = error.clone();
+    event.as_object_mut().unwrap().remove("nothing_ran");
+    assert_eq!(failed[1]["error"], event, "{answers}");
     assert_eq!(&failed[1]["awaits"], awaits, "{answers}");
     assert_eq!(&finished[1]["awaits"], awaits, "{answers}");
 }

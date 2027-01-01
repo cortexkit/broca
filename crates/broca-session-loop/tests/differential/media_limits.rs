@@ -47,7 +47,7 @@ impl BudgetOwner for SpendRender {
         BudgetReply::answer(Verdict::allow_with_hold(MEDIA_HOLD, harness_now() + 60_000))
     }
 
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
         true
     }
 }

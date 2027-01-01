@@ -122,7 +122,7 @@ impl BudgetOwner for Calls {
         BudgetReply::Unavailable
     }
 
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
         self.spending.fetch_add(1, Ordering::Relaxed);
         false
     }

@@ -37,6 +37,8 @@ use broca_session_store::session::{Session, SessionError};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+#[path = "account_move/paid.rs"]
+mod paid;
 #[path = "account_move/saved_reset.rs"]
 mod saved_reset;
 
@@ -111,6 +113,9 @@ enum Reply {
     },
     /// The account has no credit left.
     Credit,
+    Prepaid {
+        partial: bool,
+    },
 }
 
 /// A request a provider was asked to send.
@@ -189,6 +194,7 @@ fn attempt(ordinal: u32, account: &str, failed: Option<AttemptAccountLimit>) -> 
             ratelimit_headers: Default::default(),
             limit: failed,
             model_retired: None,
+            empty_balance_proof: None,
         }),
     }
 }
@@ -291,6 +297,27 @@ impl Account {
                     "limit_window": "credit",
                 }),
             ),
+            Reply::Prepaid { partial } => {
+                let mut failed = attempt(first_attempt, &self.name, None);
+                failed.http_status = Some(400);
+                failed.transport = Some("https".into());
+                failed.outcome = AttemptOutcome::HttpError;
+                failed.account_observation.failure_received_at_ms = Some(NOW);
+                failed.account_observation.empty_balance_proof =
+                    Some(broca_protocol::provider::EmptyBalanceProof::Anthropic);
+                let mut events = Vec::new();
+                if partial {
+                    events.push(NormalizedEvent::Control(ProviderControl::AssistantMessage {
+                        message: message(step, false),
+                    }));
+                }
+                events.push(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt: failed }));
+                events.push(NormalizedEvent::Control(ProviderControl::Error {
+                    error: serde_json::from_value(json!({"class":"permanent","status":400,"provider_code":"billing_exhausted","message":"no prepaid credit"})).unwrap(),
+                    retries_used: 0,
+                }));
+                events
+            }
         }
     }
 }
@@ -644,6 +671,7 @@ struct Logging<'s, 'b> {
     /// Asks the runner to stop once this many tool batches are durable, so the run pauses for
     /// a restart at the boundary after the last of them.
     stop_after_batches: Option<(usize, tokio_util::sync::CancellationToken)>,
+    paid_fixture: Option<&'s paid::FixtureWriter>,
 }
 
 fn kind(record: &Record) -> String {
@@ -686,6 +714,14 @@ impl Writer for Logging<'_, '_> {
     }
 
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
+        let mut adjusted;
+        let records = if let Some(fixture) = self.paid_fixture {
+            adjusted = records.to_vec();
+            fixture.before(&mut adjusted);
+            &adjusted
+        } else {
+            records
+        };
         if self.refuse_moves
             && records
                 .iter()
@@ -701,6 +737,9 @@ impl Writer for Logging<'_, '_> {
             kinds.join(",")
         ));
         self.batch_written(records);
+        if let Some(fixture) = self.paid_fixture {
+            fixture.after(records, barrier).await;
+        }
         Ok(seq)
     }
 
@@ -734,9 +773,10 @@ impl Writer for Logging<'_, '_> {
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
         let refuse = self.refuse_moves;
+        let paid_fixture = self.paid_fixture;
         let mut refused = false;
         let mut checked = |conversation: &Conversation, operations: &Operations, first_seq: u64| {
-            let records = build(conversation, operations, first_seq);
+            let mut records = build(conversation, operations, first_seq);
             if refuse
                 && records
                     .iter()
@@ -744,6 +784,9 @@ impl Writer for Logging<'_, '_> {
             {
                 refused = true;
                 return Vec::new();
+            }
+            if let Some(fixture) = paid_fixture {
+                fixture.before(&mut records);
             }
             records
         };
@@ -758,6 +801,9 @@ impl Writer for Logging<'_, '_> {
                 if barrier { "durable" } else { "buffered" },
                 kinds.join(",")
             ));
+        }
+        if let Some(fixture) = self.paid_fixture {
+            fixture.after(&records, barrier).await;
         }
         self.batch_written(&records);
         Ok(records)
@@ -1160,6 +1206,7 @@ async fn run_case(case: Case) -> Ran {
         session: &mut session,
         log: Arc::clone(&log),
         refuse_moves: case.refuse_moves,
+        paid_fixture: None,
         stop_after_batches: None,
     };
     let finished = broca_session_loop::run::run(&mut writer, &mut parts, admission, &seams).await;
@@ -1754,6 +1801,7 @@ async fn a_pause_lift_binds_the_offered_transport_after_its_durable_batch() {
         session: &mut session,
         log: log.clone(),
         refuse_moves: false,
+        paid_fixture: None,
         stop_after_batches: None,
     };
     let paused = broca_session_loop::run::run(&mut writer, &mut parts, admission, &first)
@@ -1843,6 +1891,7 @@ async fn resume_sign_in_pause_after(
         session: &mut session,
         log: log.clone(),
         refuse_moves: false,
+        paid_fixture: None,
         stop_after_batches: None,
     };
     let paused = broca_session_loop::run::run(&mut writer, &mut parts, admission, &first)
@@ -2210,6 +2259,7 @@ async fn a_moved_run_resumes_on_the_account_it_moved_to() {
         refuse_moves: false,
         // The runner is asked to stop once step 2's batch, run after the move, is durable: the
         // run pauses for a restart at the next boundary.
+        paid_fixture: None,
         stop_after_batches: Some((2, stop.clone())),
     };
     let paused = broca_session_loop::run::run(&mut writer, &mut parts, admission, &first)
@@ -2858,6 +2908,7 @@ async fn resume_paused_run_from(
         session: &mut session,
         log: Arc::clone(&log),
         refuse_moves: false,
+        paid_fixture: None,
         stop_after_batches: Some((1, stop.clone())),
     };
     let paused = broca_session_loop::run::run(&mut writer, &mut parts, admission, &first)
@@ -3052,6 +3103,7 @@ async fn stopped_at_a_wall(
         session: &mut session,
         log: Arc::clone(&log),
         refuse_moves: false,
+        paid_fixture: None,
         stop_after_batches: None,
     };
     let paused = broca_session_loop::run::run(&mut writer, &mut parts, admission, &first)
@@ -3203,6 +3255,7 @@ async fn a_resumed_step_never_moves_back_to_an_account_that_refused_it_twice() {
         session: &mut session,
         log: Arc::clone(&log),
         refuse_moves: false,
+        paid_fixture: None,
         stop_after_batches: None,
     };
     let paused = broca_session_loop::run::run(&mut writer, &mut parts, admission, &first)

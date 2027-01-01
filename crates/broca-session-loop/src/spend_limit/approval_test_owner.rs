@@ -56,6 +56,7 @@ impl BudgetOwner for Tracker {
             extends_unpriced: true,
             reports_limits: true,
             approves_runs: true,
+            releases_unused: false,
             approves_at_placement: self.placement,
         })
     }
@@ -86,23 +87,13 @@ impl BudgetOwner for Tracker {
         panic!("the stand-in only handles exact questions")
     }
 
-    async fn release(&self, _: &str, hold: String) -> bool {
-        self.release_at("", hold, "").await
-    }
-
-    async fn release_at(&self, _: &str, hold: String, issuer: &str) -> bool {
-        self.releases
-            .lock()
-            .unwrap()
-            .push((None, hold, Some(issuer.into())));
-        true
-    }
-
-    async fn release_ended_run(&self, run: &str, hold: String, issuer: Option<&str>) -> bool {
-        self.releases
-            .lock()
-            .unwrap()
-            .push((Some(run.into()), hold, issuer.map(str::to_owned)));
+    async fn release(&self, release: HoldRelease<'_>) -> bool {
+        let ended = (release.mode == ReleaseMode::EndedRun).then(|| release.run_id.to_owned());
+        self.releases.lock().unwrap().push((
+            ended,
+            release.hold_id.to_owned(),
+            release.issuer.map(str::to_owned),
+        ));
         true
     }
 }

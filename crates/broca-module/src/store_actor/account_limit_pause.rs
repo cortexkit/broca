@@ -78,6 +78,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }) else {
             return Ok(None);
         };
+        if crate::paid_key::recovering(run) {
+            let Some((seq, pause)) = self
+                .session
+                .newest_pause(&run.run_id)
+                .await
+                .map_err(|error| PartReadError::session(&error))?
+            else {
+                return Ok(None);
+            };
+            return Ok(
+                broca_session_loop::account_move::paid::account_hold(run, seq, &pause).map(
+                    |until| TimedPause {
+                        run_id: RunId(run.run_id.clone()),
+                        pause_seq: seq,
+                        resume_not_before_ms: until,
+                        sign_in: false,
+                    },
+                ),
+            );
+        }
         let pause: broca_records::record::AccountLimitPause = serde_json::from_value(
             run.account_limit_pause
                 .clone()
@@ -235,6 +255,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 });
             }
         }
+        if self
+            .session
+            .operations()
+            .run
+            .as_ref()
+            .is_some_and(crate::paid_key::recovering)
+        {
+            if let Some(timer) = self
+                .account_limit_timer
+                .as_mut()
+                .filter(|timer| !timer.sign_in)
+            {
+                let now = (self.now_ms)();
+                if timer.resume_not_before_ms <= now {
+                    // A missing answer leaves the same durable hold current. The timer may
+                    // repeat its question without inventing another hold or polling immediately.
+                    timer.resume_not_before_ms = now.saturating_add(1_000);
+                }
+            }
+        }
         if self.account_limit_timer.is_none() {
             let Some(check) = &self.sign_in_check else {
                 return;
@@ -346,8 +386,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(None) => return Ok(()),
             Err(error) => return Err(self.wake_again(expected, error)),
         };
-        if pause != expected
-            || (self.now_ms)() < pause.resume_not_before_ms
+        let paid = self
+            .session
+            .operations()
+            .run
+            .as_ref()
+            .is_some_and(crate::paid_key::recovering);
+        let matches = pause == expected
+            || (paid && pause.run_id == expected.run_id && pause.pause_seq == expected.pause_seq);
+        if !matches
+            || (self.now_ms)()
+                < pause
+                    .resume_not_before_ms
+                    .max(expected.resume_not_before_ms)
             || self
                 .registry
                 .as_ref()

@@ -40,6 +40,7 @@ struct Warming {
     clock: Option<Arc<std::sync::atomic::AtomicU64>>,
     no_cache: bool,
     paid: bool,
+    provider_paid_credits: Option<bool>,
     fail: bool,
     /// The check before the send holds every warm back.
     withheld: bool,
@@ -115,6 +116,7 @@ impl RunExecutor for Warming {
             sent: Arc::clone(&self.sent),
         };
         let mut sent = crate::executor::send_warm(&probe, job.base).await?;
+        sent.provider_paid_credits = self.provider_paid_credits;
         if let Some(clock) = &self.clock {
             sent.sent_at_ms = clock.load(std::sync::atomic::Ordering::SeqCst);
         }

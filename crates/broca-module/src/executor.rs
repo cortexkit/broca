@@ -702,6 +702,16 @@ pub struct WarmJob {
 }
 
 impl WarmJob {
+    /// Use the same selection for permission, dispatch and billing.
+    pub(crate) fn paid_credits(&self) -> Option<broca_records::PaidCredits> {
+        self.config
+            .auth_selection
+            .as_ref()?
+            .account_decision
+            .as_ref()?
+            .paid_credits
+    }
+
     pub(crate) fn request_facts(&self) -> crate::step_events::WarmRequestFacts {
         use crate::step_events::WarmRequestFacts;
         use broca_core::cache_warm::RequestContentDigests;

@@ -604,7 +604,7 @@ impl MediaFold {
                     }
                 }
             }
-            Record::StepSpendQuestion(_) | Record::ModelChange(_) => {}
+            Record::StepSpendQuestion(_) | Record::ModelChange(_) | Record::KeySearch(_) => {}
             _ => {}
         }
     }
@@ -646,6 +646,7 @@ impl MediaFold {
             | Record::SendEnded(_)
             | Record::Billed(_)
             | Record::StepSpendQuestion(_)
+            | Record::KeySearch(_)
             | Record::WriterOpened(_) => false,
             Record::StepStart(_) | Record::RunEnd(_) => !self.awaits_placement(),
             _ => true,

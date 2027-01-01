@@ -25,6 +25,7 @@ name = "provider_http_client_tls"
 required-features = ["live"]
 
 [features]
+test-hooks = []
 test-attachments = ["broca-core/test-attachments"]
 # E2E-only virtual retry waits; keeps transport retry decisions real without waiting out backoff.
 test-harness = []

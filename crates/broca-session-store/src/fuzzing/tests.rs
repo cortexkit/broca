@@ -632,6 +632,7 @@ proptest! {
                         | Record::QueuedSpendRetry(_)
                         | Record::BillingBinding(_)
                         | Record::StepSpendQuestion(_)
+                        | Record::KeySearch(_)
                         | Record::ModelChange(_)
                 ) {
                     prop_assert_eq!(

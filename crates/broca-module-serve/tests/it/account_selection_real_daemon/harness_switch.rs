@@ -467,7 +467,10 @@ async fn assert_move_offer(switch: &Switch) {
         .sealed_history
         .expect("sealed_history must be offered");
     sealed_history.check().unwrap();
-    let readable = broca_session_store::session::readable_features();
+    let mut readable = broca_session_store::session::readable_features().to_vec();
+    if broca_session_loop::compaction::writes_reply_cleaning_6() {
+        readable.push("reply-section-signs/v1");
+    }
     assert_eq!(
         serde_json::to_value(&sealed_history).unwrap(),
         json!({

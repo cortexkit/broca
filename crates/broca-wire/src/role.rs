@@ -291,16 +291,6 @@ where
         .map_err(serde::de::Error::custom)
 }
 
-fn deserialize_run_usage<'de, D>(
-    deserializer: D,
-) -> Result<broca_protocol::usage::RunUsage, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_run_usage_value(serde_json::Value::deserialize(deserializer)?)
-        .map_err(serde::de::Error::custom)
-}
-
 fn deserialize_run_usage_value(
     mut value: serde_json::Value,
 ) -> Result<broca_protocol::usage::RunUsage, serde_json::Error> {
@@ -331,8 +321,12 @@ pub struct RunResultResponse {
     pub auth_selection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directives: Option<Vec<cortexkit_role_llm_runner::directives::Directive>>,
-    #[serde(default, deserialize_with = "deserialize_run_usage")]
-    pub usage: broca_protocol::usage::RunUsage,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_run_usage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub usage: Option<broca_protocol::usage::RunUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<broca_protocol::BudgetExhaustedDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -575,7 +569,7 @@ pub fn broca_role_describe_with_writers(
             cortexkit_role_llm_runner::capabilities::TURN_END_STAMP.into(),
         );
     }
-    if broca_protocol::answer_check_served() {
+    if broca_protocol::ANSWER_CHECK_SERVED {
         let at = capabilities
             .iter()
             .position(|name| name == cortexkit_role_llm_runner::capabilities::TURN_END_WORD)
@@ -874,20 +868,29 @@ pub fn ordered_send_ended_reply_with_cause(
     reason: Option<&str>,
     cause: Option<&'static str>,
 ) -> impl Serialize {
-    #[derive(Serialize)]
-    struct Detail {
-        cause: &'static str,
-    }
+    ordered_send_ended_reply_with_detail(submission_id, outcome, reason, cause, None)
+}
+
+/// A pre-start spending refusal may carry the budget answer instead of a cause.
+pub fn ordered_send_ended_reply_with_detail(
+    submission_id: &str,
+    outcome: &str,
+    reason: Option<&str>,
+    cause: Option<&'static str>,
+    detail: Option<&serde_json::Value>,
+) -> impl Serialize {
     #[derive(Serialize)]
     struct Reply {
         #[serde(flatten)]
         send: cortexkit_role_llm_runner::send::SendReply,
         #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<Detail>,
+        detail: Option<serde_json::Value>,
     }
     Reply {
         send: ordered_send_ended_reply(submission_id, outcome, reason),
-        detail: cause.map(|cause| Detail { cause }),
+        detail: detail
+            .cloned()
+            .or_else(|| cause.map(|cause| serde_json::json!({"cause": cause}))),
     }
 }
 
@@ -1940,7 +1943,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "3a7303afa245d3dd4b145822c81bc3c37787943786aec85a156e316a2b336fc0",
+            "8f92bd2d0bb3dbbf9d99cf16f8853d9d6d51e274751800083952ed6018daaf70",
         );
     }
 
@@ -2155,7 +2158,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "415bbd19fa1c1993964a43e3fac08b1f33100f9b86310802607bdd356f0bba36";
+        "91562a6b2f6778cea64e2082f1c41d8c8f724de7cd8217c0d23a5ca28ea463ce";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

@@ -376,6 +376,9 @@ mod ride_recovery_tests;
 #[cfg(test)]
 mod stamp_tests;
 
+#[cfg(test)]
+mod model_wait_tests;
+
 pub(super) fn finish_applied_step(
     live: &CallOptions,
     mut rebuilt: CallOptions,

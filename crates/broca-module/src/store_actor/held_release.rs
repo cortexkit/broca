@@ -127,6 +127,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// call (a sequential successor, for one), asks for that call too while a person's steer
     /// still waits. The task's own steer count started at zero and never saw that steer.
     pub(super) async fn rearm_after_park(&mut self) {
+        if self.run.is_none()
+            && !self.restart_stopping()
+            && self.session.operations().run.as_ref().is_some_and(|run| {
+                crate::paid_key::recovering(run)
+                    && run
+                        .paused
+                        .is_none_or(|reason| reason == broca_protocol::PauseReason::Restart)
+            })
+        {
+            self.restart_retry.later();
+        }
         if self.run.is_none() && !self.held_resume_owed && self.waiting_on_hold() {
             self.rearm_held_release().await;
         }

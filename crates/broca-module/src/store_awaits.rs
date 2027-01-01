@@ -182,7 +182,7 @@ impl RunWait {
                     .and_then(|selection| serde_json::from_value(selection.clone()).ok());
                 self.label = start.auth_selection.as_ref().and_then(account_label);
                 self.refuse_at_limit =
-                    broca_session_loop::spend_limit::CheckWait::refuses_at_limit(start);
+                    broca_session_loop::spend_limit::CheckWait::stored_refuses_at_limit(start);
             }
             Record::AuthRefrozen(auth) => {
                 self.selection = serde_json::from_value(auth.auth_selection.clone()).ok();

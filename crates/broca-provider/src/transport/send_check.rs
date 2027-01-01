@@ -33,6 +33,15 @@ pub trait HandoffClaim: Send {
     /// still be revoked, or a connection can fail. Only the attempt's settlement says whether
     /// anything was sent, and it may say "unknown".
     fn claim(self: Box<Self>) -> Result<(), ProviderError>;
+
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    fn claim_observed_http(
+        self: Box<Self>,
+        _attempt: u32,
+    ) -> Result<Option<String>, ProviderError> {
+        self.claim()?;
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -171,6 +180,30 @@ impl AttemptTrace {
             claim.claim().map_err(|error| self.withhold(error))?;
         }
         Ok(())
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    pub(super) fn claim_observed_http_handoff(
+        &mut self,
+        claim: Option<Box<dyn HandoffClaim>>,
+        url: &str,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, AttemptFailure> {
+        use super::billing_observation::{is_loopback, ATTEMPT_HEADER};
+        if !is_loopback(url) {
+            self.claim_http_handoff(claim)?;
+            return Ok(builder);
+        }
+        let Some(claim) = claim else {
+            return Ok(builder);
+        };
+        let id = claim
+            .claim_observed_http(self.attempt_ordinal)
+            .map_err(|error| self.withhold(error))?;
+        Ok(match id {
+            Some(id) => builder.header(ATTEMPT_HEADER, id),
+            None => builder,
+        })
     }
 
     pub(super) async fn ask_send_check(

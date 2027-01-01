@@ -1,7 +1,7 @@
 //! Dispatch restrictions from the recorded run and queue, shared by reads and the writer.
 
 use broca_protocol::PauseReason;
-use broca_session_store::fold::operations::{Operations, Pending, Resolution};
+use broca_session_store::fold::operations::{Operations, Pending, Resolution, Run};
 use broca_session_store::record::Record;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +20,19 @@ pub fn dispatch(operations: &Operations) -> Dispatch<'_> {
 }
 
 pub fn marked_send(pending: &Pending) -> bool {
-    pending.refuse_spend_limit == Some(true)
+    blocks_send(pending.refuse_spend_limit)
+}
+
+pub fn blocks_send(refuse_spend_limit: Option<bool>) -> bool {
+    refuse_spend_limit == Some(true) && !crate::spend_refuse::ends_at_spend_limit()
+}
+
+pub fn held_run(run: &Run) -> bool {
+    use crate::account_move::paid;
+    paid::requires_disabled_spending_policy(run)
+        || (run.is_marked()
+            && run.pending_prepaid_admission_id().is_some()
+            && !paid::recovery_enabled(run))
 }
 
 pub fn guarded_send(pending: &Pending) -> bool {
@@ -32,7 +44,7 @@ pub fn guarded_or_missing<'a>(records: impl IntoIterator<Item = &'a Record>) -> 
     let mut found = false;
     for record in records {
         if let Record::QueuedSend(send) = record {
-            if send.is_selected_turn() || send.refuse_spend_limit == Some(true) {
+            if send.is_selected_turn() || blocks_send(send.refuse_spend_limit) {
                 return true;
             }
             found = true;
@@ -49,7 +61,7 @@ pub fn has_marked_send(operations: &Operations, submission_id: &str) -> bool {
             .any(|pending| pending.submission_id == submission_id && marked_send(pending))
 }
 
-/// A marked send stays queued for a build that can serve it, without blocking ordinary deliveries.
+/// A send that this build cannot start does not block ordinary deliveries at a boundary.
 pub fn meets_boundary(pending: &Pending, run_id: &str) -> bool {
     !guarded_send(pending) && pending.meets_boundaries_of(run_id)
 }
@@ -63,7 +75,7 @@ pub fn interruptible(operations: &Operations) -> bool {
     operations.run.as_ref().is_some_and(|run| {
         run.finished.is_none()
             && run.cancel.is_none()
-            && (run.paused.is_some() || run.is_marked())
+            && (run.paused.is_some() || held_run(run))
             && !crate::freeze::keeps_run(operations)
             && run.paused != Some(PauseReason::ToolHeld)
             && !matches!(run.resolution(), Resolution::ProviderHeld(calls) if !calls.is_empty())
@@ -72,7 +84,7 @@ pub fn interruptible(operations: &Operations) -> bool {
 
 impl Dispatch<'_> {
     pub fn marked_run(&self) -> Option<MarkedRun> {
-        let run = self.operations.run.as_ref().filter(|run| run.is_marked())?;
+        let run = self.operations.run.as_ref().filter(|run| held_run(run))?;
         Some(if run.cancel.is_some() {
             MarkedRun::Ending
         } else {
@@ -93,11 +105,6 @@ impl Dispatch<'_> {
     }
 
     pub fn blocks_resume(&self, cancelled: bool) -> bool {
-        !cancelled
-            && self
-                .operations
-                .run
-                .as_ref()
-                .is_some_and(|run| run.is_marked())
+        !cancelled && self.operations.run.as_ref().is_some_and(held_run)
     }
 }

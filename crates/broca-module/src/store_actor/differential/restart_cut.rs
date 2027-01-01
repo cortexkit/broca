@@ -28,6 +28,7 @@ struct Cutting {
     /// Notified once a cut call has streamed its `partial` and hangs.
     hung: Arc<Notify>,
     on_seal: OnSeal,
+    handed_over_usage: Option<broca_protocol::Usage>,
     /// The ordinal each call's first attempt is recorded with (`StepRuntime::first_attempt`).
     first_attempts: Arc<std::sync::Mutex<Vec<u32>>>,
     /// Whether each call may wait for as long as there is no network.
@@ -63,6 +64,7 @@ impl Cutting {
             sent: Arc::default(),
             hung: Arc::default(),
             on_seal: OnSeal::Ignores,
+            handed_over_usage: None,
             first_attempts: Arc::default(),
             waits_out_outages: Arc::default(),
             sent_at_ms: 1_000,
@@ -117,6 +119,7 @@ impl Cutting {
         let hands_over = self.on_seal == OnSeal::HandsOver;
         let offline = self.on_seal == OnSeal::WaitsForNetwork;
         let sent_at_ms = self.sent_at_ms;
+        let handed_over_usage = self.handed_over_usage;
         tokio::spawn(async move {
             if seal.as_ref().is_some_and(|seal| !seal.begin_attempt()) {
                 tx.closed().await;
@@ -144,6 +147,13 @@ impl Cutting {
                     () = seal.tripped() => {
                         let mut attempt = cut_attempt(&digest, "sealed_in_flight");
                         attempt.sent_at_ms = Some(sent_at_ms);
+                        attempt.stopped_usage = handed_over_usage.map(|usage| Box::new(
+                            broca_protocol::provider::StoppedAttemptUsage {
+                                began: true,
+                                usage,
+                                estimated: Vec::new(),
+                            },
+                        ));
                         seal.hand_over(step_id, attempt);
                     }
                     () = cancel.cancelled() => {
@@ -923,6 +933,7 @@ async fn a_cut_step_does_not_count_against_the_step_limit() {
 }
 
 mod cut_attempt;
+mod durable_stop;
 mod harness_freeze;
 mod independent;
 mod interrupts;

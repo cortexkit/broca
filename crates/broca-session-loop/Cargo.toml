@@ -33,7 +33,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [features]
-test-answer-check = []
+test-clock = []
+test-hooks = ["broca-provider/test-hooks"]
 
 [dev-dependencies]
 # The synthetic session the memory budget tests load.

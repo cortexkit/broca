@@ -21,6 +21,75 @@ fn undo_of_chats_without_storage_key_guards_only_absent_addresses_for_thirty_day
 }
 
 #[test]
+fn undo_returns_the_original_chat_when_only_the_displaced_marker_remains() {
+    on_fixture_thread(|| {
+        runtime().block_on(async {
+            let origin = Rig::new(false);
+            let mut rig = Rig::new(false);
+            rig.this_computer = true;
+            set_clock(&rig.state, START);
+            let script = Arc::new(Script::default());
+            script.release_spend.store(true, Ordering::SeqCst);
+            let mut target = Wire::start(&rig.state, CIPHER, &script).await;
+            let original_run =
+                completed_send(&mut target, "overlap", "own-id", "The computer's chat.").await;
+            target.close().await;
+            let original = snapshot(&rig.live());
+
+            let lost = DeploymentKey::new(2, &[29; 32]);
+            copy_overlap_under_lost_key(&origin, &original, &lost).await;
+            prepare_backup(&rig, &origin.live());
+            rig.place().await.unwrap();
+            let available = || {
+                Ok(PreparationKeys {
+                    absent: ConfirmedAbsent::for_test([2]),
+                    ..keys(CIPHER)
+                })
+            };
+            rig.start_at(
+                &Attempt {
+                    keys: Some(&available),
+                    ..Attempt::default()
+                },
+                START,
+            )
+            .await
+            .unwrap();
+
+            keep_marker_only(&rig, "overlap");
+            assert_eq!(
+                rig.undo(&Attempt::default()).await.unwrap(),
+                UndoOutcome::Staged
+            );
+            rig.start_return(
+                &Attempt {
+                    keys: Some(&|| Ok(keys(CIPHER))),
+                    ..Attempt::default()
+                },
+                START,
+            )
+            .await
+            .unwrap();
+            assert_eq!(snapshot(&rig.kept().join("original")), original);
+
+            let mut target = Wire::start(&rig.state, CIPHER, &script).await;
+            let channel = target.bind("overlap", true).await;
+            let receipt = target
+                .call(
+                    channel,
+                    OWNER,
+                    "own receipt",
+                    "session.send_status",
+                    json!({"send_id":"own-id"}),
+                )
+                .await;
+            assert_eq!(run(&receipt), original_run, "{receipt:?}");
+            target.close().await;
+        })
+    });
+}
+
+#[test]
 fn a_headless_restore_fence_keeps_its_address_closed_on_the_wire() {
     on_fixture_thread(|| {
         runtime().block_on(async {
@@ -190,28 +259,8 @@ async fn undo_case() {
     );
     target.close().await;
 
-    // Keep only the RESTORE_KEY_ABSENT marker, as a deletion that discarded the unreadable
-    // contents would. The marker alone keeps this address closed.
     // The other marked chat keeps its head and takes the ordinary marked Undo path.
-    let address = diagnose::address("lost");
-    for group in ["logs", "objects"] {
-        let directory = rig.live().join(group).join(&address);
-        if directory.exists() {
-            broca_test_support::remove_rig_dir(directory);
-        }
-    }
-    let heads = rig.live().join("heads").join(&address);
-    for file in fs::read_dir(heads).unwrap() {
-        let file = file.unwrap();
-        if file.file_name() == RESTORE_KEY_ABSENT {
-            continue;
-        }
-        if file.file_type().unwrap().is_dir() {
-            broca_test_support::remove_rig_dir(file.path());
-        } else {
-            fs::remove_file(file.path()).unwrap();
-        }
-    }
+    keep_marker_only(&rig, "lost");
     assert_eq!(
         rig.undo(&Attempt::default()).await.unwrap(),
         UndoOutcome::Staged
@@ -287,4 +336,27 @@ async fn undo_case() {
     )
     .await;
     target.close().await;
+}
+
+/// Remove the unreadable log, object and head files, preserving the absent-key marker.
+fn keep_marker_only(rig: &Rig, chat: &str) {
+    let address = diagnose::address(chat);
+    for group in ["logs", "objects"] {
+        let directory = rig.live().join(group).join(&address);
+        if directory.exists() {
+            broca_test_support::remove_rig_dir(directory);
+        }
+    }
+    let heads = rig.live().join("heads").join(&address);
+    for file in fs::read_dir(heads).unwrap() {
+        let file = file.unwrap();
+        if file.file_name() == RESTORE_KEY_ABSENT {
+            continue;
+        }
+        if file.file_type().unwrap().is_dir() {
+            broca_test_support::remove_rig_dir(file.path());
+        } else {
+            fs::remove_file(file.path()).unwrap();
+        }
+    }
 }

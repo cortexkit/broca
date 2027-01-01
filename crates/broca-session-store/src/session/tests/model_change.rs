@@ -504,6 +504,7 @@ fn restores_the_old_settings(cipher: Cipher, outcome: ModelChangePhase) {
         start.setup.extend([old_system, old_render.clone()]);
         let mut timeline = RecordedSettings::new(1, &start);
         let refreeze = Record::AuthRefrozen(AuthRefrozen {
+            replaces: None,
             run_id: "r".into(),
             ts_ms: None,
             auth_selection: json!({"credential_id": "old-refrozen"}),

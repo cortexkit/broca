@@ -49,6 +49,8 @@ pub struct PayerClaim {
     validity: PayerValidityToken,
     lifetimes: Lifetimes,
     deadline: Instant,
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    pub(crate) evidence: Option<crate::billing_evidence::PhysicalSend>,
 }
 
 impl fmt::Debug for PayerClaim {
@@ -404,7 +406,7 @@ impl RunLink {
             }
             Ok(PayerDecision::ScopeEnded) => Err(PayerRefusal::ScopeEnded),
             Ok(PayerDecision::ParentEnded) => Err(PayerRefusal::ParentEnded),
-            Ok(PayerDecision::Linked(_))
+            Ok(PayerDecision::Linked(_permit))
                 if eligible(writer.operations(), &identity.run_id)
                     && !draining
                     && Instant::now() < deadline
@@ -416,6 +418,12 @@ impl RunLink {
                         validity,
                         lifetimes,
                         deadline,
+                        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+                        evidence: crate::billing_evidence::physical_send(
+                            &identity.run_id,
+                            writer.operations(),
+                            _permit.payer(),
+                        ),
                     })
                     .ok_or(PayerRefusal::LocalFailure)
             }

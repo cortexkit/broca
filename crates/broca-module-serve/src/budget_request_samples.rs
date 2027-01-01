@@ -270,7 +270,7 @@ mod spending {
             Some(self.answer(&request.request_id, None))
         }
 
-        async fn release(&self, _: &str, _: String) -> bool {
+        async fn release(&self, _: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
             true
         }
     }
@@ -2314,7 +2314,13 @@ mod spending {
             assert_eq!(matches!(*answer, Verdict::Refuse { .. }), limited);
             assert_eq!(first.must_wait(), limited);
             if !limited {
-                assert!(first.release("earlier", HOLD.into()).await);
+                assert!(
+                    first
+                        .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                            "earlier", HOLD
+                        ))
+                        .await
+                );
             }
             first.close_observer();
             drop(first);
@@ -2398,7 +2404,13 @@ mod spending {
                 assert_eq!(requests.len(), 1);
                 assert_eq!(requests[0]["params"]["request_id"], RUN);
                 assert!(requests[0]["params"]["est_cost_nanos"].as_u64().unwrap() > 0);
-                assert!(active.release(RUN, HOLD.into()).await);
+                assert!(
+                    active
+                        .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                            RUN, HOLD
+                        ))
+                        .await
+                );
                 serving.await.unwrap();
                 active.close_observer();
             }
@@ -2601,7 +2613,13 @@ async fn spend_limit_lookup_after_an_account_change_keeps_the_placement_id() {
             assert_eq!(request.est_cost_nanos, 0);
             assert!(request.hold_id.is_none());
         }
-        assert!(client.release(RUN, HOLD.into()).await);
+        assert!(
+            client
+                .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                    RUN, HOLD
+                ))
+                .await
+        );
         owner.await.unwrap();
         drop(client);
         std::fs::remove_dir_all(root).unwrap();
@@ -2689,7 +2707,13 @@ async fn spend_limit_completion_asks_for_no_card_even_without_a_price() {
             (index % 2 == 0).then_some(&json!(42))
         );
     }
-    assert!(client.release(RUN, HOLD.into()).await);
+    assert!(
+        client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     owner.await.unwrap();
     drop(client);
     std::fs::remove_dir_all(root).unwrap();
@@ -2733,7 +2757,13 @@ async fn spend_check_switched_off_keeps_the_legacy_route_request_and_root() {
         exchanges.lock().unwrap()[0].request,
         br#"{"method":"budget.verdict","params":{"est_cost_nanos":42,"kind":"model","request_id":"unchanged"}}"#,
     );
-    assert!(client.release(RUN, HOLD.into()).await);
+    assert!(
+        client
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     owner.await.unwrap();
     drop(client);
     assert!(!root.join("model-spending-v1.json").exists());
@@ -2777,6 +2807,7 @@ async fn spend_check_replay_requires_proof_of_removal_without_learned_facts() {
                     cancel: &cancel,
                     known_hold: None,
                     confirm_removal: true,
+                    dispatch: broca_session_loop::spend_limit::ModelDispatch::Unknown,
                 },
                 tokio::time::Instant::now() + client.bound(),
             )
@@ -2840,6 +2871,7 @@ async fn spend_check_damage_on_bind_or_verdict_only_blocks_the_listed_instance()
                         cancel: &cancel,
                         known_hold: None,
                         confirm_removal: true,
+                        dispatch: broca_session_loop::spend_limit::ModelDispatch::Unknown,
                     },
                     tokio::time::Instant::now() + client.bound(),
                     None,
@@ -2944,7 +2976,13 @@ async fn spend_check_uses_one_roster_and_learns_from_all_model_verdicts() {
         Verdict::Refuse { .. }
     ));
     assert!(active.must_wait());
-    assert!(active.release(RUN, HOLD.into()).await);
+    assert!(
+        active
+            .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                RUN, HOLD
+            ))
+            .await
+    );
     assert!(active.must_wait());
     owner.await.unwrap();
     assert_eq!(rosters.load(Ordering::SeqCst), 5);
@@ -3068,7 +3106,13 @@ async fn spend_limit_an_unpriced_question_goes_only_to_an_owner_that_declares_it
             assert!(reply.is_none(), "{declares:?}");
             assert!(sent.is_empty(), "{declares:?}");
         }
-        assert!(client.release(RUN, HOLD.into()).await);
+        assert!(
+            client
+                .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                    RUN, HOLD
+                ))
+                .await
+        );
         owner.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3176,7 +3220,13 @@ async fn spending_card_withdraws_only_with_the_owners_capability() {
                 [json!({"method": "budget.withdraw", "params": {"request_id": FIRST_EXTENSION}})]
             );
         }
-        assert!(client.release(RUN, HOLD.into()).await);
+        assert!(
+            client
+                .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+                    RUN, HOLD
+                ))
+                .await
+        );
         owner.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3276,6 +3326,8 @@ struct BudgetSocketReplies {
     running: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(feature = "test-clock")]
     extension_gate: ExtensionGate,
+    /// A refused step was refused by a person, not by a full limit.
+    declined: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for BudgetSocketReplies {
@@ -3301,6 +3353,7 @@ impl Default for BudgetSocketReplies {
             running: None,
             #[cfg(feature = "test-clock")]
             extension_gate: Default::default(),
+            declined: Default::default(),
         }
     }
 }
@@ -3624,6 +3677,8 @@ pub(super) struct AdmissionBudget {
     pub(super) running: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "test-clock")]
     extension_gate: ExtensionGate,
+    #[cfg(feature = "test-clock")]
+    pub(super) declined: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AdmissionBudget {
@@ -3685,6 +3740,7 @@ impl AdmissionBudget {
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         #[cfg(feature = "test-clock")]
         let extension_gate = ExtensionGate::default();
+        let declined = Arc::<std::sync::atomic::AtomicBool>::default();
         let rosters = Arc::<std::sync::atomic::AtomicUsize>::default();
         let (connection, exchanges, owner) = budget_socket_with_replies(
             root,
@@ -3704,6 +3760,7 @@ impl AdmissionBudget {
                 running: billing_fields.then(|| running.clone()),
                 #[cfg(feature = "test-clock")]
                 extension_gate: extension_gate.clone(),
+                declined: declined.clone(),
                 ..BudgetSocketReplies::default()
             },
         )
@@ -3732,6 +3789,8 @@ impl AdmissionBudget {
             running,
             #[cfg(feature = "test-clock")]
             extension_gate,
+            #[cfg(feature = "test-clock")]
+            declined,
         }
     }
 
@@ -3826,8 +3885,18 @@ fn owner_reply(
                 if refuse_steps
                     && (request_id.contains(":step-") || request_id.starts_with("model-step-"))
                 {
+                    let mut limit = json!(SpendLimit::new(
+                        Scope::Overall,
+                        Period::Day,
+                        10,
+                        10,
+                        NOW + 600_000
+                    ));
+                    if replies.declined.load(std::sync::atomic::Ordering::SeqCst) {
+                        limit["reason"] = json!("declined");
+                    }
                     Verdict::Refuse {
-                        limit: SpendLimit::new(Scope::Overall, Period::Day, 10, 10, NOW + 600_000),
+                        limit: serde_json::from_value(limit).unwrap(),
                     }
                 } else {
                     Verdict::allow_with_hold(HOLD, NOW + 600_000)
@@ -4290,7 +4359,11 @@ async fn audit_attribution(
         tokio::time::resume();
     }
     let answer = verdict.await;
-    client.release(RUN, HOLD.into()).await;
+    client
+        .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+            RUN, HOLD,
+        ))
+        .await;
     owner.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
     assert!(
@@ -4492,7 +4565,11 @@ async fn spend_limit_a_scope_the_daemon_cannot_confirm_keeps_its_agent_and_proje
             .await;
         assert!(matches!(answer, BudgetReply::Answer(_)), "{name}");
     }
-    client.release(RUN, HOLD.into()).await;
+    client
+        .release(broca_session_loop::spend_limit::HoldRelease::ordinary(
+            RUN, HOLD,
+        ))
+        .await;
     owner.await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 

@@ -72,6 +72,10 @@ mod response_evidence_tests {
     include!("../transport_response_evidence_tests.rs");
 }
 
+mod empty_balance_proof {
+    include!("tests/empty_balance_proof.rs");
+}
+
 mod context_overflow {
     include!("../transport_context_overflow_tests.rs");
 }
@@ -1377,7 +1381,7 @@ async fn read_http_request_body(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
 }
 
 /// One request's header block (as text) and body.
-async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+async fn read_http_request(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> (String, Vec<u8>) {
     let mut request = Vec::new();
     let mut chunk = [0u8; 1024];
     let header_end = loop {
@@ -1412,7 +1416,7 @@ async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u
 }
 
 async fn write_http_response(
-    socket: &mut tokio::net::TcpStream,
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin),
     status: u16,
     headers: &[(&str, &str)],
     body: &[u8],
@@ -1441,7 +1445,7 @@ async fn write_http_response(
 }
 
 async fn write_truncated_http_response(
-    socket: &mut tokio::net::TcpStream,
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin),
     status: u16,
     headers: &[(&str, &str)],
     body: &[u8],
@@ -4578,29 +4582,40 @@ async fn a_spending_limit_ends_the_run_after_one_attempt() {
     assert!(waits.lock().unwrap().is_empty());
 }
 
-/// OpenCode Zen's refusal from an account with no funds left, captured verbatim from a
-/// production run. The type is a generic `server_error`; the 402 status is the signal.
+/// OpenCode Zen's funds refusal uses `server_error`, the same type as other upstream failures.
 const OPENCODE_INSUFFICIENT_FUNDS_BODY: &str = r#"{"error":{"type":"server_error","message":"Upstream request failed: Insufficient account funds"}}"#;
 
-/// Classifies an HTTP refusal through the same steps as a live attempt: the status and body
-/// table, the account-limit decoders, then the endpoint-specific payment check.
 fn classify_at_url(url: &str, status: u16, body: &str) -> ProviderError {
-    let headers = crate::wire::ResponseHeaders::new(std::iter::empty::<(&str, &str)>());
-    let family = WireFamilyId::OpenAiChat;
-    let error = super::classify_http_error_in_family(status, body, None, None, Some(family), None);
-    let error = classify_account_limit_exhausted(family, status, &headers, body, UNIX_EPOCH, error);
-    let error = super::opencode_payment_required(url, status, error);
-    super::empty_balance(url, status, error)
+    let mut request = PreparedHttpRequest::from(HttpRequest {
+        method: HttpMethod::Post,
+        url: url.into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    });
+    request.family = Some(WireFamilyId::OpenAiChat);
+    super::http_error_body::attempt_failure(
+        &request,
+        status,
+        &reqwest::header::HeaderMap::new(),
+        super::failure::ErrorReply::from_bytes(body.as_bytes().to_vec()),
+        &Clock::default(),
+        &mut AttemptTrace::default(),
+        None,
+    )
+    .error
 }
 
 const INCEPTION_ACCOUNT_INACTIVE_BODY: &str = r#"{"error":{"message":"Account is inactive","type":"account_error","param":null,"code":"account_error"}}"#;
 
 #[test]
-fn inception_402_is_billing_exhausted_regardless_of_body_wording() {
-    for body in [
-        INCEPTION_ACCOUNT_INACTIVE_BODY,
-        r#"{"error":{"message":"Quota exceeded","type":"account_error"}}"#,
-        "Payment Required",
+fn inception_402_keeps_the_generic_error_code() {
+    for (body, provider_code) in [
+        (INCEPTION_ACCOUNT_INACTIVE_BODY, Some("account_error")),
+        (
+            r#"{"error":{"message":"Quota exceeded","type":"account_error"}}"#,
+            Some("account_error"),
+        ),
+        ("Payment Required", None),
     ] {
         let error = classify_at_url(
             "https://api.inceptionlabs.ai/v1/chat/completions",
@@ -4608,10 +4623,10 @@ fn inception_402_is_billing_exhausted_regardless_of_body_wording() {
             body,
         );
         assert_eq!(error.class, ErrorClass::Permanent);
-        assert_eq!(error.provider_code.as_deref(), Some(BILLING_EXHAUSTED));
+        assert_eq!(error.provider_code.as_deref(), provider_code);
         assert_eq!(error.status, Some(402));
         assert!(error.message.contains(body));
-        assert!(error.is_credential_scoped());
+        assert!(!error.is_credential_scoped());
         assert_eq!(error.resets_at_ms, None);
         assert_eq!(error.resets_at_source, None);
         assert_eq!(error.limit_window, None);
@@ -4620,8 +4635,9 @@ fn inception_402_is_billing_exhausted_regardless_of_body_wording() {
 }
 
 #[test]
-fn inception_billing_mapping_requires_402_and_the_exact_api_host() {
+fn inception_diagnostics_match_the_generic_classifier_regardless_of_host() {
     for (url, status) in [
+        ("https://api.inceptionlabs.ai/v1/chat/completions", 402),
         ("https://api.example.com/v1/chat/completions", 402),
         (
             "https://api.inceptionlabs.ai.example.com/v1/chat/completions",
@@ -4649,8 +4665,8 @@ fn inception_billing_mapping_requires_402_and_the_exact_api_host() {
 /// DeepSeek's answer once the prepaid balance is used up.
 const DEEPSEEK_INSUFFICIENT_BALANCE_BODY: &str = r#"{"error":{"message":"Insufficient Balance","type":"unknown_error","param":null,"code":"invalid_request_error"}}"#;
 
-/// DeepSeek gives an empty balance the code of a malformed request. The error must say that the
-/// credit is used up: routing then stops choosing the key, and the person reads why.
+/// DeepSeek gives an empty balance the code of a malformed request. A proven refusal still
+/// displays that the balance is exhausted, with the original provider message.
 #[test]
 fn deepseek_402_is_billing_exhausted_although_its_code_says_invalid_request() {
     for (url, body) in [
@@ -4663,10 +4679,6 @@ fn deepseek_402_is_billing_exhausted_although_its_code_says_invalid_request() {
             "https://api.deepseek.com/v1/chat/completions",
             r#"{"message":"Insufficient Balance","type":"unknown_error","code":"invalid_request_error"}"#,
         ),
-        (
-            "https://api.deepseek.com/anthropic/v1/messages",
-            "Payment Required",
-        ),
     ] {
         let error = classify_at_url(url, 402, body);
         assert!(error.is_billing_exhausted(), "{url}: {error:?}");
@@ -4678,6 +4690,17 @@ fn deepseek_402_is_billing_exhausted_although_its_code_says_invalid_request() {
             "the provider's words are kept"
         );
     }
+}
+
+#[test]
+fn deepseek_402_without_the_typed_balance_error_is_not_billing_exhausted() {
+    let url = "https://api.deepseek.com/anthropic/v1/messages";
+    let error = classify_at_url(url, 402, "Payment Required");
+    assert_eq!(error.class, ErrorClass::Permanent);
+    assert_eq!(error.status, Some(402));
+    assert_eq!(error.provider_code, None);
+    assert_eq!(error.resets_at_ms, None);
+    assert_eq!(error.message, "402: Payment Required");
 }
 
 #[test]
@@ -4703,10 +4726,10 @@ fn deepseek_billing_mapping_requires_402_and_the_exact_api_host() {
     }
 }
 
-fn assert_opencode_billing_exhausted(error: &ProviderError) {
+fn assert_opencode_funds_error(error: &ProviderError) {
     assert_eq!(error.class, ErrorClass::Permanent);
-    assert!(error.is_billing_exhausted());
-    assert_eq!(error.provider_code.as_deref(), Some(BILLING_EXHAUSTED));
+    assert!(!error.is_billing_exhausted());
+    assert_eq!(error.provider_code.as_deref(), Some("server_error"));
     assert_eq!(error.status, Some(402));
     assert_eq!(error.resets_at_ms, None);
     assert_eq!(error.account_ref, None);
@@ -4719,27 +4742,27 @@ fn assert_opencode_billing_exhausted(error: &ProviderError) {
 }
 
 #[test]
-fn opencode_zen_402_is_billing_exhausted() {
+fn opencode_zen_402_keeps_server_error() {
     let error = classify_at_url(
         "https://opencode.ai/zen/v1/chat/completions",
         402,
         OPENCODE_INSUFFICIENT_FUNDS_BODY,
     );
-    assert_opencode_billing_exhausted(&error);
+    assert_opencode_funds_error(&error);
 }
 
 #[test]
-fn opencode_go_402_is_billing_exhausted() {
+fn opencode_go_402_keeps_server_error() {
     let error = classify_at_url(
         "https://opencode.ai/inference/go/v1/chat/completions",
         402,
         OPENCODE_INSUFFICIENT_FUNDS_BODY,
     );
-    assert_opencode_billing_exhausted(&error);
+    assert_opencode_funds_error(&error);
 }
 
 #[test]
-fn the_opencode_402_mapping_needs_status_402_and_an_opencode_gateway() {
+fn opencode_diagnostics_match_the_generic_classifier_regardless_of_host() {
     let unchanged = classify_http_error(402, OPENCODE_INSUFFICIENT_FUNDS_BODY, None, None);
     assert_eq!(unchanged.class, ErrorClass::Permanent);
     assert_eq!(unchanged.provider_code.as_deref(), Some("server_error"));

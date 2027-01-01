@@ -29,6 +29,9 @@ use crate::LineageRegistry;
 mod closed_bind;
 #[path = "retention_store_tests/closed_view_slots.rs"]
 mod closed_view_slots;
+#[cfg(feature = "test-clock")]
+#[path = "retention_store_tests/cuts.rs"]
+mod cuts;
 #[path = "retention_store_tests/damaged.rs"]
 mod damaged;
 #[path = "retention_store_tests/damaged_requests.rs"]

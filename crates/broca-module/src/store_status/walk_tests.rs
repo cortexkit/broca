@@ -225,6 +225,7 @@ async fn an_answer_from_a_kept_walk_is_the_whole_walks_answer() {
                     run_id: run_id.clone(),
                     ts_ms: None,
                     auth_selection: json!({"credential_id": format!("account-{step}")}),
+                    replaces: None,
                 })]),
                 10 => {
                     if session.seal(None, 1_700_000_000_000).await.is_ok() {

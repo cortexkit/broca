@@ -43,6 +43,7 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   check-databases           asks the next start to check for damage after a failed start
   media-uploads/            uploads, kept for an hour; `sent/` names those an accepted send took
   agent-data/               state of Fonso moves to other computers (cuts and their fences)
+    cuts/                   finished move records stay at least 30 days after their last write, and while related data or fences remain
   leases/                   per-session writer leases
   catalog/fusiform-lkg.json last-known-good model catalog
   import-sources/           where session.import reads other harnesses' logs by default

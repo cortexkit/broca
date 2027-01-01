@@ -1,11 +1,8 @@
 //! What the transport recognises in the refusals of OpenCode's hosted gateways (Zen and Go):
-//! their usage-limit and payment refusals, the safe log record of a Go refusal, and Go's
+//! their usage-limit refusals, the safe log record of a Go refusal, and Go's
 //! statement that the attempted model is retired.
 
-use broca_protocol::{
-    error::{ErrorClass, ProviderError, BILLING_EXHAUSTED},
-    AttemptModelRetired, ModelHandle,
-};
+use broca_protocol::{AttemptModelRetired, ModelHandle};
 use serde_json::Value;
 
 const OPENCODE_GO_LIMIT_WINDOWS: [&str; 3] = ["5 hour", "weekly", "monthly"];
@@ -127,46 +124,8 @@ pub(super) fn log_opencode_go_refusal(
     );
 }
 
-/// OpenCode's hosted gateways (Zen at `https://opencode.ai/zen/...` and Go at
-/// `https://opencode.ai/inference/go/...`) refuse a request from an account with no funds left
-/// with HTTP 402 Payment Required, for example
-/// `{"error":{"type":"server_error","message":"Upstream request failed: Insufficient account funds"}}`.
-/// The body's `error.type` is a generic `server_error` that also labels one-off upstream
-/// failures, so on its own it would let routing retry the same empty account. The status is the
-/// structured signal, so the decision keys on status 402 and the OpenCode endpoint, never on the
-/// message wording. Other hosts' 402s keep their own classification (OpenRouter's, for one, is a
-/// request its credit cannot pay for, not an empty balance).
-///
-/// Like the other `billing_exhausted` refusals it is permanent with no reset: the balance stays
-/// empty until someone tops it up, so re-sending within the run cannot succeed.
-pub(super) fn opencode_payment_required(
-    request_url: &str,
-    status: u16,
-    error: ProviderError,
-) -> ProviderError {
-    if status != 402 || !is_opencode_gateway_url(request_url) {
-        return error;
-    }
-    ProviderError {
-        refusal: None,
-        class: ErrorClass::Permanent,
-        provider_code: Some(BILLING_EXHAUSTED.to_string()),
-        resets_at_ms: None,
-        resets_at_source: None,
-        limit_window: None,
-        account_ref: None,
-        credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-        ..error
-    }
-}
-
 /// Whether a request URL points at OpenCode's Zen or Go gateway.
-fn is_opencode_gateway_url(request_url: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(request_url) else {
-        return false;
-    };
+pub(super) fn is_opencode_gateway_url(url: &reqwest::Url) -> bool {
     url.host_str() == Some("opencode.ai")
         && (url.path().starts_with("/zen/") || url.path().starts_with("/inference/go/"))
 }

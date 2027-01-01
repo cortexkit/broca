@@ -13,7 +13,9 @@ use std::sync::Weak;
 
 /// How long the daemon must have said that a run's scope is gone, without another answer in
 /// between, before the run may end for it.
-pub const SCOPE_END_WAIT: Duration = Duration::from_secs(60);
+use broca_core::ended_scope_clock::{EndedScopeClock, OwnerReadiness, END_WAIT_MS};
+
+pub const SCOPE_END_WAIT: Duration = Duration::from_millis(END_WAIT_MS);
 
 /// Which answers of the daemon a reading waits out.
 #[derive(Clone, Copy)]
@@ -69,7 +71,7 @@ struct SharedAnswers {
 struct LastAnswer {
     answer: Option<Told>,
     /// Since when every answer has said that the scope is gone.
-    gone_since: Option<Instant>,
+    gone: EndedScopeClock<Instant>,
 }
 
 /// What the daemon said, and when.
@@ -110,28 +112,21 @@ impl SharedAnswers {
     async fn get(
         &self,
         fresh: impl Fn(&Told) -> bool,
-        gone: impl Fn(&Answer) -> bool,
+        gone: impl Fn(&Answer) -> Option<OwnerReadiness>,
         ask: impl std::future::Future<Output = Answer>,
     ) -> (Told, Option<Instant>) {
         let mut last = self.last.lock().await;
         if let Some(told) = last.answer.as_ref().filter(|told| fresh(told)) {
-            return (told.clone(), last.gone_since);
+            return (told.clone(), last.gone.since().copied());
         }
         let number = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         let answer = ask.await;
         let at = Instant::now();
-        last.gone_since = gone(&answer).then(|| last.gone_since.unwrap_or(at));
+        let gone_since = last.gone.observe(gone(&answer), || at).copied();
         let told = Told { number, at, answer };
         last.answer = Some(told.clone());
-        (told, last.gone_since)
+        (told, gone_since)
     }
-}
-
-/// Whether the wait for an ended scope counts `answer`'s time. Until an owner has synced after a
-/// restart of the daemon, "ended" says only what the daemon remembers from before. An owner
-/// that isn't configured will never sync.
-fn time_counts(answer: &DescribedScope) -> bool {
-    answer.owner_synced || !answer.owner_configured
 }
 
 impl SubcToolPlane {
@@ -168,13 +163,16 @@ impl SubcToolPlane {
                 .filter(|live| held.is_none_or(|held| same_agent(held, live)))
         };
         let gone = |answer: &Answer| {
-            answer.as_ref().is_ok_and(|answer| {
-                time_counts(answer)
-                    && later(answer).is_none()
+            answer.as_ref().ok().and_then(|answer| {
+                (later(answer).is_none()
                     && matches!(
                         read_describe(scope.scope_epoch, answer),
                         ScopeReading::Gone { .. }
-                    )
+                    ))
+                .then_some(OwnerReadiness {
+                    synced: answer.owner_synced,
+                    configured: answer.owner_configured,
+                })
             })
         };
         let answers = self.scope_reads.of(scope);

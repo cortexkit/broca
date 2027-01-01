@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use broca_core::capability::ProviderTransport;
 use broca_protocol::session_change::{
     tool_removal_text, DeliveredNote, NoteKind, NotesDelivery, NOTE_FORM_TURN_SYSTEM,
 };
@@ -22,9 +23,6 @@ pub(crate) use removals::snapshot as removal_snapshot;
 pub(crate) use resolved_route::form as frozen_addition_form;
 pub use resolved_route::reconcile_note_route;
 pub(crate) use resolved_route::text_form;
-
-// Enable only after deployed readers understand the stored ToolRestored kind.
-pub(crate) const WRITE_TOOL_RESTORATIONS: bool = false;
 
 pub(crate) fn declare_baseline(baseline: &mut broca_wire::BaselineWire, declared: bool) {
     if crate::model_change::changes_model_in_a_run() {
@@ -169,12 +167,16 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
     let gates = pending_refusals(facts.delivered);
     let refused: BTreeSet<_> = gates.keys().copied().collect();
     let can_move = removals::ORIGINATE_REMOVALS || gates.values().any(|gate| gate.moved);
+    let returned = returned_tools(facts, current, &refused);
     let applied = can_move.then(|| removals::Surface::read(current));
     let selected = can_move.then(|| removals::Surface::read(facts.pending));
     let mut removed = BTreeMap::new();
     for name in offered.names() {
         let gate = gates.get(name).copied();
         let absent = !kept.contains(name);
+        if returned.contains(name) {
+            continue;
+        }
         if !absent
             && !gate.is_some_and(|gate| {
                 gate.moved || (gate.was_moved && visible_move_needs_correction(facts, name))
@@ -182,8 +184,8 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
         {
             continue;
         }
-        // A direct return cannot lift a pending refusal. A newer plain gate also cannot
-        // regain moved wording just because the older note is the only one the model saw.
+        // A tool that comes back changed cannot lift a pending refusal. A newer plain gate also
+        // cannot regain moved wording just because the older note is the only one the model saw.
         let moved = absent
             && (removals::ORIGINATE_REMOVALS || gate.is_some_and(|gate| gate.moved))
             && selected
@@ -215,22 +217,20 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
                 });
             }
         }
-        if WRITE_TOOL_RESTORATIONS && !facts.delivered.is_empty() {
-            // Only an unchanged, already-rendered definition can become callable with a text
-            // correction. A new or changed definition waits until the entire plan is applied.
-            let restorable: BTreeSet<_> = current
+        if !facts.delivered.is_empty() {
+            let kept_as_they_were: BTreeSet<_> = current
                 .tools
                 .iter()
                 .filter(|tool| facts.pending.tools.contains(tool))
                 .map(|tool| tool.name.as_str())
                 .collect();
-            for name in restorable {
+            for name in kept_as_they_were {
                 let reanchor =
                     last_tool_note(facts.delivered, name).is_some_and(|(delivery, note)| {
                         !delivery_renders(facts, delivery)
                             && note.kind == PlanNoteKind::ToolRestored
                     });
-                if refused.contains(name) || reanchor {
+                if returned.contains(name) || (reanchor && !refused.contains(name)) {
                     notes.push(DeliveredNote {
                         kind: NoteKind::ToolRestored,
                         text: cortexkit_role_llm_runner::plan_notes::tool_addition(name),
@@ -261,6 +261,31 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
             .collect(),
         model_key: facts.model_key.clone(),
     }))
+}
+
+/// The refused tools that the pending plan offers again just as the applied one did. A text note
+/// makes such a tool callable: its definition still renders, and its calls go the way that the
+/// applied plan froze for them. With a new definition, or with another way to its provider, it
+/// waits until the entire plan is applied. So it does on a route that takes no note, since the
+/// model would go on believing the note that took it away.
+fn returned_tools<'a>(
+    facts: &Facts<'_>,
+    current: &'a PlanManifest,
+    refused: &BTreeSet<&str>,
+) -> BTreeSet<&'a str> {
+    if !facts.turn_system {
+        return BTreeSet::new();
+    }
+    let goes_the_same_way = |provider: &str| {
+        ProviderTransport::of(current, provider) == ProviderTransport::of(facts.pending, provider)
+    };
+    current
+        .tools
+        .iter()
+        .filter(|tool| refused.contains(tool.name.as_str()) && facts.pending.tools.contains(tool))
+        .filter(|tool| tool.module.as_deref().is_none_or(goes_the_same_way))
+        .map(|tool| tool.name.as_str())
+        .collect()
 }
 
 fn removal_renders(facts: &Facts<'_>, delivery: &PlanNotes) -> bool {

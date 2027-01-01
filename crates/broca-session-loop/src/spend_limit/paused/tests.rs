@@ -79,7 +79,9 @@ impl BudgetOwner for Owner {
         None
     }
 
-    async fn release(&self, run_id: &str, hold: String) -> bool {
+    async fn release(&self, release: crate::spend_limit::HoldRelease<'_>) -> bool {
+        let run_id = release.run_id;
+        let hold = release.hold_id.to_owned();
         assert_eq!(run_id, RUN);
         self.holds.lock().unwrap().push(hold);
         self.released.notify_one();

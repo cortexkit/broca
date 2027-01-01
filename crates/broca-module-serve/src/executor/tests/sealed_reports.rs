@@ -45,6 +45,14 @@ async fn terminal_after_cut(seal: bool, pause: bool) {
             writer.seal_ledger(&Default::default(), 100).await.unwrap();
         }
         let mut failure = err_with_status(Some(if pause { 401 } else { 400 }));
+        if !pause {
+            // Only the provider's own proof of an empty balance counts against the key.
+            reporter.attempt_recorded_on(
+                writer.next_seq() - 1,
+                &refused_for_an_empty_balance(),
+                Some(&selection),
+            );
+        }
         let code = if pause {
             "invalid_api_key"
         } else {
@@ -138,14 +146,15 @@ async fn terminal_after_cut(seal: bool, pause: bool) {
     let expected = if pause {
         vec!["credential_refused"]
     } else {
-        vec!["credential_refused", "run_finished"]
+        vec!["attempt", "credential_refused", "run_finished"]
     };
     assert_eq!(kinds, expected, "sealed={seal}");
-    assert_eq!(reports[0]["provider_code"], code);
-    assert_eq!(reports[0]["credential_id"], "example-key");
-    assert_eq!(reports[0]["admission_id"], "example-admission");
+    let refused = &reports[usize::from(!pause)];
+    assert_eq!(refused["provider_code"], code);
+    assert_eq!(refused["credential_id"], "example-key");
+    assert_eq!(refused["admission_id"], "example-admission");
     assert_eq!(
-        reports[0]["event_id"],
+        refused["event_id"],
         format!("{}:{seq}:credential_refused", session.session_id())
     );
     assert_eq!(
@@ -153,6 +162,20 @@ async fn terminal_after_cut(seal: bool, pause: bool) {
         Some(code),
         "sealed={seal}"
     );
+}
+
+/// A request that Anthropic refused before any work, because the key's prepaid balance is empty.
+fn refused_for_an_empty_balance() -> broca_protocol::ModelAttempt {
+    let mut attempt: broca_protocol::ModelAttempt = serde_json::from_value(serde_json::json!({
+        "attempt":0, "request_body_len":10, "request_body_sha256":"aa", "http_status":400,
+        "response_body_len":0, "response_body_sha256":"bb", "ts_ms":100, "sent_at_ms":100,
+        "transport":"https", "outcome":"http_error"
+    }))
+    .unwrap();
+    attempt.account_observation.failure_received_at_ms = Some(100);
+    attempt.account_observation.empty_balance_proof =
+        Some(broca_protocol::provider::EmptyBalanceProof::Anthropic);
+    attempt
 }
 
 #[tokio::test]

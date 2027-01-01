@@ -17,6 +17,7 @@
 //! comes from the row's wire facts. See `family.rs`.
 #![forbid(unsafe_code)]
 
+pub mod credit;
 pub mod family;
 pub mod keep_warm;
 /// The catalog → live provider bridge (resolve a model id + auth into a runnable provider).

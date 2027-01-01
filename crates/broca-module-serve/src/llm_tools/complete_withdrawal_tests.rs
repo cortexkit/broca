@@ -15,6 +15,7 @@ pub(super) fn undelivered_ends() -> Vec<ServeError> {
         outcome,
         reason,
         cause: None,
+        detail: None,
     };
     vec![
         ended("superseded", None),
@@ -121,6 +122,7 @@ async fn completion_of_unknown_delivery_says_so_and_is_not_made_again() {
         outcome: cortexkit_role_llm_runner::send::states::FINISHED,
         reason: None,
         cause: None,
+        detail: None,
     };
     let sessions = Arc::new(FakeSessions::default());
     sessions

@@ -267,6 +267,7 @@ fn queued_later_pause_requires_the_latest_unchanged_request(cipher: Cipher) {
 
 fn account(label: &str) -> Record {
     Record::AuthRefrozen(AuthRefrozen {
+        replaces: None,
         run_id: RUN.into(),
         ts_ms: None,
         auth_selection: json!({"fixture": label}),

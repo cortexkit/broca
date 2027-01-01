@@ -47,11 +47,24 @@ impl<'a> RetirementGuard<'a> {
         store: Option<&'a SqliteStore>,
         store_path: &Path,
         bind: &BindIdentity,
+        wait_for_live: bool,
     ) -> Result<Self, RetirementError> {
         let Some(store) = store else {
             return Ok(Self(None));
         };
-        let claim = Claim::take(store_path.as_os_str(), bind).ok_or(RetirementError::Temporary)?;
+        let mut claim = None;
+        if wait_for_live {
+            blocking::section(&mut || {
+                claim = Claim::take_after_live(
+                    store_path.as_os_str(),
+                    bind,
+                    crate::actor::SHUTDOWN_SEAL_BOUND,
+                );
+            });
+        } else {
+            claim = Claim::take(store_path.as_os_str(), bind);
+        }
+        let claim = claim.ok_or(RetirementError::Temporary)?;
         let active = ActiveRetirement {
             claim,
             store,

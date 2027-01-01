@@ -34,6 +34,7 @@ fn routed_selection(account_ref: &str) -> broca_records::record::AuthSelection {
             admission_id: Some("admission".into()),
             decision_id: Some("decision".into()),
             routed_ref: None,
+            paid_credits: None,
         }),
         auth_method: Some("oauth".into()),
     }
@@ -53,6 +54,7 @@ fn static_selection() -> broca_records::record::AuthSelection {
             admission_id: Some("admission".into()),
             decision_id: None,
             routed_ref: None,
+            paid_credits: None,
         }),
         auth_method: None,
     }

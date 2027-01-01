@@ -102,14 +102,29 @@ fn render(entries: &[(String, String)]) -> String {
 /// Checks `value` against this test's next pinned entry, labelled `label`. `crate_dir` is the
 /// calling crate's `CARGO_MANIFEST_DIR`; [`crate::pin!`] passes it.
 pub fn expect(crate_dir: &str, label: &str, value: &dyn Debug) {
+    expect_at(crate_dir, None, label, value);
+}
+
+/// Checks the first value against this test's named alternative pin file. Subsequent `expect`
+/// calls in the test use that same file.
+pub fn expect_variant(crate_dir: &str, variant: &str, label: &str, value: &dyn Debug) {
+    expect_at(crate_dir, Some(variant), label, value);
+}
+
+fn expect_at(crate_dir: &str, variant: Option<&str>, label: &str, value: &dyn Debug) {
     let name = test_name();
     let full = format!("{value:#?}");
     let observed = kept(&full);
     let mut tests = tests().lock().unwrap_or_else(|poison| poison.into_inner());
+    assert!(
+        variant.is_none() || !tests.contains_key(&name),
+        "the variant must select the first pin"
+    );
     let pinned = tests.entry(name.clone()).or_insert_with(|| {
+        let variant = variant.map_or_else(String::new, |variant| format!(".{variant}"));
         let file = Path::new(crate_dir)
             .join("pins")
-            .join(format!("{}.txt", name.replace("::", ".")));
+            .join(format!("{}{variant}.txt", name.replace("::", ".")));
         let expected = (!updating()).then(|| {
             let text = std::fs::read_to_string(&file).unwrap_or_else(|error| {
                 panic!(

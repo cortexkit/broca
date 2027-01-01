@@ -3,6 +3,7 @@
 use super::*;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
 /// A local deadline, when there is one, and a stop signal that only spending waits consume.
@@ -85,17 +86,29 @@ type HoldKey = (String, String);
 pub struct LateCallHolds {
     accepted: watch::Receiver<Option<HoldKey>>,
     returned: Arc<Mutex<HashSet<HoldKey>>>,
+    /// The call was allowed, or went ahead without an answer because no limit is known.
+    went_ahead: Arc<AtomicBool>,
 }
 
 impl LateCallHolds {
-    pub async fn should_return(mut self, issuer: String, hold: String) -> bool {
+    /// What may be said about the call's request when `hold` is returned, or `None` when it must
+    /// not be returned here.
+    pub async fn returning(mut self, issuer: String, hold: String) -> Option<ModelDispatch> {
         let key = (issuer, hold);
         // The sender is dropped once the call concludes, including when its future is dropped.
         while self.accepted.changed().await.is_ok() {}
         if self.accepted.borrow().as_ref() == Some(&key) {
-            return false;
+            return None;
         }
-        self.returned.lock().unwrap().insert(key)
+        if !self.returned.lock().unwrap().insert(key) {
+            return None;
+        }
+        // The hold carries the call's request id, so a request that left counts as its use.
+        Some(if self.went_ahead.load(Ordering::Acquire) {
+            ModelDispatch::Unknown
+        } else {
+            ModelDispatch::NothingSent
+        })
     }
 }
 
@@ -116,9 +129,11 @@ pub async fn check_call(
             end.min(since + Duration::from_secs(60))
         });
     let (accepted, receiver) = watch::channel(None);
+    let went_ahead = Arc::<AtomicBool>::default();
     let late = LateCallHolds {
         accepted: receiver,
         returned: Arc::default(),
+        went_ahead: Arc::clone(&went_ahead),
     };
     let mut roster = owner.spend_roster_changes();
     let mut current = None;
@@ -180,12 +195,11 @@ pub async fn check_call(
         };
         if let SpendCheckReply::Answer(answer) = reply {
             let issuer = found.expect("only a discovered owner answers").issuer;
-            if let Verdict::Allow {
-                hold_id: Some(hold),
-                ..
-            } = answer.as_ref()
-            {
-                accepted.send_replace(Some((issuer.clone(), hold.clone())));
+            if let Verdict::Allow { hold_id, .. } = answer.as_ref() {
+                went_ahead.store(true, Ordering::Release);
+                if let Some(hold) = hold_id {
+                    accepted.send_replace(Some((issuer.clone(), hold.clone())));
+                }
             }
             return Ok(Some((answer, issuer)));
         }
@@ -193,6 +207,7 @@ pub async fn check_call(
             return Err(SpendUnavailable::unanswered());
         }
         if !refresh && !owner.must_wait_for_verdict() {
+            went_ahead.store(true, Ordering::Release);
             return Ok(None);
         }
         if let SpendCheckReply::Damaged(damage) = reply {
@@ -237,6 +252,7 @@ pub async fn check_call(
                     }
                     found = next;
                     if !owner.must_wait_for_verdict() {
+                        went_ahead.store(true, Ordering::Release);
                         return Ok(None);
                     }
                 },

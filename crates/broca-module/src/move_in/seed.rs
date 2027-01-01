@@ -81,6 +81,9 @@ pub(crate) fn rows(
         unstored: Unstored::LeaveOut,
     };
     let mut converted = convert(messages, options).map_err(not_converted)?;
+    if broca_session_loop::compaction::writes_reply_cleaning_6() {
+        converted.preserve_cleaned_replies();
+    }
     show_reasoning_only(package, &mut converted);
     Ok(converted)
 }

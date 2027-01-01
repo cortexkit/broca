@@ -89,6 +89,7 @@ pub use content::{
 };
 pub use cortexkit_role_budget as spend_budget;
 pub use cortexkit_role_budget::SpendLimitReached;
+mod spend_refusal;
 pub use cortexkit_role_llm_runner::errors::ContextCeilingDetail;
 pub use cortexkit_role_llm_runner::message_marks::{MessageMarks, SpeaksFor};
 pub use cortexkit_role_llm_runner::rich_ui::RichUiStamp;
@@ -115,6 +116,7 @@ pub use session::{
     BindIdentity, BindPrincipal, BindScope, ParentState, ScopeKind, ScopeParent, SendScope,
     SessionScope, RENAMED_MODULES,
 };
+pub use spend_refusal::{stored_spend_limit_detail, SpendDeclined, SpendLimitReachedExt};
 pub use usage::Usage;
 pub mod run_events;
 pub mod send_states;
@@ -160,28 +162,9 @@ pub fn serve_tool_routes_for_test() {
     TEST_TOOL_ROUTES.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Storing an end-of-turn reminder raises the session format. The public release
-/// before the first one that offers this group must already read that format.
-pub const ANSWER_CHECK_SERVED: bool = false;
-
-#[cfg(all(debug_assertions, feature = "test-answer-check"))]
-static TEST_ANSWER_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether admission and discovery offer `answer_check` on this runner.
-pub fn answer_check_served() -> bool {
-    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
-    if TEST_ANSWER_CHECK.load(std::sync::atomic::Ordering::Relaxed)
-        || std::env::var_os("BROCA_TEST_ANSWER_CHECK").is_some_and(|v| v == "1")
-    {
-        return true;
-    }
-    ANSWER_CHECK_SERVED
-}
-
-#[cfg(all(debug_assertions, feature = "test-answer-check"))]
-pub fn serve_answer_check_for_test() {
-    TEST_ANSWER_CHECK.store(true, std::sync::atomic::Ordering::Relaxed);
-}
+/// Admission and discovery can offer `answer_check` because public version 0.4.304
+/// already reads the reminder's session format (`record-fields/v35`).
+pub const ANSWER_CHECK_SERVED: bool = true;
 
 /// `fork_idle_s`: how long a fork lives after its prepare or its last answered ask.
 pub const FORK_IDLE_S: u64 = 600;

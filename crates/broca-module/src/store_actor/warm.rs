@@ -15,6 +15,8 @@
 
 use std::sync::Arc;
 
+use broca_core::billing::input::WarmPayer;
+use broca_records::{PaidCreditDetails, PaidCredits};
 use broca_session_loop::writer::Writer as _;
 use broca_session_store::record::{Record, Warmed};
 use tokio::sync::oneshot;
@@ -30,8 +32,53 @@ const SKIPPED_WARM_RETRY_MS: u64 = 5_000;
 /// A refresh is billed to its run but must not consume the run's own spending reservation.
 fn billing(
     reservation: Option<&broca_session_loop::spend_limit::Reservation>,
+    credits: PaidCreditDetails,
+    source_payer: Option<&WarmPayer>,
 ) -> Option<broca_protocol::json::Json> {
-    reservation.map(|r| serde_json::json!({"admission_id": r.request_id}).into())
+    let mut details = serde_json::Map::new();
+    if let Some(reservation) = reservation {
+        details.insert(
+            "admission_id".into(),
+            serde_json::json!(reservation.request_id),
+        );
+    }
+    insert_billing_details(&mut details, credits, source_payer);
+    (!details.is_empty()).then(|| serde_json::Value::Object(details).into())
+}
+
+/// A `Warmed` record without `source_payer` bills the run's current account.
+/// Store the payer of the original request only when that account would be wrong.
+pub(super) fn source_payer(
+    source: &broca_records::record::RunConfig,
+    current: &broca_records::record::RunConfig,
+) -> Option<Box<WarmPayer>> {
+    if source.auth_selection == current.auth_selection {
+        return None;
+    }
+    let payer = WarmPayer::from_selection(source.auth_selection.as_ref());
+    (payer != WarmPayer::from_selection(current.auth_selection.as_ref())).then(|| Box::new(payer))
+}
+
+pub(super) fn insert_billing_details(
+    details: &mut serde_json::Map<String, serde_json::Value>,
+    credits: PaidCreditDetails,
+    source_payer: Option<&WarmPayer>,
+) {
+    if let Some(payer) = source_payer {
+        details.insert("source_payer".into(), serde_json::json!(payer));
+    }
+    if let Some(estimate) = credits.paid_credits {
+        details.insert(
+            "paid_credits".into(),
+            serde_json::Value::Bool(estimate.into()),
+        );
+    }
+    if let Some(statement) = credits.provider_paid_credits {
+        details.insert(
+            "provider_paid_credits".into(),
+            serde_json::Value::Bool(statement),
+        );
+    }
 }
 
 /// A warm whose request the executor is sending: what records it, and its caller.
@@ -49,12 +96,15 @@ pub(super) struct PendingStoreWarm {
     ttl_ms: u64,
     /// The cache lifetime the session's requests ask for, which the warm's record keeps.
     requested_ttl_ms: Option<u64>,
+    paid_credits: Option<PaidCredits>,
+    source_payer: Option<Box<WarmPayer>>,
     request_facts: crate::step_events::WarmRequestFacts,
     pub(super) task: tokio::task::JoinHandle<crate::executor::WarmResult>,
 }
 
 /// What a warm's completion needs, decided before it is sent.
 struct Prepared {
+    source_payer: Option<Box<WarmPayer>>,
     run_id: String,
     step_id: u64,
     request_body_sha256: String,
@@ -162,6 +212,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 .is_some_and(|(_, reason)| reason == broca_protocol::PauseReason::ToolHeld);
         let executor = Arc::clone(&self.executor);
         let job = prepared.job;
+        let paid_credits = job.paid_credits();
         let request_facts = if idle_auto {
             job.request_facts()
         } else {
@@ -188,6 +239,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             request_body_sha256: prepared.request_body_sha256,
             ttl_ms: prepared.ttl_ms,
             requested_ttl_ms: prepared.requested_ttl_ms,
+            paid_credits,
+            source_payer: prepared.source_payer,
             request_facts,
             task,
         });
@@ -266,18 +319,25 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             .last_step_usage
             .and_then(broca_core::cache_warm::prefix_tokens);
         let rebuild = || Box::pin(self.recorded_warm_classified());
-        let early_request =
-            if broca_core::provider_errors::legacy_anthropic_echo(&config.frozen_render_config) {
-                Some(rebuild().await.map_err(warm_rebuild_failure)?)
-            } else {
-                None
-            };
+        // After a change of account, the old account may still own the cached prefix.
+        // In particular, never borrow another account's exemption from expiry.
+        let early_request = if run.refrozen_auth.is_some()
+            || run.refrozen_render.is_some()
+            || broca_core::provider_errors::legacy_anthropic_echo(&config.frozen_render_config)
+        {
+            Some(rebuild().await.map_err(warm_rebuild_failure)?)
+        } else {
+            None
+        };
+        let source_config = early_request
+            .as_ref()
+            .map_or(&config, |request| &request.config);
 
         // What the session's frozen config allows, before its clock is read.
         let declaration = self
             .registry
             .as_ref()
-            .and_then(|registry| registry.cache_declaration(&config));
+            .and_then(|registry| registry.cache_declaration(source_config));
         let (ttl_ms, requested_ttl_ms) = match &declaration {
             None => {
                 return refuse(Refusal::WarmUnsupported {
@@ -304,7 +364,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 });
         // As today: an expired prefix would be written again in full, which a subscription's
         // free writes allow and a metered request doesn't.
-        let subscription = config
+        let subscription = source_config
             .auth_selection
             .as_ref()
             .is_some_and(|auth| auth.credential_id.split(':').next() == Some("chatgpt"));
@@ -348,11 +408,14 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 return refuse(Refusal::WarmUnsupported { reason });
             }
             // A quota query may outlast the prefix it was meant to protect.
-            self.idle_warm_due().await.map_err(unavailable)?;
+            self.idle_warm_due_for(Some(&request.config))
+                .await
+                .map_err(unavailable)?;
         }
         let mut media = Some(self.run_media().await);
         let renderer = super::recorded_warm::media(&mut media).map_err(unavailable)?;
         Ok(Prepared {
+            source_payer: source_payer(&request.config, &config),
             run_id: request.run_id.0.clone(),
             step_id: request.step_id.0,
             request_body_sha256: request.request_body_sha256.clone(),
@@ -439,6 +502,10 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 return;
             }
         };
+        let credit_details = PaidCreditDetails {
+            paid_credits: pending.paid_credits,
+            provider_paid_credits: sent.provider_paid_credits,
+        };
         let expires_at_ms = sent.sent_at_ms.saturating_add(pending.ttl_ms);
         if pending.idle_auto {
             let record = match super::keep_warm::warmed(
@@ -460,6 +527,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             self.record_kept_warm(super::keep_warm::WarmRecord {
                 record,
                 reservation,
+                credit_details,
+                source_payer: pending.source_payer,
                 finished_at_ms: (self.now_ms)(),
                 request_body_bytes: sent.request_body_bytes,
                 request_facts: pending.request_facts,
@@ -522,7 +591,11 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 ttl_ms: Some(pending.ttl_ms),
                 expires_at_ms: Some(expires_at_ms),
                 attempt_id: None,
-                billing: billing(reservation.as_ref()),
+                billing: billing(
+                    reservation.as_ref(),
+                    credit_details,
+                    pending.source_payer.as_deref(),
+                ),
                 ratelimit_headers: ((!headers.is_empty())
                     .then(|| serde_json::to_value(&headers).expect("headers serialize")))
                 .map(Into::into),

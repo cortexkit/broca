@@ -86,7 +86,7 @@ async fn refusal_order_signal_skips_an_outer_send_records_error_and_keeps_scanni
 }
 
 #[tokio::test]
-async fn refusal_order_boundaries_hold_a_mode_found_only_in_the_checkpoint_original() {
+async fn refusal_order_boundaries_deliver_or_expire_a_mode_found_in_the_checkpoint_original() {
     for selected in [false, true] {
         for expiry in [None, Some(NOW - 1)] {
             let mut session = session().await;
@@ -104,12 +104,10 @@ async fn refusal_order_boundaries_hold_a_mode_found_only_in_the_checkpoint_origi
             session.operations.queue[0].refuse_spend_limit = None;
             session.operations.marked_send_count = 0;
             session.seal(None, 1).await.unwrap();
-            let expected = session.operations.queue[0].clone();
-            assert!(expected.waits_for_run == Some(true));
+            assert_eq!(session.operations.queue[0].waits_for_run, Some(true));
 
             let observed = run_boundaries(session, 1, Change::None).await;
-            observed.assert_held(FRONT);
-            assert_eq!(observed.pending, [expected]);
+            assert!(observed.pending.is_empty());
             assert!(observed.previews.len() >= 2);
             assert!(observed
                 .records
@@ -119,14 +117,26 @@ async fn refusal_order_boundaries_hold_a_mode_found_only_in_the_checkpoint_origi
                 .records
                 .iter()
                 .any(|r| matches!(r, Record::BatchEnd(_))));
-            assert!(!observed
-                .records
-                .iter()
-                .any(|r| matches!(r, Record::ResultAppend(_))));
-            assert!(observed
+            let prompt_uses: usize = observed
                 .prompts
                 .iter()
-                .all(|prompt| !prompt.contains("private queued input")));
+                .map(|prompt| prompt.matches("private queued input").count())
+                .sum();
+            let ends = observed.ends(FRONT);
+            let deliveries = observed.deliveries(FRONT);
+            if expiry.is_some() {
+                assert!(deliveries.is_empty());
+                assert_eq!(prompt_uses, 0);
+                assert_eq!(ends.len(), 1);
+                let Record::SendEnded(end) = &observed.records[ends[0]] else {
+                    panic!("expected a durable expiry");
+                };
+                assert_eq!(end.reason, Some(json!({"kind": "expired"})));
+            } else {
+                assert_eq!(deliveries.len(), 1);
+                assert!(prompt_uses > 0);
+                assert!(ends.is_empty());
+            }
         }
     }
 }

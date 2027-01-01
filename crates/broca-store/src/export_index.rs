@@ -1114,6 +1114,7 @@ pub(crate) mod tests {
                 BillingEvent::StepFinished { step_id, .. } => {
                     Some(broca_core::billing::attempt::AttemptEvidence {
                         service_tiers: None,
+                        credit_details: Default::default(),
                         seq: framed.seq - 1,
                         step_id: step_id.0,
                         attempt: 1,
@@ -1455,6 +1456,7 @@ pub(crate) mod tests {
                         ..Usage::default()
                     },
                     usage_owned_by_attempt: false,
+                    credit_details: Default::default(),
                     retries_used: ordinal as u32,
                     service_tier_used: None,
                     speed_used: None,

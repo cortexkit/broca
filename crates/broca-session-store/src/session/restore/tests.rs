@@ -1310,6 +1310,28 @@ fn a_log_read_in_the_middle_of_a_batch_is_kept_as_a_torn_tail(cipher: Cipher) {
     assert_eq!(loaded, before);
 }
 
+#[test]
+fn repair_refuses_a_marked_chat_even_with_its_key() {
+    let root = Root::new("closed-with-key");
+    let backend = LocalBackend::new(&root.0);
+    let cipher = Cipher::XChaCha20Poly1305;
+    let deployment = deployment(cipher);
+    block_on(async {
+        history(&backend, cipher).await.close().await.unwrap();
+        assert!(matches!(
+            restore(&backend, &addr(), &deployment, 1_000).await,
+            Ok(Restored::Kept { .. })
+        ));
+        backend.mark_restore_key_absent(&addr()).unwrap();
+        let before = snapshot(&root.0);
+        assert!(matches!(
+            restore(&backend, &addr(), &deployment, 1_000).await,
+            Err(RestoreError::KeyUnavailable)
+        ));
+        assert_eq!(snapshot(&root.0), before);
+    });
+}
+
 /// A session whose head and everything it names came back whole is kept, and nothing is written.
 fn a_complete_session_is_kept_and_nothing_is_written(cipher: Cipher) {
     let live = Root::new("live");

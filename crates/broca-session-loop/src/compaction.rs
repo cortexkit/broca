@@ -15,7 +15,7 @@ use broca_core::compaction_v2::{
     received::ReceivedView,
     state::{Journal, State},
 };
-use broca_protocol::BindIdentity;
+use broca_protocol::{tags::ReplyCleaning, BindIdentity};
 use broca_session_store::fold::operations::{Estimate, Operations};
 use broca_session_store::record::{Marker, Record, View, ViewApplied};
 use broca_session_store::session::COMPACTION_PAGE_ENTRIES_IN_MEMORY;
@@ -1551,10 +1551,29 @@ pub fn view_plan_version(admission: &Admission) -> v2::conditions::ViewPlanVersi
     v2::conditions::ViewPlanVersion::of_run(admission.compaction_plan_version)
 }
 
-/// The plan version a new run records: broca's recorded version on the compaction contract
-/// (`v2::conditions::RECORDED_PLAN_VERSION`), none off it.
-pub(crate) fn recorded_plan_version(contract: bool) -> Option<u32> {
-    contract.then_some(v2::conditions::RECORDED_PLAN_VERSION)
+pub const WRITES_REPLY_CLEANING_6: bool = true;
+
+/// Whether new runs and neutral imports can start using rule 6. Resumes use their recorded
+/// plan version even if this switch is off.
+pub fn writes_reply_cleaning_6() -> bool {
+    // Every debug build takes the hook, without a feature: the tests of a chat with replies of
+    // both rules need a process that still writes the older one, and they run in every gate.
+    #[cfg(debug_assertions)]
+    if let Some(on) = std::env::var_os("BROCA_TEST_HOOKS_REPLY_CLEANING_V1") {
+        return on == "1";
+    }
+    WRITES_REPLY_CLEANING_6
+}
+
+/// The plan version a new run records on the compaction contract, none off it.
+pub fn recorded_plan_version(contract: bool) -> Option<u32> {
+    contract.then(|| {
+        if writes_reply_cleaning_6() {
+            ReplyCleaning::SECTION_SIGNS.plan_version()
+        } else {
+            v2::conditions::RECORDED_PLAN_VERSION
+        }
+    })
 }
 
 /// Applies at step `step`'s boundary the view the provider handed over, if it still fits the

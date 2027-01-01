@@ -42,16 +42,18 @@ use std::{
 };
 
 use broca_records::floor::{
-    BILLING_BINDING_FEATURE, KNOWN_FEATURES, MODEL_CHANGE_FEATURE, PREPAID_REFUSAL_FEATURE,
-    ROUTING_ADMISSION_FEATURE, SPEND_RESUME_FEATURE, STEP_SPEND_QUESTION_FEATURE,
+    BILLING_BINDING_FEATURE, KEY_SEARCH_FEATURE, KNOWN_FEATURES, MODEL_CHANGE_FEATURE,
+    PREPAID_REFUSAL_FEATURE, ROUTING_ADMISSION_FEATURE, SPEND_RESUME_FEATURE,
+    STEP_SPEND_QUESTION_FEATURE,
 };
 use sha2::{Digest as _, Sha256};
 
 use super::{
     chain_base, log_bind, media,
     store_features::{
-        record_has_routing_admission, record_has_step_spend_question, record_needs_prepaid_refusal,
-        state_has_model_change, state_has_step_spend_question, state_needs_prepaid_refusal,
+        record_has_key_search, record_has_routing_admission, record_has_step_spend_question,
+        record_needs_prepaid_refusal, state_has_key_search, state_has_model_change,
+        state_has_step_spend_question, state_needs_prepaid_refusal,
     },
     Position, Session, SessionError,
 };
@@ -654,7 +656,8 @@ impl Complete {
 
 /// The formats that a backup can lack in a head although the log beside it has their records: it
 /// may have copied the head first.
-pub const RECORDED_FORMATS: [&str; 4] = [
+pub const RECORDED_FORMATS: [&str; 5] = [
+    KEY_SEARCH_FEATURE,
     MODEL_CHANGE_FEATURE,
     ROUTING_ADMISSION_FEATURE,
     SPEND_RESUME_FEATURE,
@@ -670,6 +673,8 @@ fn recorded_format(record: &Record) -> Option<&'static str> {
         Some(SPEND_RESUME_FEATURE)
     } else if matches!(record, Record::ModelChange(_)) {
         Some(MODEL_CHANGE_FEATURE)
+    } else if record_has_key_search(record) {
+        Some(KEY_SEARCH_FEATURE)
     } else {
         None
     }
@@ -819,6 +824,7 @@ async fn check_version<B: SessionBackend>(
             || !checkpoint.conversation.copied_model_boundaries.is_empty())
         .then_some(MODEL_CHANGE_FEATURE),
     );
+    check_format(state_has_key_search(&checkpoint.operational).then_some(KEY_SEARCH_FEATURE));
     for root in [&head.transcript_dir, &head.ledger_dir] {
         let entries = pages
             .entries_from(root.as_ref(), 0)

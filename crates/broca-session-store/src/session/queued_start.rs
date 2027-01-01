@@ -189,7 +189,7 @@ fn send_transition(record: &Record) -> Option<&str> {
         Record::QueuedSend(send) => Some(&send.submission_id),
         Record::QueuedAdmission(admission) => Some(&admission.submission_id),
         Record::QueuedSpendRetry(retry) => Some(retry.submission_id()),
-        Record::StepSpendQuestion(_) | Record::ModelChange(_) => None,
+        Record::StepSpendQuestion(_) | Record::ModelChange(_) | Record::KeySearch(_) => None,
         Record::RunStart(start) => start.submission_id.as_deref(),
         Record::SendPromoted(promoted) if promoted.outcome == PromoteOutcome::Promoted => {
             promoted.submission_id.as_deref()

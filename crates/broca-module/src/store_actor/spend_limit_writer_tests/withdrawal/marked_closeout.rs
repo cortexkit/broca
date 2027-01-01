@@ -4,12 +4,6 @@ use broca_session_store::codec::Digest;
 use broca_session_store::record::{Attempt, PrepaidRefusal, Retraction, StepStart};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mark {
-    Mode,
-    Evidence,
-}
-
 async fn card_fixture(name: &str) -> (Fixture, crate::spend_card::Abandoned) {
     let pending = BudgetReply::answer(Verdict::Pending {
         limit: limit(21),
@@ -27,6 +21,7 @@ async fn card_fixture(name: &str) -> (Fixture, crate::spend_card::Abandoned) {
     assert!(!fixture
         .actor
         .budget_for(&run_id, StoreRunMode::Resume)
+        .await
         .unwrap()
         .has_hold());
     assert_eq!(fixture.executor.budget.requests.lock().unwrap().len(), 1);
@@ -76,7 +71,7 @@ fn refused_attempt() -> Record {
     }))
 }
 
-async fn mark_run(fixture: &mut Fixture, mark: Mark) {
+async fn mark_run(fixture: &mut Fixture) {
     let mut start = fixture
         .actor
         .unfinished_run()
@@ -84,28 +79,23 @@ async fn mark_run(fixture: &mut Fixture, mark: Mark) {
         .start
         .clone()
         .unwrap();
-    start.refuse_spend_limit = (mark == Mark::Mode).then_some(true);
-    let mut records = vec![Record::RunStart(Box::new(start))];
-    if mark == Mark::Evidence {
-        let Record::RunStart(start) = &mut records[0] else {
-            unreachable!()
-        };
-        let selection = start.auth_selection.as_mut().unwrap();
-        selection["resolved_credential_id"] = selection["credential_id"].clone();
-        selection["account_decision"]["routed_ref"] = json!("refused-route");
-        records.extend([
-            Record::StepStart(StepStart {
-                run_id: RUN.into(),
-                answer_check: None,
-                step_id: 1,
-                mid: None,
-                started_at_ms: Some(START),
-                account_ref: None,
-                steers: vec![],
-            }),
-            refused_attempt(),
-        ]);
-    }
+    start.refuse_spend_limit = None;
+    let selection = start.auth_selection.as_mut().unwrap();
+    selection["resolved_credential_id"] = selection["credential_id"].clone();
+    selection["account_decision"]["routed_ref"] = json!("refused-route");
+    let records = vec![
+        Record::RunStart(Box::new(start)),
+        Record::StepStart(StepStart {
+            run_id: RUN.into(),
+            answer_check: None,
+            step_id: 1,
+            mid: None,
+            started_at_ms: Some(START),
+            account_ref: None,
+            steers: vec![],
+        }),
+        refused_attempt(),
+    ];
     // Keep the live budget, including the remembered request from the earlier approval check.
     let budget = fixture.actor.spend_budget.take().unwrap();
     audit::cut_at(
@@ -129,14 +119,9 @@ fn names_refusal(fixture: &Fixture) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_marked_run_withdraws_its_card_without_looking_up_a_missing_hold() {
-    for (mark, checkpoint) in [
-        (Mark::Mode, false),
-        (Mark::Evidence, false),
-        (Mark::Evidence, true),
-    ] {
-        let (mut fixture, card) =
-            card_fixture(&format!("marked-closeout-{mark:?}-{checkpoint}")).await;
-        mark_run(&mut fixture, mark).await;
+    for checkpoint in [false, true] {
+        let (mut fixture, card) = card_fixture(&format!("marked-closeout-{checkpoint}")).await;
+        mark_run(&mut fixture).await;
         if checkpoint {
             fixture.actor.session.seal(None, START + 1).await.unwrap();
             fixture = fixture.reopen().await;
@@ -144,14 +129,8 @@ async fn cancelled_marked_run_withdraws_its_card_without_looking_up_a_missing_ho
         }
         let run = fixture.actor.unfinished_run().unwrap();
         assert!(run.is_marked());
-        assert_eq!(
-            run.start.as_ref().unwrap().refuse_spend_limit,
-            (mark == Mark::Mode).then_some(true)
-        );
-        assert_eq!(
-            run.pending_prepaid_admission_id(),
-            (mark == Mark::Evidence).then_some(RUN)
-        );
+        assert_eq!(run.start.as_ref().unwrap().refuse_spend_limit, None);
+        assert_eq!(run.pending_prepaid_admission_id(), Some(RUN));
         assert!(names_refusal(&fixture));
         assert!(fixture
             .actor

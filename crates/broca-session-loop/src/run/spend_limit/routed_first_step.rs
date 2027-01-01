@@ -144,6 +144,7 @@ async fn confirm_hold<P, T>(
                 cancel: &seams.cancel,
                 known_hold: Some(&grant.hold_id),
                 confirm_removal: true,
+                dispatch: budget.model_dispatch(),
             },
             deadline,
             None,

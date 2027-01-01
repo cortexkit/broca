@@ -519,3 +519,42 @@ async fn linked_spend_limit_survives_reopen_and_never_asks_for_a_changed_payer()
         }
     }
 }
+
+/// A person said no to a card of the Fonso that pays. The summary's turn ends then, instead of waiting
+/// for a limit that isn't the reason, and it gives its hold back.
+#[tokio::test]
+async fn linked_turn_ends_after_a_person_declined_its_step() {
+    if !run_catalog_drift_child(
+        "linked_payer_integration::exact::linked_turn_ends_after_a_person_declined_its_step",
+    ) || !broca_module::billing_owner::bills_linked_chats()
+    {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    for cipher in [Cipher::None, Cipher::XChaCha20Poly1305] {
+        let fixture = PaidRun::new("linked-declined", cipher, vec![]).await;
+        fixture.budget.refuse_steps.store(true, Ordering::SeqCst);
+        fixture.budget.declined.store(true, Ordering::SeqCst);
+        let (mut serve, _) = fixture.open().await;
+        let run = PaidRun::send(&mut serve).await;
+        let result = tier_reply(&ended(&mut serve, &run).await);
+        let error = &result["result"]["error"];
+        assert_eq!(result["result"]["state"], "error", "{result}");
+        assert_eq!(error["provider_code"], "spend_limit_reached", "{result}");
+        assert_eq!(error["detail"]["limit"]["reason"], "declined", "{result}");
+        assert_eq!(fixture.model_calls(), 1);
+        let paid = fixture.budget.verdicts();
+        assert_eq!(
+            paid.len(),
+            2,
+            "nobody is asked again after the no: {paid:?}"
+        );
+        for request in &paid {
+            assert_paid_to_parent(request);
+        }
+        let hold = paid[1].hold_id.clone().expect("the step names its hold");
+        fixture.release(&run, &hold).await;
+        serve.close().await;
+        fixture.budget.finish().await;
+    }
+}

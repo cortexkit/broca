@@ -55,6 +55,7 @@ pub mod move_package;
 mod notice_yield;
 pub mod opener;
 pub mod output_refs;
+mod paid_key;
 pub mod person_media;
 #[cfg(test)]
 mod phase_metrics_tests;

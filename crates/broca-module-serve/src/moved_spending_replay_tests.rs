@@ -284,6 +284,7 @@ async fn cut_after_recorded_move(
     broca_session_loop::writer::Writer::append(
         &mut session,
         &[Record::AuthRefrozen(AuthRefrozen {
+            replaces: None,
             run_id: RUN.into(),
             ts_ms: Some(NOW),
             auth_selection: moved,

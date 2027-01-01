@@ -32,12 +32,12 @@ fn address() -> SessionAddr {
 }
 
 /// A module over the state root `dir`, whose sessions the registry opens as in production.
-struct Module {
-    runtime: Arc<StoreRuntime>,
-    registry: crate::registry::LineageRegistry,
+pub(super) struct Module {
+    pub(super) runtime: Arc<StoreRuntime>,
+    pub(super) registry: crate::registry::LineageRegistry,
 }
 
-async fn module(dir: &Path, cipher: Cipher) -> Module {
+pub(super) async fn module(dir: &Path, cipher: Cipher) -> Module {
     std::fs::create_dir_all(dir).unwrap();
     let executor: Arc<dyn crate::executor::RunExecutor> = Arc::new(executor(Vec::new(), None));
     let runtime = Arc::new(
@@ -57,14 +57,14 @@ async fn module(dir: &Path, cipher: Cipher) -> Module {
 }
 
 impl Module {
-    async fn import(&self, source: &Source, import_id: &str) -> StoreOutcome {
+    pub(super) async fn import(&self, source: &Source, import_id: &str) -> StoreOutcome {
         self.registry
             .route_store_command(&bind(), source.import(source.params(import_id)))
             .await
             .unwrap()
     }
 
-    async fn view(&self) -> Arc<crate::store_read::StoredView<LocalBackend>> {
+    pub(super) async fn view(&self) -> Arc<crate::store_read::StoredView<LocalBackend>> {
         self.runtime
             .current_view(&bind())
             .await

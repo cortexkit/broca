@@ -18,11 +18,14 @@ use crate::family::{resolve_provider_family, FamilyResolution};
 use crate::Catalog;
 use crate::{CatalogError, OVERLAY};
 
+mod credit_prices;
 mod lkg;
 mod packed;
 mod reasoning_facts;
-mod spend_rates;
+pub(crate) mod spend_rates;
 mod temperature_facts;
+pub use credit_prices::CreditPriceInput;
+use credit_prices::SnapshotCreditPrices;
 use lkg::{load_lkg, persist_bootable_lkg};
 use packed::ModelRow;
 pub use packed::{PackedCatalogResponse, PackedFacts};
@@ -188,6 +191,7 @@ struct LoadedCatalog {
     model_facts_digest: Option<[u8; 32]>,
     catalog: Arc<ServingCatalog>,
     auth_method_context_limits: AuthMethodContextLimits,
+    credit_prices: Option<Arc<SnapshotCreditPrices>>,
     model_identities: Arc<BTreeSet<String>>,
     resolved_at_ms: i64,
     catalog_version: i64,
@@ -2503,7 +2507,7 @@ impl CatalogCache {
     /// Replace the ordinary catalog after parsing it and atomically persist the LKG.
     /// A refresh that cannot survive restart leaves the prior document in place.
     pub fn refresh(&self, response: FusiformCatalogResponse) -> Result<(), CatalogRefreshError> {
-        self.refresh_with_poll_summary(response.into(), BTreeMap::new(), None, |_| true)
+        self.refresh_with_poll_summary(response.into(), BTreeMap::new(), None, None, |_| true)
     }
 
     /// Refresh the cache after a complete poll, carrying the poll start time and page count so the
@@ -2526,9 +2530,33 @@ impl CatalogCache {
         poll_started: Instant,
         may_install: impl FnMut(InstallStep) -> bool,
     ) -> Result<(), CatalogRefreshError> {
+        self.refresh_polled_with_credit_prices(
+            response,
+            overlay_updates,
+            None,
+            page_count,
+            poll_started,
+            may_install,
+        )
+    }
+
+    /// Like [`Self::refresh_polled`], with memory-only prices from the same trusted pass.
+    /// A successful refresh without prices clears the previous prices, even when the list of
+    /// models did not change.
+    #[doc(hidden)]
+    pub fn refresh_polled_with_credit_prices(
+        &self,
+        response: impl Into<PackedCatalogResponse>,
+        overlay_updates: AuthMethodContextLimits,
+        credit_prices: Option<CreditPriceInput>,
+        page_count: usize,
+        poll_started: Instant,
+        may_install: impl FnMut(InstallStep) -> bool,
+    ) -> Result<(), CatalogRefreshError> {
         self.refresh_with_poll_summary(
             response.into(),
             overlay_updates,
+            credit_prices,
             Some((page_count, poll_started)),
             may_install,
         )
@@ -2538,6 +2566,7 @@ impl CatalogCache {
         &self,
         response: PackedCatalogResponse,
         overlay_updates: AuthMethodContextLimits,
+        credit_prices: Option<CreditPriceInput>,
         poll_summary: Option<(usize, Instant)>,
         may_install: impl FnMut(InstallStep) -> bool,
     ) -> Result<(), CatalogRefreshError> {
@@ -2553,7 +2582,7 @@ impl CatalogCache {
         let catalog_version = response.catalog_version;
         let resolved_at_ms = response.resolved_at_ms;
         let model_count = response.models.len();
-        let outcome = self.refresh_inner(response, overlay_updates, may_install);
+        let outcome = self.refresh_inner(response, overlay_updates, credit_prices, may_install);
         // Recorded here rather than at each return so a future arm cannot forget it: the whole
         // point is distinguishing a poll that missed once from one that will never succeed.
         let mut refusals = self
@@ -2686,6 +2715,7 @@ impl CatalogCache {
         &self,
         mut response: PackedCatalogResponse,
         overlay_updates: AuthMethodContextLimits,
+        credit_prices: Option<CreditPriceInput>,
         mut may_install: impl FnMut(InstallStep) -> bool,
     ) -> Result<(), CatalogRefreshError> {
         // A backward clock step can re-arm withheld or uncertain facts. Refuse them even on
@@ -2757,6 +2787,9 @@ impl CatalogCache {
         }
 
         let mut next = loaded(&response, CatalogSource::Fusiform, installed.as_deref())?;
+        next.credit_prices = credit_prices
+            .and_then(|input| input.for_catalog(&response, &next))
+            .map(Arc::new);
         next.auth_method_context_limits.extend(overlay_updates);
         next.auth_method_context_limits
             .retain(|_, providers| !providers.is_empty());
@@ -2811,6 +2844,7 @@ impl CatalogCache {
             model_facts_digest: None,
             catalog: Arc::new(ServingCatalog::from_catalog(catalog)),
             auth_method_context_limits: BTreeMap::new(),
+            credit_prices: None,
             model_identities: Arc::new(BTreeSet::new()),
             resolved_at_ms,
             catalog_version: 0,
@@ -2882,6 +2916,7 @@ fn loaded(
             resolved_at_ms: response.resolved_at_ms,
             source,
             trust_id: response.trust_id.clone(),
+            credit_prices: None,
             ..previous.clone()
         });
     }
@@ -2895,6 +2930,7 @@ fn loaded(
         auth_method_context_limits: previous
             .map(|previous| previous.auth_method_context_limits.clone())
             .unwrap_or_default(),
+        credit_prices: None,
         model_identities: Arc::new(assembled.model_identities),
         resolved_at_ms: response.resolved_at_ms,
         catalog_version: response.catalog_version,

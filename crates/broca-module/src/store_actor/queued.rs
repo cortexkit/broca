@@ -625,7 +625,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let staged = match send_phase!(
             phases,
             Media,
-            self.stage_media(&mut start.request, None).await
+            if matches!(delivery, QueueDelivery::Selected(..)) {
+                self.stage_selected_turn_media(&mut start.request).await
+            } else {
+                self.stage_media(&mut start.request, None).await
+            }
         ) {
             Ok(staged) => staged,
             Err(outcome) => return outcome,
@@ -1017,7 +1021,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // not interrupted, even if a close-out task is already working on a Stop.
         if delivery == broca_protocol::Delivery::Interrupt {
             if let Some(run) = self.unfinished_run().filter(|run| {
-                !run.is_marked()
+                !broca_session_loop::inert::held_run(run)
                     && (person_stop
                         || run.paused == Some(broca_protocol::PauseReason::ToolHeld)
                         || held_release::open_holds(run).next().is_some())

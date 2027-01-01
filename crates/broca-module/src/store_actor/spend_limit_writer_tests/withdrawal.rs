@@ -401,6 +401,7 @@ async fn spending_marked_hold_cleanup_keeps_its_id_beyond_a_later_step_pause() {
             .append(
                 &[
                     Record::AuthRefrozen(AuthRefrozen {
+                        replaces: None,
                         run_id: RUN.into(),
                         ts_ms: Some(START + 1),
                         auth_selection: serde_json::to_value(selection).unwrap(),

@@ -46,8 +46,36 @@ async fn prepare(
     plane: &RecordingPlane,
     (step, own): (u64, usize),
 ) {
+    let Prepared::Ready { prompt, .. } =
+        prepare_at(state, runtime, plane, (step, own), |_| {}).await
+    else {
+        panic!("the request fits")
+    };
+    assert_eq!(prompt.len(), own);
+}
+
+/// The same with a request that `change` makes another one.
+async fn prepare_at(
+    state: &tokio::sync::Mutex<state::State>,
+    runtime: &runtime::Runtime,
+    plane: &RecordingPlane,
+    (step, own): (u64, usize),
+    change: impl for<'a> FnOnce(&mut At<'a>),
+) -> Prepared {
+    prepare_reading(state, runtime, plane, (step, own), change, &NothingReleased).await
+}
+
+/// The same with `read_back` as the chat's own store.
+async fn prepare_reading(
+    state: &tokio::sync::Mutex<state::State>,
+    runtime: &runtime::Runtime,
+    plane: &RecordingPlane,
+    (step, own): (u64, usize),
+    change: impl for<'a> FnOnce(&mut At<'a>),
+    read_back: &impl request::ReadBack,
+) -> Prepared {
     let (entries, stored) = transcript(own);
-    let at = At {
+    let mut at = At {
         after_apply: Default::default(),
         step,
         preset: "worker",
@@ -72,21 +100,20 @@ async fn prepare(
         media_replay: false,
         stops: None,
     };
+    change(&mut at);
     let journal = MemoryJournal::default();
-    let prepared = request::prepare_reading_back(
+    request::prepare_reading_back(
         state,
         runtime,
         &journal,
         plane,
         at,
-        &NothingReleased,
+        read_back,
         |_| panic!("no image"),
         |_| Ok(10),
-    );
-    let Prepared::Ready { prompt, .. } = prepared.await.unwrap() else {
-        panic!("the request fits")
-    };
-    assert_eq!(prompt.len(), own);
+    )
+    .await
+    .unwrap()
 }
 
 /// A step can have frozen an empty view. A provider restart must not make its
@@ -107,6 +134,39 @@ async fn setup_only_offers_a_first_view_before_the_step_is_frozen() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "compaction.setup");
         assert_eq!(calls[0].1.get("view_in_setup"), expected.as_ref());
+    }
+}
+
+/// A request that may already have left, or that the model refused as too long, is past the point
+/// where a first view could still go into it.
+#[tokio::test]
+async fn setup_offers_no_first_view_to_a_replayed_or_refused_request() {
+    type Change = fn(&mut At<'_>);
+    let changes: [(&str, Change); 3] = [
+        ("a replayed step", |at| at.media_replay = true),
+        ("a step prepared again for its media", |at| {
+            at.media_reentry = true
+        }),
+        ("a request refused as too long", |at| {
+            at.overflow = Some(request::Overflow {
+                request_tokens: Some(20),
+            })
+        }),
+    ];
+    for (name, change) in changes {
+        let state = tokio::sync::Mutex::new(state::State::default());
+        state.lock().await.set_moved(Some(moved()));
+        let plane = RecordingPlane::default();
+        // The refused request asks for a shorter view, too, and gets none here.
+        plane
+            .answers
+            .lock()
+            .unwrap()
+            .extend([json!({"answer":"ready"}), json!({"unanswered":true})]);
+        prepare_at(&state, &runtime::Runtime::default(), &plane, (1, 1), change).await;
+        let calls = plane.calls.lock().unwrap();
+        assert_eq!(calls[0].0, "compaction.setup", "{name}");
+        assert_eq!(calls[0].1.get("view_in_setup"), None, "{name}");
     }
 }
 
@@ -145,6 +205,61 @@ async fn setup_accepts_the_view_between_the_step_boundary_and_setup() {
     // Applying the view tells the provider which version the request uses.
     assert_eq!(calls[1].0, "compaction.notice");
     assert_eq!(calls[1].1["applied_view"], json!(identity));
+}
+
+/// A store that reads the transcript again for every view, as it does for one that cuts earlier
+/// than what the step was given.
+struct Rereads(usize);
+
+impl request::ReadBack for Rereads {
+    async fn read_back(&self, _: &[Message], _: &[usize]) -> Result<Vec<Message>, String> {
+        panic!("the stored prompt is whole")
+    }
+
+    async fn reach(&self, view: &View) -> Result<Option<request::Reached>, String> {
+        let (entries, stored) = transcript(self.0);
+        Ok(Some(request::Reached {
+            view: view.version,
+            entries: entries.into(),
+            rides: Default::default(),
+            stored,
+            applied: conditions(),
+        }))
+    }
+}
+
+/// The caller keeps the transcript that a first view was read for, so it has to hear which view
+/// that was, also when the view came with Setup and not with a ride.
+#[tokio::test]
+async fn a_first_view_names_the_transcript_that_was_read_for_it() {
+    for (waiting, expected) in [(true, Some(1)), (false, None)] {
+        let state = tokio::sync::Mutex::new(state::State::default());
+        state.lock().await.set_moved(Some(moved()));
+        let plane = RecordingPlane::default();
+        plane
+            .answers
+            .lock()
+            .unwrap()
+            .extend([json!({"answer":"ready"}), json!({"answer":"received"})]);
+        if waiting {
+            let first = View::seal(
+                1,
+                vec![Edit::new(
+                    1,
+                    EditOp::Cut {
+                        through: moved().mid,
+                    },
+                )],
+            );
+            state.lock().await.restore_accepted(first).unwrap();
+        }
+        let runtime = runtime::Runtime::default();
+        let prepared = prepare_reading(&state, &runtime, &plane, (1, 1), |_| {}, &Rereads(1)).await;
+        let Prepared::Ready { reached, .. } = prepared else {
+            panic!("the request fits")
+        };
+        assert_eq!(reached, expected, "a view waits: {waiting}");
+    }
 }
 
 /// The request may reenter with an empty, frozen view. Even a new provider

@@ -84,7 +84,7 @@ pub enum SessionError {
     SpendResumeRefused(&'static str),
     /// Evidence in a committed batch contradicts a queued spending retry.
     QueuedSpendRetryFold(&'static str),
-    /// A step spending question or a conflicting transition was refused before any publication.
+    /// Step spending evidence or a conflicting transition was refused before any publication.
     StepSpendQuestionRefused(&'static str),
     /// A stored record contradicts a step spending question or the run it names.
     StepSpendQuestionFold(&'static str),

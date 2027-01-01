@@ -4,7 +4,7 @@
 //! a name that it doesn't know. So a chat's names are said before it moves: on `session.head`, and
 //! again when the chat is frozen. Both answers come from [`ChatFormats`].
 
-use broca_records::floor::SESSION_STORAGE_FEATURE;
+use broca_records::floor::{REPLY_CLEANING_FEATURE, SESSION_STORAGE_FEATURE};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::head::EarlierPart;
 use broca_session_store::session::{PartError, Session};
@@ -14,12 +14,18 @@ use std::sync::Arc;
 use super::OWN_STORE;
 use crate::store_open::StoreRuntime;
 
+/// A runner that names this keeps the text of an imported reply as the package has it. It isn't a
+/// storage format: the rows of a package carry no rule for cleaning a reply, and a runner that
+/// cleans them by the older one takes a section sign out that belongs to the text ("§ 433 BGB").
+pub(crate) const KEEPS_REPLY_TEXT: &str = "reply-section-signs/v1";
+
 /// What a chat's session says of the formats that the chat needs, without a look at its earlier
 /// parts.
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct ChatFormats {
-    /// The session's names once the chat was handed over (`Session::features_after_move`).
+    /// The session's names once the chat was handed over (`Session::features_after_move`), and
+    /// [`KEEPS_REPLY_TEXT`] when its package needs it.
     own: Arc<[String]>,
     /// The earlier parts, whose names are in their own heads.
     pub(crate) parts: Arc<[EarlierPart]>,
@@ -29,8 +35,13 @@ pub(crate) struct ChatFormats {
 
 impl ChatFormats {
     pub(crate) fn of<B: SessionBackend>(session: &Session<B>) -> Self {
+        let mut own = session.features_after_move();
+        // Only a session with a reply that the two rules clean differently has this format.
+        if own.iter().any(|name| name == REPLY_CLEANING_FEATURE) {
+            own.push(KEEPS_REPLY_TEXT.to_owned());
+        }
         Self {
-            own: session.features_after_move().into(),
+            own: own.into(),
             parts: session.earlier().into(),
             incarnation: session.head().incarnation.0,
         }

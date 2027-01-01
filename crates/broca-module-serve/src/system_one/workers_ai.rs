@@ -31,12 +31,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use broca_core::provider::BeforeAttempt;
 use broca_provider::{build_provider_http_client, ProviderHttpClient};
+use cortexkit_model_batch::status::workers_ai_codes;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::credential::CredentialSource;
 use super::send_once::{Sender, TIMED_OUT};
-use super::{ClassifierProvider, ProviderReply, ReportedErrorUsage};
+use super::{
+    refusal_fields, ClassifierProvider, CredentialRefusalProof, ProviderReply, ReportedErrorUsage,
+};
 
 /// The Cloudflare API base; a `providers.cloudflare-workers-ai.base_url` in broca's config
 /// replaces it, as it does for a chat provider.
@@ -141,8 +144,49 @@ fn first_error_code(body: &[u8]) -> Option<u64> {
         .find_map(|error| error.code.as_ref().and_then(serde_json::Value::as_u64))
 }
 
+fn entitlement_proof(url: &url::Url, status: u16, body: &[u8]) -> Option<CredentialRefusalProof> {
+    if (200..300).contains(&status)
+        || url.scheme() != "https"
+        || url.host_str() != Some("api.cloudflare.com")
+    {
+        return None;
+    }
+    let envelope = refusal_fields(
+        std::str::from_utf8(body).ok()?,
+        &["errors", "success", "result", "usage", "answers", "output"],
+    )?;
+    if envelope
+        .get("success")
+        .is_some_and(|success| success.get() == "true")
+        || ["result", "usage", "answers", "output"]
+            .into_iter()
+            .any(|key| envelope.get(key).is_some_and(|value| value.get() != "null"))
+    {
+        return None;
+    }
+    let errors: Vec<&RawValue> = serde_json::from_str(envelope.get("errors")?.get()).ok()?;
+    let code = |error: &RawValue| {
+        let fields = refusal_fields(error.get(), &["code"])?;
+        serde_json::from_str::<u64>(fields.get("code")?.get()).ok()
+    };
+    let (first, rest) = errors.split_first()?;
+    let expected = code(first)?;
+    (matches!(
+        expected,
+        workers_ai_codes::NEEDS_PAID_PLAN
+            | workers_ai_codes::MODEL_AGREEMENT
+            | workers_ai_codes::ACCOUNT_BLOCKED
+    ) && rest.iter().all(|error| code(error) == Some(expected)))
+    .then_some(CredentialRefusalProof::WorkersAiEntitlement)
+}
+
 /// One attempt's reply, read: the `result` text of a successful 200, or the error.
-pub(crate) fn reply_from(status: u16, retry_after_ms: Option<u64>, body: &[u8]) -> ProviderReply {
+pub(crate) fn reply_from(
+    url: &url::Url,
+    status: u16,
+    retry_after_ms: Option<u64>,
+    body: &[u8],
+) -> ProviderReply {
     if status == 200 {
         if let Ok(envelope) = serde_json::from_slice::<Envelope<'_>>(body) {
             let result = envelope
@@ -159,6 +203,7 @@ pub(crate) fn reply_from(status: u16, retry_after_ms: Option<u64>, body: &[u8]) 
             code: first_error_code(body),
             retry_after_ms: None,
             reported: None,
+            credential_refusal_proof: None,
         };
     }
     ProviderReply::WorkersAiError {
@@ -166,6 +211,7 @@ pub(crate) fn reply_from(status: u16, retry_after_ms: Option<u64>, body: &[u8]) 
         code: first_error_code(body),
         retry_after_ms,
         reported: None,
+        credential_refusal_proof: entitlement_proof(url, status, body),
     }
 }
 
@@ -207,8 +253,8 @@ impl ClassifierProvider for WorkersAi {
     }
 
     async fn call(&self, body: String) -> ProviderReply {
-        self.send(body, |response| {
-            match reply_from(response.status, response.retry_after_ms, response.body) {
+        self.send_with_url(body, |url, response| {
+            match reply_from(url, response.status, response.retry_after_ms, response.body) {
                 ProviderReply::Answered(body) => ProviderReply::AttributedAnswer {
                     body,
                     auth_selection: response.auth_selection,
@@ -230,6 +276,7 @@ impl ClassifierProvider for WorkersAi {
                             response.account_ref,
                         )
                     }),
+                    credential_refusal_proof: None,
                 },
                 reply => reply,
             }
@@ -270,6 +317,14 @@ impl WorkersAi {
         body: String,
         read: impl FnOnce(HttpResponse<'_>) -> T,
     ) -> Result<T, Box<ProviderReply>> {
+        self.send_with_url(body, |_, response| read(response)).await
+    }
+
+    async fn send_with_url<T>(
+        &self,
+        body: String,
+        read: impl FnOnce(&url::Url, HttpResponse<'_>) -> T,
+    ) -> Result<T, Box<ProviderReply>> {
         let secret = match self.credential.secret().await {
             Ok(secret) => secret,
             Err(error) => return Err(Box::new(error.into())),
@@ -304,19 +359,22 @@ impl WorkersAi {
             timed_out: TIMED_OUT,
         };
         let mut request = sender
-            .post(endpoint)
+            .post(endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
         let answer = sender.send_once(request.build()).await?;
-        Ok(read(HttpResponse {
-            status: answer.status,
-            retry_after_ms: answer.retry_after_ms,
-            body: &answer.body,
-            auth_selection,
-            account_ref,
-        }))
+        Ok(read(
+            &endpoint,
+            HttpResponse {
+                status: answer.status,
+                retry_after_ms: answer.retry_after_ms,
+                body: &answer.body,
+                auth_selection,
+                account_ref,
+            },
+        ))
     }
 }

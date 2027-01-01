@@ -66,6 +66,7 @@ pub(super) fn send(bind: &BindIdentity, run: &str, model: ModelHandle, text: &st
         retention_policy: None,
         title: None,
         on_restart: None,
+        refuse_spend_limit: false,
         keep_warm: None,
         scope: None,
         send_id: None,

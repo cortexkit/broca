@@ -213,7 +213,9 @@ impl BudgetOwner for Owner {
         )
     }
 
-    async fn release(&self, run_id: &str, hold_id: String) -> bool {
+    async fn release(&self, release: crate::spend_limit::HoldRelease<'_>) -> bool {
+        let run_id = release.run_id;
+        let hold_id = release.hold_id.to_owned();
         self.releases.lock().unwrap().push((run_id.into(), hold_id));
         true
     }
@@ -315,6 +317,7 @@ impl Rig {
             setup,
             None,
             crate::run::entry::StartFacts {
+                prepaid_continue: false,
                 checkpoint: 0,
                 abandoned_routing_admission: None,
                 spend_budget: None,

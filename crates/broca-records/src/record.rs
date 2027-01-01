@@ -16,6 +16,7 @@ use broca_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::paid_credits::PaidCredits;
 pub use crate::vault_facts::{
     ObservedVaultFacts, VaultBillingFacts, VaultFactsAttribution, VaultFactsIdentity,
 };
@@ -1083,7 +1084,7 @@ pub struct SetupViewDue {
 /// so a later frozen field (e.g. a display name) has a home without another `RunConfig`
 /// field. Carries NO secret — the credential id is an opaque routing key; the bearer handle
 /// it maps to lives only in the 0600 handle map, never in the log.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthSelection {
     /// The credential id to re-`get` on resume. Without [`AuthSelection::auth_method`] it is a
     /// broca key (`<method>:<provider>[:<account>]`) whose method, provider and account parse
@@ -1206,6 +1207,9 @@ pub struct AccountDecision {
     /// when routing chose the account; never the raw ids, which can carry account labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed_ref: Option<String>,
+    /// Routing's estimate for this choice, not a provider's statement about usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_credits: Option<PaidCredits>,
 }
 
 /// Origin of an admission's routing affinity. Unknown strings survive log replay.

@@ -133,6 +133,7 @@ impl Fixture {
             }
         });
         actor.run = Some(ActiveRun {
+            folder_permit: None,
             terminal_retry: None,
             restart_from_seq: None,
             cancelling_pause: None,

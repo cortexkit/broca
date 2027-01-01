@@ -3,7 +3,8 @@
 use super::*;
 use broca_records::move_fence::left::{left_path, write_left, Left, LeftSession};
 use broca_records::session_storage::{session_storage_head, StorageClass};
-use broca_session_store::backend::SessionAddr;
+use broca_session_store::backend::{LocalBackend, SessionAddr};
+use broca_session_store::keys::DeploymentKey;
 use std::path::PathBuf;
 
 /// An empty state root and the session store over it.
@@ -50,6 +51,72 @@ fn show_head(root: &Path, bind: &BindIdentity) {
 fn registered(store: &LateResultsStore) -> Vec<String> {
     let calls = store.registrations().unwrap();
     calls.into_iter().map(|call| call.call_key).collect()
+}
+
+async fn durable_held_chat(root: &Path, bind: &BindIdentity, call: &str) -> LocalBackend {
+    let backend = LocalBackend::for_state_root(StorageClass::Durable.store_root(root), root);
+    let key = DeploymentKey::new(1, &[7; 32]);
+    let mut chat = Session::create(
+        &backend,
+        address(bind),
+        crate::store_open::triple(bind),
+        &key,
+        false,
+    )
+    .await
+    .unwrap();
+    chat.append(&held_records(call, "tools"), true)
+        .await
+        .unwrap();
+    chat.close().await.unwrap();
+    backend
+}
+
+#[tokio::test]
+async fn a_registration_for_a_marked_chat_stops_needing_its_feed() {
+    let bind = session("closed");
+    let call = "closed:4";
+    let rig = Rig::new(
+        "closed-feed",
+        None,
+        vec![registration(call, "tools", &bind)],
+    )
+    .await;
+    let backend = durable_held_chat(&rig.root, &bind, call).await;
+    assert!(rig.intake.module_needs_feed("tools").await.unwrap());
+
+    backend.mark_restore_key_absent(&address(&bind)).unwrap();
+    rig.feed.replies(vec![reply(
+        vec![entry(kinds::RESULT, call, "ev-1")],
+        1,
+        false,
+    )]);
+    assert!(!rig.intake.round_for_test("tools").await);
+    assert!(rig.feed.pulls().is_empty());
+    assert!(registered(&rig.store).is_empty());
+    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rebuilding_late_results_skips_marked_chats_without_reporting_them_unreadable() {
+    let rig = Rig::new("closed-rebuild", None, Vec::new()).await;
+    let marked = session("closed");
+    let backend = durable_held_chat(&rig.root, &marked, "closed:4").await;
+    backend.mark_restore_key_absent(&address(&marked)).unwrap();
+    durable_held_chat(&rig.root, &session("readable"), "readable:4").await;
+
+    let mut report = RebuildReport::default();
+    rebuild_store_from_sessions_with_progress(
+        &rig.store,
+        &rig.root,
+        Some(&rig.runtime),
+        &mut report,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(report.unreadable.is_empty(), "{report:?}");
+    assert_eq!(registered(&rig.store), ["readable:4"]);
 }
 
 /// A chat waits for its provider's answer, and one look at it fails while the lost store is

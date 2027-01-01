@@ -1,0 +1,98 @@
+== the answers
+[
+    "active",
+    "Accepted { run_in_progress: false, applies_from_next_run: false, model_from: None }",
+    "active",
+]
+== the baselines
+sha256:f2d4b24d01e2695b429846104029648ce79f942ce9befa6dc35ed23cb2ebe926 (2186 bytes)
+== the runs
+[
+    (
+        "r1",
+        Some(
+            "plan-a",
+        ),
+        "m",
+    ),
+    (
+        "r2",
+        Some(
+            "plan-b",
+        ),
+        "m2",
+    ),
+]
+== the refreshes applied
+[
+    1,
+]
+== head for None
+Object {
+    "first_ordinal": Number(1),
+    "input": Object {
+        "attachments": String("unknown"),
+    },
+    "last_ordinal": Number(5),
+    "last_run_state": Object {
+        "reason": String("completed"),
+        "run_id": String("r2"),
+        "state": String("completed"),
+    },
+    "mode3": Bool(false),
+    "model": Object {
+        "model": String("m2"),
+        "provider": String("stub"),
+    },
+    "plan_reply": Object {
+        "turn_end_word": Null,
+    },
+    "retention_policy": Object {
+        "archive_after_days": Number(0),
+        "backup": Bool(false),
+        "keep": String("forever"),
+        "request_dumps": Bool(false),
+    },
+    "retention_state": Object {
+        "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v29"),
+            String("record-fields/v7"),
+        ],
+    },
+    "updated_at": Bool(true),
+    "usage": Object {
+        "by_model": Array [
+            Object {
+                "input_tokens": Number(100),
+                "model": String("m"),
+                "output_tokens": Number(20),
+                "provider": String("stub"),
+                "steps": Number(1),
+                "unreported_steps": Number(0),
+            },
+            Object {
+                "input_tokens": Number(100),
+                "model": String("m2"),
+                "output_tokens": Number(20),
+                "provider": String("stub"),
+                "steps": Number(1),
+                "unreported_steps": Number(0),
+            },
+        ],
+        "input_tokens": Number(200),
+        "output_tokens": Number(40),
+        "since": String("r1"),
+        "steps": Number(2),
+        "unreported_steps": Number(0),
+    },
+}
+== head for Some(Reserved { module_id: "prefrontal-core" })
+sha256:a4849feaaa9acaeac101048949c9417f486e758686d8e62acda1dec17d45ee77 (2130 bytes)
+== head for Some(Reserved { module_id: "occipital" })
+sha256:3ca3110b0a99b65c885c26eeb3c01d9045713ffdab544c46d07ee1d1b75ec996 (2101 bytes)

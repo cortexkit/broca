@@ -7,6 +7,15 @@ use super::{FoldError, Operations, PendingPrepaidRefusal, Run};
 use crate::codec::{DecodeError, DecodeErrorKind};
 use crate::record::{Record, SpendLimitQuestion};
 
+/// A durable refusal and the run identity that was current when the attempt was recorded.
+pub struct PrepaidEvidence<'a> {
+    pub step_id: u64,
+    pub attempt_seq: u64,
+    pub admission_id: &'a str,
+    pub decision_id: &'a str,
+    pub refusal: &'a crate::record::PrepaidRefusal,
+}
+
 fn nonblank(id: &str) -> bool {
     !id.trim().is_empty()
 }
@@ -44,6 +53,17 @@ impl PendingPrepaidRefusal {
 }
 
 impl Run {
+    pub fn pending_prepaid_evidence(&self) -> Option<PrepaidEvidence<'_>> {
+        let pending = self.pending_prepaid_refusal.as_deref()?;
+        Some(PrepaidEvidence {
+            step_id: pending.step_id,
+            attempt_seq: pending.attempt_seq,
+            admission_id: &pending.refused_admission_id,
+            decision_id: &pending.refused_decision_id,
+            refusal: &pending.refusal,
+        })
+    }
+
     fn refuses_spend_limit(&self) -> bool {
         self.start
             .as_ref()

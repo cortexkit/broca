@@ -26,6 +26,7 @@ pub mod context;
 pub mod creation_times;
 pub mod delivery_order;
 pub mod display_facts;
+pub mod ended_scope_clock;
 pub mod fresh_start;
 pub mod head;
 pub mod held_calls;

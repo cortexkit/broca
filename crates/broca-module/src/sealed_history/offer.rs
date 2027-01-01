@@ -6,6 +6,7 @@ use cortexkit_role_llm_runner::describe::RoleDescribe;
 use cortexkit_role_llm_runner::harness_move::HarnessMove;
 use cortexkit_role_llm_runner::sealed::{Formats, SealedHistory};
 
+use crate::chat_parts::formats::KEEPS_REPLY_TEXT;
 use crate::chat_parts::PartFolder;
 use crate::move_package::HARNESS;
 use crate::store_open::PART_STORE;
@@ -40,11 +41,14 @@ impl HistoryStores {
     }
 
     /// The format names that this build reads in a part of each store. One reader opens the parts
-    /// of every store, so the lists are the same.
+    /// of every store, so the lists are the same. The import of a package is the same for each of
+    /// them, too, and it keeps a reply's text once new replies are cleaned by the newer rule.
     fn formats(&self) -> Formats {
+        let keeps_text = broca_session_loop::compaction::writes_reply_cleaning_6();
         let names: Vec<String> = readable_features()
             .iter()
             .copied()
+            .chain(keeps_text.then_some(KEEPS_REPLY_TEXT))
             .map(Into::into)
             .collect();
         let stores = self.reads.iter().cloned();

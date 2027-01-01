@@ -28,6 +28,7 @@ pub use warm::*;
 use broca_protocol::caller::SharedProviderError;
 use broca_protocol::request::{GenerationConfig, StopCondition, Tool, ToolChoice};
 use broca_protocol::{BudgetConfig, DisplayEvent, FinishReason, ToolCallId, Usage};
+use cortexkit_role_llm_runner::send::OnSpendLimit;
 use serde::{Deserialize, Serialize};
 
 fn discard_legacy_lineage<'de, D: serde::Deserializer<'de>>(
@@ -49,6 +50,12 @@ fn deserialize_on_restart<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<broca_protocol::request::OnRestart>, D::Error> {
     broca_protocol::request::OnRestart::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_on_spend_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OnSpendLimit>, D::Error> {
+    OnSpendLimit::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_session_class<'de, D: serde::Deserializer<'de>>(
@@ -93,6 +100,12 @@ pub struct SendParams {
         deserialize_with = "deserialize_on_restart"
     )]
     pub on_restart: Option<broca_protocol::request::OnRestart>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_on_spend_limit"
+    )]
+    pub on_spend_limit: Option<OnSpendLimit>,
     /// Requested transcript retention in seconds. Admission refuses it until retention is offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<u64>,

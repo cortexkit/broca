@@ -26,7 +26,7 @@ pub(super) fn mode_costs(facts: &BTreeMap<String, Value>, priced_modes: &[String
         .collect()
 }
 
-fn usd_rate(value: Option<&Value>) -> Option<f64> {
+pub(crate) fn usd_rate(value: Option<&Value>) -> Option<f64> {
     // The catalog can state a zero without an amount or currency, but an explicit currency must be USD.
     if value?
         .get("currency")

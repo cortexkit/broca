@@ -567,12 +567,13 @@ pub use owner_payer_target::{
     ClosedOwnerPayerTarget, ClosedOwnerRead, ClosedOwnerSession, ClosedOwnerUnavailable,
     OwnerPayerTarget, OwnerPayerTargetSlot, RetentionDeadline, StoredScopeOwner,
 };
+mod follows_folder;
 mod parked;
 mod reopen;
 pub(crate) mod repair;
 mod run_event_fetch;
 mod selected_turn;
-pub(crate) use selected_turn::SELECTED_TURN_ENABLED;
+pub(crate) use selected_turn::selected_turn_enabled;
 pub mod store_move;
 pub mod store_restore;
 
@@ -4044,6 +4045,9 @@ impl LineageRegistry {
                 let registry = self.clone();
                 let service = service.clone();
                 tokio::spawn(async move {
+                    crate::store_open::blocking::section(&mut || {
+                        service.forget_finished_cuts(&runtime, now_ms, &registry.inner.stopping);
+                    });
                     let result = service
                         .forget_expired(&runtime, now_ms, &registry.inner.stopping, || {
                             registry.pace_forgetting()

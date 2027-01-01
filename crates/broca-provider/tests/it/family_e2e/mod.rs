@@ -413,6 +413,7 @@ async fn family_e2e<F: WireFamily + 'static>(
         retention_policy: None,
         title: None,
         on_restart: None,
+        refuse_spend_limit: false,
         keep_warm: None,
         scope: None,
         send_id: None,

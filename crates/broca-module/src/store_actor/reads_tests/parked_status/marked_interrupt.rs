@@ -7,12 +7,16 @@ use super::*;
 use crate::store_actor::tests::{auth_failure, untooled};
 
 #[tokio::test]
-async fn marked_interrupt_cold_status_recovers_only_the_ordinary_interrupt() {
+async fn marked_interrupt_cold_status_recovers_the_first_readable_interrupt() {
     for reason in [PauseReason::Restart, PauseReason::AccountLimit] {
         for (marked, ordinary) in [(true, false), (true, true), (false, true)] {
             let m = module_with(|_| {
                 Arc::new(executor(
-                    vec![auth_failure(), text_step("next", "answer")],
+                    vec![
+                        auth_failure(),
+                        text_step("next", "answer"),
+                        text_step("last", "answer"),
+                    ],
                     None,
                 ))
             })
@@ -58,10 +62,9 @@ async fn marked_interrupt_cold_status_recovers_only_the_ordinary_interrupt() {
             }
             // Leave just the durable enqueue, without running any post-enqueue actor work.
             writer.append(&records, true).await.unwrap();
-            assert_eq!(
-                super::super::super::pause_interrupt_waits(&writer.operations),
-                ordinary
-            );
+            assert!(super::super::super::pause_interrupt_waits(
+                &writer.operations
+            ));
             writer.close().await.unwrap();
             assert_eq!(m.registry.slot_state(&m.key), None);
 
@@ -73,18 +76,13 @@ async fn marked_interrupt_cold_status_recovers_only_the_ordinary_interrupt() {
                 serde_json::to_value(before_open).unwrap()["state"],
                 "paused"
             );
+            // A public status read opens the actor for recovery, unlike a direct stored read.
+            m.ended("r1", "cancelled").await;
+            if marked {
+                m.ended("marked", "completed").await;
+            }
             if ordinary {
-                // The public status read opens the actor for recovery. A status read directly
-                // from the stored view does not predict cancellation for an ordinary pause.
-                m.ended("r1", "cancelled").await;
-                if marked {
-                    let status = m.status("ordinary").await;
-                    assert_eq!(status["state"], "pending", "{status}");
-                } else {
-                    m.ended("ordinary", "completed").await;
-                }
-            } else {
-                assert_eq!(m.status("r1").await["state"], "paused");
+                m.ended("ordinary", "completed").await;
             }
             if m.registry.slot_state(&m.key).is_some() {
                 m.close().await;
@@ -99,26 +97,20 @@ async fn marked_interrupt_cold_status_recovers_only_the_ordinary_interrupt() {
                     _ => None,
                 })
                 .collect();
-            if ordinary {
-                assert_eq!(ends, [RunFinishReason::Cancelled]);
-            } else {
-                assert!(ends.is_empty());
-            }
-            let queued: Vec<_> = writer
-                .operations
-                .queue
+            assert_eq!(ends, [RunFinishReason::Cancelled]);
+            let starts: Vec<_> = records
                 .iter()
-                .map(|pending| pending.submission_id.as_str())
+                .filter_map(|(_, record)| match record {
+                    Record::RunStart(start) if start.run_id != "r1" => Some(start.run_id.as_str()),
+                    _ => None,
+                })
                 .collect();
-            assert_eq!(
-                queued,
-                match (marked, ordinary) {
-                    (true, true) => vec!["sub-marked", "sub-ordinary"],
-                    (true, false) => vec!["sub-marked"],
-                    (false, true) => vec![],
-                    _ => unreachable!(),
-                }
-            );
+            let expected: Vec<_> = [marked.then_some("marked"), ordinary.then_some("ordinary")]
+                .into_iter()
+                .flatten()
+                .collect();
+            assert_eq!(starts, expected);
+            assert!(writer.operations.queue.is_empty());
             writer.close().await.unwrap();
         }
     }
@@ -126,7 +118,13 @@ async fn marked_interrupt_cold_status_recovers_only_the_ordinary_interrupt() {
 
 #[tokio::test]
 async fn recorded_cancel_of_ordinary_pause_is_applied_by_the_served_status_read() {
-    let m = module_with(|_| Arc::new(executor(vec![auth_failure()], None))).await;
+    let m = module_with(|_| {
+        Arc::new(executor(
+            vec![auth_failure(), text_step("next", "answer")],
+            None,
+        ))
+    })
+    .await;
     active(m.send("r1", "hello").await);
     m.ended("r1", "paused").await;
     m.close().await;
@@ -177,9 +175,10 @@ async fn recorded_cancel_of_ordinary_pause_is_applied_by_the_served_status_read(
     );
 
     m.ended("r1", "cancelled").await;
+    m.ended("held", "completed").await;
     m.close().await;
     let writer = m.writer().await;
-    assert_eq!(writer.operations.queue[0].submission_id, "sub-held");
+    assert!(writer.operations.queue.is_empty());
     let records = writer.open_log_records().await.unwrap();
     assert_eq!(records.iter().filter(|(_, record)| matches!(record,
         Record::RunEnd(end) if end.run_id == "r1" && end.reason == RunFinishReason::Cancelled

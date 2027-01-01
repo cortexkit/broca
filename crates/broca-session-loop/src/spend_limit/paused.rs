@@ -29,6 +29,7 @@ impl Paused<'_> {
         let scope = scope.cloned();
         let known_hold = budget.state.lock().unwrap().hold_id.clone();
         let prior = known_hold.clone();
+        let dispatch = budget.model_dispatch();
         let cancel = self.cancel.clone();
         let mut ask = Box::pin(async move {
             // Only the owner knows whether the question was sent. The socket client
@@ -37,6 +38,7 @@ impl Paused<'_> {
                 cancel: &cancel,
                 known_hold: prior.as_deref(),
                 confirm_removal: self.confirm_removal,
+                dispatch,
             };
             let verdict = owner.recheck_verdict(&session, scope.as_ref(), request, guard, deadline);
             match tokio::time::timeout_at(deadline, verdict).await {
@@ -73,6 +75,7 @@ impl Paused<'_> {
                         // extension repeats that hold in its answer after the run ends.
                         if known_hold.as_ref() != Some(&hold) {
                             Reservation::new(owner, session, run_id, Some(hold))
+                                .for_run(false, dispatch)
                                 .release()
                                 .await;
                         }

@@ -3,6 +3,13 @@ use broca_session_loop::spend_limit::{SpendCheckOwner, SpendCheckReply, TrackerD
 use broca_session_store::keys::{Cipher, DeploymentKey};
 use broca_session_store::record::StepSpendPhase;
 
+#[path = "spend_check_exact/declined.rs"]
+pub(super) mod declined;
+#[path = "spend_check_exact/key_search.rs"]
+mod key_search;
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+#[path = "spend_check_exact/refuses_limit.rs"]
+mod refuses_limit;
 #[path = "spend_check_exact/renewed_placement.rs"]
 mod renewed_placement;
 
@@ -30,6 +37,7 @@ fn owner(issuer: &str, instance: &str) -> SpendCheckOwner {
         extends_unpriced: true,
         reports_limits: true,
         approves_runs: false,
+        releases_unused: false,
         approves_at_placement: false,
     }
 }
@@ -51,6 +59,10 @@ async fn fixture(name: &str, lane: Lane, cipher: Cipher, replies: Vec<SpendCheck
     .await;
     install_tracker(&f, true, replies);
     f
+}
+
+pub(super) fn configure(f: &Fixture, replies: Vec<SpendCheckReply>) {
+    install_tracker(f, true, replies);
 }
 
 fn install_tracker(f: &Fixture, require_answer: bool, replies: Vec<SpendCheckReply>) {
@@ -518,7 +530,7 @@ async fn exact_spend_check_missing_answer_does_not_replace_the_card_or_its_pause
         .unfinished_run()
         .unwrap()
         .step_spend_question()
-        .is_none());
+        .is_some());
     f.tick(f.actor.spend_deadline().unwrap()).await;
     assert_eq!(
         f.actor.session.newest_pause(RUN).await.unwrap().unwrap(),
@@ -677,6 +689,7 @@ async fn marked_placement_wait(name: &str, answer: SpendCheckReply) -> (Fixture,
         .append(
             &[
                 Record::AuthRefrozen(AuthRefrozen {
+                    replaces: None,
                     run_id: RUN.into(),
                     ts_ms: Some(START),
                     auth_selection: auth,

@@ -54,6 +54,9 @@ enum Reason {
     Account,
     Spending,
     VaultWriteRetry,
+    Folder {
+        delay_ms: u64,
+    },
     /// The original queued-send record must be read before the send can be started or ended.
     /// Once automatic retries stop, only a new command or an open retries the read.
     OriginalRead(Option<MissingHelper>),
@@ -184,7 +187,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             | Reason::Account
             | Reason::Spending
             | Reason::VaultWriteRetry
-            | Reason::Payer(_) => None,
+            | Reason::Payer(_)
+            | Reason::Folder { .. } => None,
         });
         let now = (self.now_ms)();
         let next = MissingHelper::after(
@@ -383,6 +387,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 && !matches!(wait.reason, Reason::Account)
                 && wait.ask_again_ms.is_none_or(|at| (self.now_ms)() < at)
         })
+    }
+
+    pub(super) fn retry_start_folder(&mut self, submission: &broca_protocol::SubmissionId) {
+        let now = (self.now_ms)();
+        let prior = self
+            .queued_send_wait
+            .as_ref()
+            .filter(|wait| &wait.submission == submission)
+            .and_then(|wait| match wait.reason {
+                Reason::Folder { delay_ms } => Some((wait.began_ms, delay_ms)),
+                _ => None,
+            });
+        let (began_ms, delay_ms) = prior.map_or((now, FIRST_DELAY_MS), |(began, delay)| {
+            (began, (delay * 2).min(LONGEST_DELAY_MS))
+        });
+        self.queued_send_wait = Some(QueuedSendWait {
+            submission: submission.clone(),
+            began_ms,
+            ask_again_ms: Some(now.saturating_add(delay_ms)),
+            reason: Reason::Folder { delay_ms },
+            account_step_ms: FIRST_DELAY_MS,
+        });
     }
 
     fn queued_wait_can_wake(&self, wait: &QueuedSendWait) -> bool {

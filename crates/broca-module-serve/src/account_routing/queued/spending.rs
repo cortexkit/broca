@@ -6,7 +6,8 @@ use broca_core::AccountSelectionRefusal;
 use broca_protocol::{BindIdentity, SpendLimitReached};
 use broca_session_loop::shared::QueuedStartCheck;
 use broca_session_store::record::{
-    AccountQuestion, InvalidRoutingAdmission, RoutingAdmission, SpendLimitPause, SpendLimitQuestion,
+    AccountQuestion, InvalidRoutingAdmission, RoutingAdmission, SpendLimitDisposition,
+    SpendLimitPause, SpendLimitQuestion,
 };
 use serde::Deserialize as _;
 
@@ -23,7 +24,7 @@ struct SpendingRefusal {
     submission_id: String,
     run_id: String,
     question: AccountQuestion,
-    detail: SpendLimitReached,
+    pause: Box<SpendLimitPause>,
 }
 
 impl fmt::Debug for QueuedSpendLimitProof {
@@ -46,12 +47,22 @@ impl QueuedSpendLimitProof {
             return None;
         }
         let detail = SpendLimitReached::deserialize(refusal.routing_detail.as_deref()?).ok()?;
+        let SpendLimitDisposition::Pause(pause) =
+            SpendLimitDisposition::from_answer(detail, || {
+                (
+                    prepared.checked.admission.params.admission_id.clone(),
+                    SpendLimitQuestion::RoutingAdmission,
+                )
+            })
+        else {
+            return None;
+        };
         Some(Self(SpendingRefusal {
             bind: bind.clone(),
             submission_id: submission_id.into(),
             run_id: run_id.into(),
             question: prepared.question.clone(),
-            detail,
+            pause,
         }))
     }
 
@@ -81,11 +92,7 @@ impl QueuedSpendLimitProof {
             saved.base_wire_model_id,
             wire_mode_present,
         )?;
-        let pause = SpendLimitPause {
-            detail: proof.detail.clone(),
-            request_id: saved.params.admission_id,
-            question: SpendLimitQuestion::RoutingAdmission,
-        };
+        let pause = (*proof.pause).clone();
         Ok((pause, evidence, Arc::new(proof)))
     }
 }

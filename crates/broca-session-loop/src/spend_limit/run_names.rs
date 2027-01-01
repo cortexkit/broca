@@ -1,23 +1,7 @@
-use super::{BudgetOwner, RunBudget};
+use super::{ModelDispatch, RunBudget};
 
 #[cfg(test)]
 mod tests;
-
-pub(super) async fn release_hold(
-    owner: &dyn BudgetOwner,
-    run_id: &str,
-    hold: String,
-    issuer: Option<&str>,
-    ended: bool,
-) -> bool {
-    if ended {
-        owner.release_ended_run(run_id, hold, issuer).await
-    } else if let Some(issuer) = issuer {
-        owner.release_at(run_id, hold, issuer).await
-    } else {
-        owner.release(run_id, hold).await
-    }
-}
 
 type Target = (String, String, String);
 
@@ -33,6 +17,9 @@ pub(super) struct Targets {
 impl RunBudget {
     pub fn from_recovery(self, recovered: bool) -> Self {
         self.state.lock().unwrap().named_target.recovered = recovered;
+        if !recovered {
+            self.recover_model_dispatch(ModelDispatch::NothingSent);
+        }
         self
     }
 

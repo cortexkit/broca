@@ -19,6 +19,7 @@ mod moved;
 use crate::fs_ops as fs;
 pub use fence_index::{
     rebuild as rebuild_fence_index, rebuild_for_boot as rebuild_fence_index_for_boot,
+    remove_finished_cut,
 };
 pub use moved::{
     carry_moved, has_moved, matching_moved, moved_name, moved_names, moved_path, read_moved,
@@ -673,18 +674,32 @@ pub fn cut_fence(state_root: &Path, reference: &str) -> io::Result<Option<String
     if let Some(fence) = fence_index::check(state_root, reference)? {
         return Ok(fence);
     }
+    scan_cut_fences(state_root, reference, |path| fs::read_dir(path))
+}
+
+fn scan_cut_fences(
+    state_root: &Path,
+    reference: &str,
+    read_dir: impl FnOnce(&Path) -> io::Result<fs::ReadDir>,
+) -> io::Result<Option<String>> {
     let cuts = state_root.join("agent-data/cuts");
-    let entries = match fs::read_dir(cuts) {
+    let entries = match read_dir(&cuts) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     for entry in entries {
-        let path = entry?.path();
+        let Some(entry) = fence_index::listed_boot_entry(&cuts, entry)? else {
+            continue;
+        };
+        let path = entry.path();
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
-        let state: Value = read_json(&path)?.ok_or_else(|| invalid("cut state disappeared"))?;
+        let Some(state) = read_json::<Value>(&path)? else {
+            // Retention can remove a finished cut between enumeration and this read.
+            continue;
+        };
         let Some(intent) = state.get("intent").filter(|v| !v.is_null()) else {
             continue;
         };

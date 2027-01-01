@@ -87,6 +87,7 @@ fn end_run() -> Record {
 
 fn refreeze(selection: Value) -> Record {
     Record::AuthRefrozen(AuthRefrozen {
+        replaces: None,
         run_id: "r".into(),
         ts_ms: None,
         auth_selection: selection,

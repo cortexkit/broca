@@ -354,7 +354,9 @@ impl BudgetOwner for Script {
         BudgetReply::answer(answer)
     }
 
-    async fn release(&self, run: &str, hold: String) -> bool {
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        let run = release.run_id;
+        let hold = release.hold_id.to_owned();
         self.calls
             .lock()
             .unwrap()

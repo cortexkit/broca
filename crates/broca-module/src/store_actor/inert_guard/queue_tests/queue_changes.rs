@@ -1,6 +1,4 @@
 use super::{commands::promote, mixed::selected, *};
-use crate::promote::PromoteError;
-use crate::serve::ServeError;
 use broca_records::record::RunCancelAt;
 use broca_test_support::EVENT_HANG_GUARD;
 
@@ -41,7 +39,7 @@ async fn mixed_guard_promotion_records_selected_turn_before_considering_mode() {
 }
 
 #[tokio::test]
-async fn mixed_guard_promotion_refuses_mode_only_in_the_current_original() {
+async fn mixed_guard_promotion_treats_the_current_refusal_mode_original_as_promotable() {
     for stored_only in [false, true] {
         let (rig, mut actor) = Rig::new(Cipher::None).await;
         let mut records = selected(&mut actor, NEXT, false, "earlier");
@@ -56,13 +54,13 @@ async fn mixed_guard_promotion_refuses_mode_only_in_the_current_original() {
             actor.session.operations.marked_send_count,
             usize::from(!stored_only)
         );
-        let before = actor.session.position();
-        let answer = promote(&mut actor, "front", "promotion").await;
-        assert!(
-            matches!(answer, Err(PromoteError::Serve(ServeError::Transient(_)))),
-            "{answer:?}"
+        let before = actor.session.next_seq();
+        let answer = promote(&mut actor, "front", "promotion").await.unwrap();
+        assert_eq!(
+            serde_json::to_value(answer).unwrap(),
+            json!({"outcome":"not_promoted", "reason":"no_active_run"})
         );
-        assert_eq!(actor.session.position(), before);
+        assert_eq!(actor.session.next_seq(), before + 1);
         assert_eq!(queue_ids(&actor), [NEXT, FRONT]);
         assert_eq!(rig.calls(), 0);
         actor.session.close().await.unwrap();
@@ -83,127 +81,81 @@ pub(super) async fn hide_folded_mode(actor: &mut Actor, id: &str) {
 }
 
 #[tokio::test]
-async fn mixed_guard_interrupt_starts_ahead_of_either_held_plain_starter() {
-    for selected_front in [false, true] {
+async fn mixed_guard_interrupt_starts_before_a_plain_refusal_mode_starter() {
+    for checkpoint in [false, true] {
         let (rig, mut actor) = Rig::new(Cipher::None).await;
-        let mut records = if selected_front {
-            selected(&mut actor, FRONT, false, "earlier")
-        } else {
-            queued(&mut actor, FRONT, true, None)
-        };
+        let mut records = queued(&mut actor, FRONT, true, None);
         records.push(interrupts::interrupt(&mut actor, "ordinary", false));
         append(&mut actor, &records).await;
+        if checkpoint {
+            actor.session.seal(None, 1).await.unwrap();
+        }
         let mut actor = rig.reopen(actor).await;
         assert_eq!(queue_ids(&actor), ["sub-ordinary", FRONT]);
         actor.recover().await;
         tokio::time::timeout(EVENT_HANG_GUARD, actor.run_to_end())
             .await
             .unwrap();
-        assert_eq!(
-            actor.session.operations.run.as_ref().unwrap().run_id,
-            "ordinary"
-        );
-        assert_eq!(rig.calls(), 1);
-        assert_eq!(queue_ids(&actor), [FRONT]);
-        assert_no_automatic_end(&actor.session.open_log_records().await.unwrap(), FRONT);
+        let records = actor.session.open_log_records().await.unwrap();
+        let starts: Vec<_> = records
+            .iter()
+            .filter_map(|(_, record)| match record {
+                Record::RunStart(start) => Some((start.run_id.as_str(), start.refuse_spend_limit)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [("ordinary", None), ("front", Some(true))]);
+        assert_eq!(rig.calls(), 2);
+        assert!(queue_ids(&actor).is_empty());
         actor.session.close().await.unwrap();
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Removal {
-    RetractSelected,
-    SupersedeMode,
-    CancelMarkedRun,
-}
-
 #[tokio::test]
-async fn mixed_guard_allowed_removal_only_releases_an_ordinary_follower() {
-    for removal in [
-        Removal::RetractSelected,
-        Removal::SupersedeMode,
-        Removal::CancelMarkedRun,
-    ] {
-        for held_follower in [false, true] {
-            let (rig, mut actor, start) = marked_start(Cipher::None).await;
-            let mut records = match removal {
-                Removal::RetractSelected => selected(&mut actor, FRONT, false, "earlier"),
-                Removal::SupersedeMode => queued(
-                    &mut actor,
-                    FRONT,
-                    true,
-                    Some(json!({"modes":["idle_start"],"dedupe_key":"replace-me"})),
-                ),
-                Removal::CancelMarkedRun => vec![
-                    Record::RunStart(start),
-                    interrupts::cold::pause(PauseReason::AuthRequired),
-                ],
-            };
-            records.extend(match (removal, held_follower) {
-                (_, false) => queued(&mut actor, NEXT, false, None),
-                (Removal::RetractSelected, true) => queued(&mut actor, NEXT, true, None),
-                (_, true) => selected(&mut actor, NEXT, false, "earlier"),
-            });
-            append(&mut actor, &records).await;
-            let mut actor = rig.reopen(actor).await;
-            actor.recover().await;
-            assert!(actor.run.is_none());
-
-            match removal {
-                Removal::RetractSelected => assert_eq!(
-                    actor.retract(SubmissionId(FRONT.into())).await,
-                    RetractOutcome::Retracted
-                ),
-                Removal::SupersedeMode => assert_pending(
-                    live(
-                        &mut actor,
-                        "replacement",
-                        Delivery::Queue,
-                        Some(json!({"modes":["tool_result"],"dedupe_key":"replace-me"})),
-                    )
-                    .await,
-                    "replacement",
-                ),
-                Removal::CancelMarkedRun => {
-                    let (reply, answer) = oneshot::channel();
-                    assert!(
-                        !actor
-                            .handle(LineageCmd::Cancel {
-                                run_id: RunId("original".into()),
-                                at: RunCancelAt::Now,
-                                reply,
-                            })
-                            .await
-                    );
-                    assert!(matches!(answer.await.unwrap(), CancelOutcome::Ack));
-                }
-            }
-            tokio::time::timeout(EVENT_HANG_GUARD, actor.run_to_end())
-                .await
-                .unwrap();
-            let records = actor.session.open_log_records().await.unwrap();
-            match removal {
-                Removal::RetractSelected => assert!(records.iter().any(|(_, r)| matches!(r, Record::Retraction(end) if end.submission_id == FRONT))),
-                Removal::SupersedeMode => assert!(records.iter().any(|(_, r)| matches!(r,
-                    Record::SendEnded(end) if end.submission_id == FRONT
-                        && end.reason == Some(json!({"kind":"superseded", "by":"sub-replacement"}))
-                ))),
-                Removal::CancelMarkedRun => assert!(records.iter().any(|(_, r)| matches!(r,
-                    Record::RunEnd(end) if end.run_id == "original" && end.reason == RunFinishReason::Cancelled
-                ))),
-            }
-            assert_eq!(rig.calls(), usize::from(!held_follower), "{removal:?}");
-            assert!(actor.queued_send_deadline().is_none());
-            assert_eq!(queue_ids(&actor).contains(&NEXT), held_follower);
-            assert!(!queue_ids(&actor).contains(&FRONT));
-            if held_follower {
-                assert_no_automatic_end(&records, NEXT);
-            } else {
-                assert!(records.iter().any(|(_, record)| matches!(record,
-                    Record::RunStart(start) if start.submission_id.as_deref() == Some(NEXT)
-                )));
-            }
-            actor.session.close().await.unwrap();
+async fn mixed_guard_cancelling_a_paid_hold_releases_only_a_readable_follower() {
+    for held_follower in [false, true] {
+        let (rig, mut actor, mut start) = ordinary_start(Cipher::None).await;
+        endings::paid_start(&mut start);
+        let mut records = vec![
+            Record::RunStart(start),
+            endings::step_start(),
+            endings::refusal(),
+            interrupts::cold::pause(PauseReason::Restart),
+        ];
+        records.extend(if held_follower {
+            selected(&mut actor, NEXT, false, "earlier")
+        } else {
+            queued(&mut actor, NEXT, false, None)
+        });
+        append(&mut actor, &records).await;
+        if held_follower {
+            mixed::hide_folded_selection(&mut actor, NEXT).await;
         }
+        let mut actor = rig.reopen(actor).await;
+        actor.recover().await;
+        assert!(actor.run.is_none());
+        let (reply, answer) = oneshot::channel();
+        assert!(
+            !actor
+                .handle(LineageCmd::Cancel {
+                    run_id: RunId("original".into()),
+                    at: RunCancelAt::Now,
+                    reply,
+                })
+                .await
+        );
+        assert!(matches!(answer.await.unwrap(), CancelOutcome::Ack));
+        let records = interrupts::finish(&mut actor, "original", RunFinishReason::Cancelled).await;
+        assert_eq!(rig.calls(), usize::from(!held_follower));
+        assert!(actor.queued_send_deadline().is_none());
+        assert_eq!(queue_ids(&actor).contains(&NEXT), held_follower);
+        if held_follower {
+            assert_no_automatic_end(&records, NEXT);
+        } else {
+            assert!(records.iter().any(|(_, record)| matches!(record,
+                Record::RunStart(start) if start.submission_id.as_deref() == Some(NEXT)
+            )));
+        }
+        actor.session.close().await.unwrap();
     }
 }

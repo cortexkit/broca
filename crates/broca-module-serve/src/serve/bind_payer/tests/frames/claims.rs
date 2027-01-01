@@ -86,7 +86,7 @@ impl BudgetOwner for Spending {
         BudgetReply::answer(Verdict::allow())
     }
 
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
         self.0.fetch_add(1, Ordering::SeqCst);
         true
     }

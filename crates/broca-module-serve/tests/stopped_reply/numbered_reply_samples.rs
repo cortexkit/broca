@@ -9,7 +9,21 @@ use super::{
 use serde_json::json;
 use std::collections::BTreeSet;
 
-const SET: &str = "numbered-reply-v1";
+/// The set and the first reply as it's shown. A new chat is cleaned by the rule that its version
+/// writes: rule 6 keeps a section sign of the text, and the one before it took every sign away.
+fn expectation() -> (&'static str, &'static str) {
+    if broca_session_loop::compaction::writes_reply_cleaning_6() {
+        (
+            "numbered-reply-v2",
+            "The entry doesn't exist yet, see and section §12.5.",
+        )
+    } else {
+        (
+            "numbered-reply-v1",
+            "The entry doesn't exist yet, see  and section 12.5.",
+        )
+    }
+}
 const FIRST: [&str; 5] = [
     "§574",
     "81§ The entry",
@@ -18,7 +32,6 @@ const FIRST: [&str; 5] = [
     ".5.",
 ];
 const PREFIX: &str = "The entry doesn't exist yet, see";
-const CLEAN_FIRST: &str = "The entry doesn't exist yet, see  and section 12.5.";
 const ONLY_NUMBER: &str = "§57482§";
 const LAST: &str = "Done.";
 fn script_turn(rig: &Rig) -> tokio::sync::oneshot::Sender<()> {
@@ -77,10 +90,20 @@ fn assert_subscription(sub: &Subscription, expected: &TextParts, only_number: &P
     let mut announcements = BTreeSet::new();
     let mut saw_text = false;
     let mut originals = Vec::new();
+    // What the live words must never show: a message's number, or by the older rule any sign.
+    let removed = if broca_session_loop::compaction::writes_reply_cleaning_6() {
+        "§574"
+    } else {
+        "§"
+    };
     for frame in sub.frames() {
         let event = &frame["event"];
         if frame["kind"] == "display" {
-            assert!(!event.to_string().contains('§'), "{}: {frame}", sub.name);
+            assert!(
+                !event.to_string().contains(removed),
+                "{}: {frame}",
+                sub.name
+            );
         }
         if frame["unit"]["type"] == "assistant_message" {
             for block in frame["unit"]["message"]["content"].as_array().unwrap() {
@@ -167,7 +190,8 @@ fn assert_told_before_its_reply(sub: &Subscription, message: &str, reply: &str) 
 
 #[tokio::test]
 async fn numbered_reply_samples() {
-    let mut rig = Rig::start(SET).await;
+    let (set, clean_first) = expectation();
+    let mut rig = Rig::start(set).await;
     enable_entries(&rig);
     let mut samples = Samples::new();
     let mut ordered = Subscription::open(&mut rig, &mut samples, "ordered", 8).await;
@@ -222,7 +246,7 @@ async fn numbered_reply_samples() {
     let (read, head) = reads(&mut rig, &mut samples, "turn-ended").await;
     let texts = read_texts(&read);
     assert_eq!(texts.len(), 3, "expected one text part per reply: {read}");
-    assert_eq!(texts[0].1, CLEAN_FIRST, "{read}");
+    assert_eq!(texts[0].1, clean_first, "{read}");
     assert_eq!(texts[1].1, "", "{read}");
     assert_eq!(texts[2].1, LAST, "{read}");
     let expected = texts.iter().cloned().collect();
@@ -251,7 +275,7 @@ async fn numbered_reply_samples() {
     rig.finish().await;
 
     compare_or_record(
-        SET,
+        set,
         "BROCA_RECORD_NUMBERED_REPLY",
         "run-sid-exampleMoonberry1",
         samples,

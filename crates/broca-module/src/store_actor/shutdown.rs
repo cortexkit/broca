@@ -26,13 +26,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Stops the session for a module stop, or for a close with nobody left to send commands.
     /// A running run is stopped where it is and sealed (`broca_core::seal::SealCause::Shutdown`):
     /// it pauses for the restart, which sends its cut model step again, or, with a call of its
-    /// step dispatched, ends `Interrupted` (`broca_session_loop::seal`). It is never cancelled,
-    /// which would record a caller's decision nobody made. A run paused or held by a provider
-    /// is left as it is. Nothing queued starts afterwards.
+    /// step dispatched, ends `Interrupted` (`broca_session_loop::seal`). A recorded stop that
+    /// applies now instead ends `Cancelled`. Shutdown does not cancel a run that nobody stopped.
+    /// Otherwise a run paused or held by a provider is left as it is. Nothing queued starts.
     ///
     /// Before the run task is aborted, the run's shutdown seal is tripped, and the transport of
     /// a model attempt in flight hands that attempt's record over within
-    /// [`CUT_ATTEMPT_HAND_OVER_BOUND`]; the seal then writes it ahead of the pause or close-out.
+    /// [`CUT_ATTEMPT_HAND_OVER_BOUND`]; the close-out writes it ahead of the pause or end.
     /// A crash records no such attempt: that would need a durable write before every send.
     pub(super) async fn stop_for_shutdown(&mut self) {
         use broca_session_store::fold::operations::Resolution;
@@ -65,12 +65,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
             return;
         };
-        if self.inert_run()
-            || super::held::has_saved_held_result(run)
-            || matches!(
-                run.resolution(),
-                Resolution::Paused(_) | Resolution::ProviderHeld(_)
-            )
+        let cancelled = super::harness_freeze::recovery_stops_now(run);
+        if !cancelled
+            && (self.inert_run()
+                || super::held::has_saved_held_result(run)
+                || matches!(
+                    run.resolution(),
+                    Resolution::Paused(_) | Resolution::ProviderHeld(_)
+                ))
         {
             return;
         }
@@ -86,24 +88,30 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return;
             }
         };
-        // The seal of the stopped run reads the attempt its transport handed over from here.
+        // The close-out reads the attempt its transport handed over from here.
         self.stopped_seal = Some(active.seal);
-        self.start_run(
-            start,
-            None,
-            None,
-            StoreRunMode::Seal(broca_core::seal::SealCause::Shutdown),
-        )
-        .await;
+        if cancelled {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            self.start_run_under(start, None, None, StoreRunMode::Resume, cancel)
+                .await;
+        } else {
+            self.start_run(
+                start,
+                None,
+                None,
+                StoreRunMode::Seal(broca_core::seal::SealCause::Shutdown),
+            )
+            .await;
+        }
         if tokio::time::timeout(crate::actor::SHUTDOWN_SEAL_BOUND, self.run_to_end())
             .await
             .is_err()
         {
-            // Left unfinished, the run is sealed as a crash orphan when the session next opens.
             tracing::warn!(
                 target: "broca.store_actor",
                 session = %self.key.session,
-                "the shutdown seal did not finish in time; the next open seals the run",
+                "the shutdown close-out did not finish in time; the next open honors the recorded stop or seals the run",
             );
         }
     }

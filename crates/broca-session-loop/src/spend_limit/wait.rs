@@ -39,7 +39,10 @@ impl CheckWait {
     }
 
     pub fn from_run(run: &Run, since: u64) -> Self {
-        let refuse = run.start.as_ref().is_some_and(Self::refuses_at_limit);
+        let refuse = run
+            .start
+            .as_ref()
+            .is_some_and(Self::stored_refuses_at_limit);
         Self {
             since,
             deadline: check_deadline(since, run.completed_steps != 0, refuse),
@@ -47,11 +50,20 @@ impl CheckWait {
     }
 
     pub fn refuses_at_limit(start: &RunStart) -> bool {
+        crate::spend_refuse::ends_at_spend_limit() && Self::stored_refuses_at_limit(start)
+    }
+
+    // Report the stored policy on reads even when this build cannot dispatch the run.
+    pub fn stored_refuses_at_limit(start: &RunStart) -> bool {
         start.refuse_spend_limit == Some(true)
             || start
                 .run_choices
                 .as_ref()
                 .is_some_and(|choices| choices["config"]["on_spend_limit"] == "refuse")
+    }
+
+    pub(crate) fn run_refuses_at_limit(run: &Run) -> bool {
+        run.start.as_ref().is_some_and(Self::refuses_at_limit)
     }
 
     pub fn expired(self, now: u64) -> bool {

@@ -13,6 +13,7 @@ mod transitions;
 const MOVED: &str = "Tool \"read\" is now available only inside code programs. \
                      Call it as tools.read from codemode, not directly.";
 const PLAIN: &str = "Tool \"read\" is no longer available. Do not call it.";
+const AVAILABLE: &str = "Tool \"read\" is now available.";
 
 pub(super) fn program_surface(id: &str, offered: &[&str], params: Value) -> PlanManifest {
     let value = plan("Same instructions.", offered, None, None);
@@ -83,6 +84,16 @@ fn direct_with_code() -> PlanManifest {
     )
 }
 
+/// `surface` with the same tools, from a provider that is called in another way. A tool that comes
+/// back like this stays refused until the whole plan is applied.
+fn called_otherwise(mut surface: PlanManifest) -> PlanManifest {
+    let mut fetch = serde_json::to_value(&surface.fetches[0]).unwrap();
+    fetch["declarations_frozen"] = json!({"call_keepalive":true});
+    surface.fetches[0] = serde_json::from_value(fetch).unwrap();
+    surface.plan_identity = "returning-transport".into();
+    surface
+}
+
 async fn flush(module: &Module) {
     module
         .registry
@@ -118,7 +129,7 @@ async fn program_removal_direct_return_after_an_unanswered_correction() {
         false,
     );
     writer::send_claude(&module, "r1", None).await;
-    writer::refresh(&module, 2, direct, None).await;
+    writer::refresh(&module, 2, called_otherwise(direct), None).await;
     // The correction at r2 is legal until the next user message follows it without an
     // intervening assistant reply. The earlier move at r1 is still visible.
     for id in ["r2", "r3", "r4"] {
@@ -169,7 +180,7 @@ async fn program_removal_responses_keeps_the_correction_at_its_original_input() 
         false,
     );
     writer::send_on_same_model(&module, "r1", None).await;
-    writer::refresh(&module, 2, direct, None).await;
+    writer::refresh(&module, 2, called_otherwise(direct), None).await;
     for id in ["r2", "r3"] {
         writer::send_on_same_model(&module, id, None).await;
     }
@@ -194,8 +205,49 @@ async fn program_removal_responses_keeps_the_correction_at_its_original_input() 
 }
 
 #[tokio::test]
-async fn program_removal_pending_direct_return_dispatches_only_after_full_apply() {
-    pending_direct_return(false, false).await;
+async fn a_program_tool_that_comes_back_unchanged_can_be_called_at_once() {
+    let direct = program_surface(
+        "plan-1",
+        &["read"],
+        json!({"tools":["read"],"direct":["read"]}),
+    );
+    let mut exec = executor(
+        vec![
+            text_step("seed", "ready"),
+            text_step("noted", "noted"),
+            transitions::attempted("pending", "read"),
+            text_step("pending-done", "done"),
+        ],
+        None,
+    );
+    let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    exec.tool_dispatches = Some(dispatches.clone());
+    let (module, executor) = module_with_executor(exec, true, false).await;
+    send(&module, "r1", Some(&direct)).await;
+    assert_accepts(
+        note_refresh(&module, 1, &moved_surface(), None).await,
+        false,
+    );
+    send(&module, "noted", None).await;
+    assert_accepts(note_refresh(&module, 2, &direct, None).await, false);
+    send(&module, "r2", None).await;
+    assert_eq!(*dispatches.lock().unwrap(), ["pending"]);
+    let notes: Vec<_> = shown(&executor.provider.inner.calls()[2])
+        .into_iter()
+        .filter_map(|(_, turn, text)| turn.then_some(text))
+        .collect();
+    assert_eq!(notes, [MOVED, AVAILABLE]);
+    let log = records(&module).await;
+    assert!(log
+        .iter()
+        .any(|record| matches!(record, Record::ToolReply(reply) if !reply.result.is_error)));
+    assert!(log.iter().any(|record| matches!(record,
+        Record::PlanNotes(delivery) if delivery.generation == 2
+            && delivery.refused_tools.is_empty() && delivery.moved_tools.is_empty()
+    )));
+    assert!(!log
+        .iter()
+        .any(|record| matches!(record, Record::RefreshApplied(_))));
 }
 
 #[tokio::test]

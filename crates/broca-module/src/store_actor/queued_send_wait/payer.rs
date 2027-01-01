@@ -1,18 +1,31 @@
 //! Wait for payer evidence without holding the actor or spending an account reservation.
 
 use super::*;
+use broca_core::ended_scope_clock::END_WAIT_MS;
 use broca_core::payer_observation::PayerFailure;
 use broca_protocol::SubmissionId;
 use broca_records::record::SendEndReason;
 
-const WINDOW_MS: u64 = 60_000;
-
 pub(super) struct Wait {
     ends_ms: u64,
     delay_ms: u64,
+    refusal: PayerFailure,
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// An authenticated owner bind confirmed the live payer while a retry was armed. Ask for
+    /// the waiting run now, but let admission obtain a fresh permit before asking any peer.
+    pub(in crate::store_actor) fn wake_waiting_payer_on_owner_bind(&mut self) {
+        let now = (self.now_ms)();
+        if let Some(wait) = self
+            .queued_send_wait
+            .as_mut()
+            .filter(|wait| matches!(wait.reason, Reason::Payer(_)))
+        {
+            wait.ask_again_ms = Some(now);
+        }
+    }
+
     pub(in crate::store_actor) async fn settle_payer_refusal(
         &mut self,
         submission: &SubmissionId,
@@ -22,18 +35,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.pending(submission).is_none() {
             return Ok(());
         }
-        if refusal == PayerFailure::Pending {
+        if matches!(refusal, PayerFailure::Pending | PayerFailure::Ended) {
             let now = (self.now_ms)();
             let earlier = self
                 .queued_send_wait
                 .as_ref()
                 .filter(|w| w.submission == *submission);
             let prior = earlier.and_then(|w| match &w.reason {
-                Reason::Payer(wait) => Some((w.began_ms, wait)),
+                Reason::Payer(wait) if wait.refusal == refusal => Some((w.began_ms, wait)),
                 _ => None,
             });
             let (began_ms, ends_ms, delay_ms) = prior.map_or(
-                (now, now.saturating_add(WINDOW_MS), 1_000),
+                (now, now.saturating_add(END_WAIT_MS), 1_000),
                 |(began, prior)| (began, prior.ends_ms, (prior.delay_ms * 2).min(15_000)),
             );
             if now < ends_ms {
@@ -41,7 +54,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     submission: submission.clone(),
                     began_ms,
                     ask_again_ms: Some(now.saturating_add(delay_ms).min(ends_ms)),
-                    reason: Reason::Payer(Wait { ends_ms, delay_ms }),
+                    reason: Reason::Payer(Wait {
+                        ends_ms,
+                        delay_ms,
+                        refusal,
+                    }),
                     account_step_ms: FIRST_DELAY_MS,
                 });
                 return Ok(());
@@ -71,7 +88,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn finish_payer_wait(&mut self) -> bool {
         let Some(wait) = self.queued_send_wait.as_ref().filter(|w| {
             !self.queued_account_expired(&w.submission.0)
-                && matches!(&w.reason, Reason::Payer(payer) if (self.now_ms)() >= payer.ends_ms)
+                && matches!(&w.reason, Reason::Payer(payer) if payer.refusal == PayerFailure::Pending && (self.now_ms)() >= payer.ends_ms)
         }) else {
             return false;
         };

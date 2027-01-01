@@ -148,6 +148,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             StoreRunEnd { parts, result }
         }));
         self.run = Some(ActiveRun {
+            folder_permit: None,
             restart_from_seq: None,
             cancelling_pause: None,
             resume_pending: false,

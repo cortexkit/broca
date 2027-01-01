@@ -1,5 +1,6 @@
 //! One observation of the billing identity on a session's own service scope.
 
+use crate::ended_scope_clock::OwnerReadiness;
 use broca_protocol::SessionScope;
 use cortexkit_role_llm_runner::BillingOwner;
 use tokio::time::Instant;
@@ -13,6 +14,7 @@ pub struct PayerObservation {
     scope: SessionScope,
     deadline: Instant,
     outcome: PayerObservationKind,
+    readiness: Option<OwnerReadiness>,
 }
 
 impl PayerObservation {
@@ -27,7 +29,25 @@ impl PayerObservation {
             scope,
             deadline,
             outcome,
+            readiness: None,
         }
+    }
+
+    pub fn with_owner_readiness(mut self, readiness: Option<OwnerReadiness>) -> Self {
+        self.readiness = readiness;
+        self
+    }
+
+    pub fn owner_readiness(&self) -> Option<OwnerReadiness> {
+        self.readiness
+    }
+
+    pub fn kind(&self) -> &PayerObservationKind {
+        &self.outcome
+    }
+
+    pub fn scope(&self) -> &SessionScope {
+        &self.scope
     }
 
     pub fn deadline(&self) -> Instant {

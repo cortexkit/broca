@@ -106,6 +106,15 @@ settings apply again. If the process stops first, recovery can repeat the releas
 admission id, but cannot release a second admission. When `Failed` keeps a new routing
 request for the prior model, routing must admit that request before the run sends again.
 
+`KeySearch` (ledger kind 125) and its open checkpoint state require `record-fields/v40`
+(sessions format 46). This release reads the record but does not start a search. The latest
+search of the open run survives a seal. A new run or that run's next `AuthRefrozen`, `Pause`,
+`Attempt` or `RunEnd` closes it. Starting a search consumes the saved cardless precheck for
+that step, not an ordinary spending question. On recovery this reader leaves any provisional
+grant to expire and checks spending on the run's current key; it does not contact Routing about
+the search. `AuthRefrozen.replaces` is skippable: the replacement evidence does not change the
+newly frozen credentials or require a floor of its own.
+
 The repetition checkpoint's optional cycle window takes no floor name. A reader that drops it
 loses only the cycle count from before the cut and starts a fresh window. In contrast, the frozen
 render config value `repetition_rules = 3` takes `record-fields/v7`: an older reader cannot

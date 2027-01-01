@@ -118,6 +118,7 @@ fn attempt(key: &str, evidence: bool) -> Record {
 
 fn refreeze(key: &str, admission: &str, decision: &str) -> Record {
     Record::AuthRefrozen(AuthRefrozen {
+        replaces: None,
         run_id: RUN.into(),
         ts_ms: None,
         auth_selection: selection(key, admission, decision),
@@ -328,7 +329,9 @@ impl broca_session_loop::spend_limit::BudgetOwner for SpendingHold {
         panic!("a prepaid cancellation must release only a known hold")
     }
 
-    async fn release(&self, run_id: &str, hold_id: String) -> bool {
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        let run_id = release.run_id;
+        let hold_id = release.hold_id.to_owned();
         self.releases.lock().unwrap().push((run_id.into(), hold_id));
         !self.fail_next_release.swap(false, Ordering::SeqCst)
     }

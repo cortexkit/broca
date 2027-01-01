@@ -19,6 +19,7 @@ use broca_core::keep_warm_wait::{KeepWarmDriver, WarmTick, WarmTiming};
 use broca_core::{CacheClock, ShutdownSeal};
 use broca_protocol::{BindIdentity, RunId};
 use broca_records::record::RunConfig;
+use broca_records::PaidCreditDetails;
 use broca_session_loop::run::Admission;
 use broca_session_store::record::{Record, Warmed};
 use tokio::sync::{mpsc, oneshot};
@@ -31,6 +32,8 @@ use crate::CacheDeclaration;
 pub(super) struct WarmRecord {
     pub(super) record: Record,
     pub(super) reservation: Option<broca_session_loop::spend_limit::Reservation>,
+    pub(super) credit_details: PaidCreditDetails,
+    pub(super) source_payer: Option<Box<broca_core::billing::input::WarmPayer>>,
     pub(super) finished_at_ms: u64,
     pub(super) request_body_bytes: Option<u64>,
     pub(super) request_facts: crate::step_events::WarmRequestFacts,
@@ -141,14 +144,42 @@ impl StoreWarmer {
         )
     }
 
-    /// The run's config, once the actor read it.
+    /// Use the same request for the quota check and the warm. After a change of
+    /// account the latest request in the cache may still belong to the old one.
+    fn config_for(&self, sent: Option<&broca_core::SentRequest>) -> Result<RefreshConfig, String> {
+        let slot = self.config.lock().unwrap();
+        let (_, current) = slot.as_ref().ok_or("the run's config isn't read yet")?;
+        let config = if let Some(source) = sent
+            .and_then(|r| r.facts.as_ref())
+            .and_then(|facts| facts.warm_source.as_deref())
+        {
+            let mut config = current.clone();
+            if config.auth_selection != source.auth_selection {
+                config.auth_selection.clone_from(&source.auth_selection);
+            }
+            if config.frozen_render_config != *source.render_config {
+                config
+                    .frozen_render_config
+                    .clone_from(&source.render_config);
+                // Match the provider config that a read of the stored request returns.
+                broca_session_loop::remove_warning_rules(&mut config.frozen_render_config);
+            }
+            config.renderer_version = source.renderer_version;
+            config
+        } else if let (None, Some(Ok((recorded, _)))) = (sent, &self.recorded) {
+            recorded.config.clone()
+        } else {
+            current.clone()
+        };
+        let source_payer = super::warm::source_payer(&config, current);
+        Ok(RefreshConfig {
+            config,
+            source_payer,
+        })
+    }
+
     fn config(&self) -> Result<RunConfig, String> {
-        self.config
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(_, config)| config.clone())
-            .ok_or_else(|| "the run's config isn't read yet".into())
+        Ok(self.config_for(self.seal.last_sent().as_ref())?.config)
     }
 
     fn timing_of(&self, config: &RunConfig) -> Result<WarmTiming, String> {
@@ -173,6 +204,11 @@ impl StoreWarmer {
         self.executor
             .warm_costs(config, prefix, self.timing_of(config)?.ttl_ms)
     }
+}
+
+struct RefreshConfig {
+    config: RunConfig,
+    source_payer: Option<Box<broca_core::billing::input::WarmPayer>>,
 }
 
 /// Whether requests under `config` go to an OpenAI Responses endpoint, whose warms are priced
@@ -271,7 +307,11 @@ impl StoreWarmer {
             reason: reason.into(),
             detail: Some(detail),
         };
-        let config = match self.config() {
+        let sent = self.seal.last_sent();
+        let RefreshConfig {
+            config,
+            source_payer,
+        } = match self.config_for(sent.as_ref()) {
             Ok(config) => config,
             Err(error) => return stop("unsupported", error),
         };
@@ -299,7 +339,7 @@ impl StoreWarmer {
         // request it repeats (a client round's step, or a refused one, is under way), it warms
         // only the episode's own model's cache: a source warm.
         let mut trigger = "keep_warm";
-        let (base, step_id, job_config) = match self.seal.last_sent() {
+        let (base, step_id) = match sent {
             Some(sent) => {
                 let step = match self.seal.current_step() {
                     Some((current, route))
@@ -311,7 +351,7 @@ impl StoreWarmer {
                     }
                     _ => sent.step_id,
                 };
-                (WarmBase::InFlight(sent), step, config.clone())
+                (WarmBase::InFlight(sent), step)
             }
             None => match self.recorded.as_ref() {
                 Some(Ok((request, _)))
@@ -328,7 +368,6 @@ impl StoreWarmer {
                         renderer: Arc::clone(renderer),
                     },
                     request.step_id,
-                    request.config.clone(),
                 ),
                 unavailable => {
                     let reason = unavailable
@@ -343,7 +382,7 @@ impl StoreWarmer {
         };
         let digest = base.request_body_sha256().to_owned();
         if broca_core::provider_errors::legacy_anthropic_echo_on_attempt(
-            &job_config.frozen_render_config,
+            &config.frozen_render_config,
             base.uses_refusal_fallback(),
         ) {
             return stop(
@@ -355,11 +394,12 @@ impl StoreWarmer {
             session: self.session.clone(),
             scope: scope.cloned(),
             prefix_tokens: self.clock.read().and_then(|reading| reading.prefix_tokens),
-            config: job_config,
+            config: config.clone(),
             base,
             attempt_hook: None,
         };
         let request_facts = job.request_facts();
+        let paid_credits = job.paid_credits();
         let (sent, reservation) = match self.executor.warm(job).await {
             Ok(sent) => sent,
             Err(crate::executor::WarmError::Provider(error))
@@ -416,6 +456,11 @@ impl StoreWarmer {
             .send(WarmRecord {
                 record: Record::Warmed(record),
                 reservation,
+                source_payer,
+                credit_details: PaidCreditDetails {
+                    paid_credits,
+                    provider_paid_credits: sent.provider_paid_credits,
+                },
                 finished_at_ms,
                 request_body_bytes: sent.request_body_bytes,
                 request_facts,
@@ -601,6 +646,11 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
                 if let Some(bytes) = kept.request_body_bytes {
                     facts.insert("request_body_bytes".into(), serde_json::json!(bytes));
                 }
+                super::warm::insert_billing_details(
+                    &mut facts,
+                    kept.credit_details,
+                    kept.source_payer.as_deref(),
+                );
                 warmed.billing = Some(serde_json::Value::Object(facts).into());
                 if let Ok(mut pending) = self.step_event_warm_requests.lock() {
                     *pending = Some((id, kept.request_facts));
@@ -662,11 +712,27 @@ mod tests {
     #[derive(Default)]
     struct Counting {
         warms: AtomicUsize,
+        quota_accounts: Mutex<Vec<Option<String>>>,
         sent: Mutex<Vec<Vec<u8>>>,
+        provider_paid_credits: Option<bool>,
     }
 
     #[async_trait::async_trait]
     impl RunExecutor for Counting {
+        async fn warm_quota(
+            &self,
+            config: &RunConfig,
+            _: &std::collections::BTreeMap<String, String>,
+        ) -> Result<(), String> {
+            self.quota_accounts.lock().unwrap().push(
+                config
+                    .auth_selection
+                    .as_ref()
+                    .and_then(|s| s.account_ref.clone()),
+            );
+            Ok(())
+        }
+
         fn warm_costs(
             &self,
             _config: &RunConfig,
@@ -681,6 +747,19 @@ mod tests {
 
         async fn warm(&self, job: WarmJob) -> crate::executor::WarmResult {
             self.warms.fetch_add(1, Ordering::SeqCst);
+            if let Some(selection) = job.config.auth_selection.as_ref() {
+                assert_eq!(selection.account_ref.as_deref(), Some("original"));
+                assert_eq!(
+                    selection.account_decision.as_ref().unwrap().paid_credits,
+                    Some(broca_records::PaidCredits)
+                );
+                assert_eq!(job.config.frozen_render_config["account"], "original");
+                assert!(job
+                    .config
+                    .frozen_render_config
+                    .get("repetition_rules")
+                    .is_none());
+            }
             let WarmBase::InFlight(sent) = job.base else {
                 panic!("a store run's keep-warm re-sends only bytes its transport sent");
             };
@@ -694,6 +773,7 @@ mod tests {
                         cached_input_tokens: Some(100),
                         ..Default::default()
                     },
+                    provider_paid_credits: self.provider_paid_credits,
                     served_account_ref: None,
                     ratelimit_headers: Vec::new(),
                     http_status: 200,
@@ -864,25 +944,49 @@ mod tests {
     /// source warm.
     #[tokio::test]
     async fn a_warm_during_a_round_counts_under_the_waits_step_as_a_source_warm() {
-        let executor = Arc::new(Counting::default());
+        let executor = Arc::new(Counting {
+            provider_paid_credits: Some(false),
+            ..Default::default()
+        });
         let (warmer, mut warming) = driver(&executor);
         let body = b"the own model's accepted request".to_vec();
         let seal = warmer.step_seal().unwrap();
-        seal.note_sent(
-            broca_core::SentRequest {
-                step_id: broca_protocol::StepId(2),
-                body: Arc::new(body.clone()),
-                sha256: broca_core::render::request_digest_hex(&body),
-                sent_at_ms: crate::actor::epoch_ms(),
-                route: broca_core::refusal_fallback::StepRoute::Source,
-                facts: None,
-            },
-            None,
-        );
+        seal.clone()
+            .with_request_facts(Arc::new(broca_core::cache_warm::SentRequestFacts {
+                warm_source: Some(Box::new(broca_core::cache_warm::WarmSource {
+                    auth_selection: Some(serde_json::from_value(serde_json::json!({
+                        "credential_id": "oauth:anthropic:original", "account_ref": "original",
+                        "account_decision": {"path": "routed", "admission_id": "r1", "paid_credits": true}
+                    })).unwrap()),
+                    render_config: Arc::new(serde_json::json!({"account":"original", "repetition_rules":3})),
+                    renderer_version: 1,
+                })),
+                ..Default::default()
+            }))
+            .note_sent(
+                broca_core::SentRequest {
+                    step_id: broca_protocol::StepId(2),
+                    body: Arc::new(body.clone()),
+                    sha256: broca_core::render::request_digest_hex(&body),
+                    sent_at_ms: crate::actor::epoch_ms(),
+                    route: broca_core::refusal_fallback::StepRoute::Source,
+                    facts: None,
+                },
+                None,
+            );
         seal.note_step(
             broca_protocol::StepId(3),
             broca_core::refusal_fallback::StepRoute::Fallback,
         );
+        let mut later = config();
+        later.auth_selection = Some(
+            serde_json::from_value(serde_json::json!({
+                "credential_id": "oauth:anthropic:synthetic", "account_ref": "synthetic",
+                "account_decision": {"path": "routed", "admission_id": "r1"}
+            }))
+            .unwrap(),
+        );
+        *warming.config.lock().unwrap() = Some(((None, None), later));
         let run_id = RunId("r1".into());
         let warm = warmer.warm_run(&run_id, None);
         tokio::pin!(warm);
@@ -895,8 +999,23 @@ mod tests {
         };
         assert_eq!(record.step_id, 3);
         assert_eq!(
+            *executor.quota_accounts.lock().unwrap(),
+            [Some("original".into())]
+        );
+        assert_eq!(
+            serde_json::json!(kept.source_payer)["account_ref"],
+            "original"
+        );
+        assert_eq!(
             record.trigger.as_deref(),
             Some(broca_core::cache_warm::SOURCE_KEEP_WARM_TRIGGER)
+        );
+        assert_eq!(
+            kept.credit_details,
+            PaidCreditDetails {
+                paid_credits: Some(broca_records::PaidCredits),
+                provider_paid_credits: Some(false),
+            }
         );
         kept.durable.send(Ok(())).unwrap();
         assert!(matches!(warm.await, WarmTick::Sent));

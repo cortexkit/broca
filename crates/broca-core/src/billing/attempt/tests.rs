@@ -8,6 +8,7 @@ use super::{compute_attempt_facts, AttemptEvidence, AttemptFact, StepAttemptBill
 use crate::billing::tests::{frame, started, step, synthetic_iteration_records, terminal, usage};
 
 mod admission;
+mod credits;
 mod logical_tiers;
 
 fn attempt(
@@ -34,6 +35,7 @@ fn attempt(
         estimated: Vec::new(),
         stopped_usage: None,
         service_tiers: None,
+        credit_details: Default::default(),
     }
 }
 

@@ -15,6 +15,7 @@ const AFFINITY: &str = "fixture-account-affinity";
 #[derive(Clone, Copy)]
 enum RoutingAnswer {
     Choose,
+    Fixture(&'static str),
     Silent,
     Unreachable,
     Malformed,
@@ -38,12 +39,20 @@ impl RoutingTransport for ReuseRouter {
     async fn request(&self, body: Vec<u8>) -> RoutingReply {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let admission = request["method"] == "route.account_for";
-        self.requests.lock().unwrap().push(request);
+        self.requests.lock().unwrap().push(request.clone());
         if !admission {
             return Ok(Ok(br#"{"result":{}}"#.to_vec()));
         }
         let answer = *self.answer.lock().unwrap();
         match answer {
+            RoutingAnswer::Fixture(bytes) => {
+                let mut reply: Value = serde_json::from_str(bytes).unwrap();
+                reply["result"]["admission"]["id"] = request["params"]["admission_id"].clone();
+                reply["result"]["account"]["provider"] = json!("deepseek");
+                reply["result"]["account"]["account_id"] = json!(PREVIOUS_ACCOUNT);
+                reply["result"]["account"]["credential_id"] = json!(PREVIOUS);
+                Ok(Ok(serde_json::to_vec(&reply).unwrap()))
+            }
             RoutingAnswer::Choose => {
                 let mut reply = json!({"result": {
                     "account": {"account_id": PREVIOUS_ACCOUNT, "credential_id": PREVIOUS},
@@ -271,6 +280,7 @@ impl ReuseRig {
         }
         records.push(Record::AuthRefrozen(
             broca_session_store::record::AuthRefrozen {
+                replaces: None,
                 run_id: run_id.clone(),
                 ts_ms: None,
                 auth_selection: moved_to,
@@ -322,6 +332,58 @@ impl Drop for ReuseRig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+#[tokio::test]
+async fn fresh_answers_and_outage_reuse_keep_only_the_selected_paid_credit_mark() {
+    let mut rig = ReuseRig::new("choice-marks-and-outage", true).await;
+    let plan = include_str!("../tests/samples/route-paid-credits-v1/04-run-on-plan.reply.json");
+    let paid = include_str!("../tests/samples/route-paid-credits-v1/05-renewal-extra.reply.json");
+    let back = include_str!("../tests/samples/route-paid-credits-v1/07-renewal-plan.reply.json");
+    let no_hold =
+        include_str!("../tests/samples/route-paid-credits-v1/03-admission-no-limit.reply.json");
+    for (run, reply, marked) in [
+        ("routed", Some(plan), false),
+        ("paid", Some(paid), true),
+        ("offline-paid", None, true),
+        ("back-on-plan", Some(back), false),
+        ("offline-unmarked", None, false),
+        ("paid-without-hold", Some(no_hold), true),
+    ] {
+        if let Some(reply) = reply {
+            rig.router.answer(RoutingAnswer::Fixture(reply));
+            let finished = rig.send(run, "deepseek", false, None).await.result.unwrap();
+            assert_eq!(finished.reason, RunFinishReason::Completed, "{run}");
+        } else {
+            rig.router.answer(RoutingAnswer::Unreachable);
+            rig.reused(run, false).await;
+        }
+        let selection = rig.frozen();
+        assert_eq!(selection.credential_id, PREVIOUS, "{run}");
+        let decision = selection.account_decision.unwrap();
+        assert_eq!(decision.paid_credits.is_some(), marked, "{run}");
+    }
+
+    ReuseRig::list(&rig.listing, None, true);
+    rig.router.answer(RoutingAnswer::Silent);
+    let result = rig
+        .send("must-not-send", "deepseek", false, None)
+        .await
+        .result;
+    assert_unavailable(result, "marked previous credential is gone");
+    assert_eq!(rig.start().run_id, "paid-without-hold");
+    assert_eq!(rig.provider.requests.lock().unwrap().len(), 6);
+    let requests = rig.router.requests.lock().unwrap();
+    let modes: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"] == "route.account_for")
+        .map(|request| request["params"]["mode"].as_str().unwrap())
+        .collect();
+    assert_eq!(modes, ["admit"; 7]);
+    assert!(requests.iter().all(|request| {
+        request["params"].get("paid_credits").is_none()
+            && request["params"].get("provider_paid_credits").is_none()
+    }));
 }
 
 #[tokio::test]

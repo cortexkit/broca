@@ -34,6 +34,28 @@ fn return_without_an_original_still_requires_a_checkpoint_reader() {
     assert_eq!(required.formats["sessions"].get(), 44);
 }
 
+#[test]
+fn key_search_in_a_settled_return_requires_the_v40_reader() {
+    use super::super::evidence::RecordedFloors;
+    use super::super::intent::floors::raise_for_return;
+    use broca_records::floor::KEY_SEARCH_FEATURE;
+
+    let rig = Rig::new(false);
+    fs::create_dir(&rig.state).unwrap();
+    let settled = rig.state.join("settled");
+    fs::create_dir(&settled).unwrap();
+    let names = [KEY_SEARCH_FEATURE.to_owned()].into();
+    let required = raise_for_return(
+        &rig.state,
+        &RecordedFloors::default(),
+        Some((&settled, &names)),
+    )
+    .unwrap();
+    assert!(required.features.contains(KEY_SEARCH_FEATURE));
+    assert_eq!(required.formats["sessions"].get(), 46);
+    assert_eq!(read_floor(&files(&rig)[0]).unwrap(), required.features);
+}
+
 fn files(rig: &Rig) -> [PathBuf; 2] {
     [
         rig.state.join(FEATURE_FLOOR_FILENAME),

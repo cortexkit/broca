@@ -59,6 +59,10 @@ impl AttemptSpend<'_> {
             step_id: StepId(1),
             written_at_ms: Some(self.finished_at_ms),
             usage: self.spend.usage,
+            credit_details: broca_records::PaidCreditDetails {
+                paid_credits: self.spend.paid_credits,
+                provider_paid_credits: self.spend.provider_paid_credits,
+            },
             usage_owned_by_attempt: false,
             retries_used: 0,
             service_tier_used: self.spend.service_tier_used.clone(),
@@ -144,7 +148,104 @@ mod tests {
             },
             service_tier_used: None,
             finish_reason: Some(FinishReason::Stop),
+            paid_credits: None,
+            provider_paid_credits: None,
         }
+    }
+
+    #[test]
+    fn a_fork_spend_without_credit_facts_keeps_its_stored_bytes() {
+        let legacy = r#"{"usage":{"input_tokens":12,"output_tokens":2}}"#;
+        let mut spend: ForkStepSpend = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            (spend.paid_credits, spend.provider_paid_credits),
+            (None, None)
+        );
+        assert_eq!(serde_json::to_string(&spend).unwrap(), legacy);
+
+        spend.paid_credits = Some(broca_records::PaidCredits);
+        spend.provider_paid_credits = Some(false);
+        assert_eq!(
+            serde_json::to_string(&spend).unwrap(),
+            r#"{"usage":{"input_tokens":12,"output_tokens":2},"paid_credits":true,"provider_paid_credits":false}"#
+        );
+    }
+
+    #[test]
+    fn a_side_questions_own_credit_choice_can_be_read_back() {
+        let session = BindIdentity::new("/synthetic/project", "runner", "head:fork:example");
+        let mut config = head_config();
+        config.model = ModelHandle::new("anthropic", "claude-sonnet-5-6");
+        let selection = config.auth_selection.as_mut().unwrap();
+        selection.resolved_credential_id = Some(selection.credential_id.clone());
+        let spend = spend();
+        let mut segments = AttemptSpend {
+            session: &session,
+            run_id: "fork:example",
+            config: &config,
+            route: None,
+            spend: &spend,
+            started_at_ms: 1_798_848_000_000,
+            finished_at_ms: 1_798_848_001_500,
+            failed: false,
+        }
+        .segments("source");
+        assert_eq!(segments.len(), 1);
+        let segment = &mut segments[0];
+        assert!(!segment.usage_in_attempts && !segment.warm);
+        assert_eq!(segment.paid_credits, None);
+        segment.paid_credits = Some(broca_core::billing::PaidCredits);
+        let line = serde_json::to_string(&*segment).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SpendSegment>(&line).unwrap(),
+            *segment
+        );
+        if let Some(dir) = std::env::var_os("BROCA_CREDIT_SAMPLES") {
+            std::fs::write(
+                std::path::PathBuf::from(dir).join("fork.jsonl"),
+                line + "\n",
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_fork_segment_projects_only_credit_details_in_its_own_spend() {
+        let session = BindIdentity::new("/synthetic/project", "runner", "head:fork:example");
+        let mut config = head_config();
+        config.auth_selection.as_mut().unwrap().account_decision = Some(
+            serde_json::from_value(serde_json::json!({
+                "path": "routed", "admission_id": "head:0000000000000001", "paid_credits": true,
+            }))
+            .unwrap(),
+        );
+        let segments = |spend: &ForkStepSpend| {
+            AttemptSpend {
+                session: &session,
+                run_id: "fork:example",
+                config: &config,
+                route: None,
+                spend,
+                started_at_ms: 1_798_848_000_000,
+                finished_at_ms: 1_798_848_001_500,
+                failed: false,
+            }
+            .segments("source")
+        };
+        let mut spend = spend();
+        let unmarked = segments(&spend);
+        assert_eq!(unmarked.len(), 1);
+        assert_eq!(unmarked[0].paid_credits, None);
+        assert_eq!(unmarked[0].provider_paid_credits, None);
+        assert_eq!(unmarked[0].admission_id, None);
+
+        spend.paid_credits = Some(broca_records::PaidCredits);
+        spend.provider_paid_credits = Some(false);
+        let marked = segments(&spend);
+        let mut expected = unmarked;
+        expected[0].paid_credits = Some(broca_records::PaidCredits);
+        expected[0].provider_paid_credits = Some(false);
+        assert_eq!(marked, expected);
     }
 
     #[test]

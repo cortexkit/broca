@@ -719,6 +719,9 @@ pub struct SubmissionRequest {
     /// send's identity, so a retry of a send keyed with it still matches its run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_restart: Option<OnRestart>,
+    /// Kept as a top-level field of a queued send, not part of its serialized request.
+    #[serde(skip)]
+    pub refuse_spend_limit: bool,
     /// Bind observation carried through durable queuing to RunStarted. Excluded from
     /// send-id identity and render configuration: a changed bind must not split a lineage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -738,6 +741,9 @@ pub struct SubmissionRequest {
     /// a queued submission's episode takes the scope the session had already frozen.
     #[serde(skip)]
     pub scope: crate::SendScope,
+    /// The scope epoch used to fetch the first plan, never caller supplied or persisted.
+    #[serde(skip)]
+    pub first_plan_folder_epoch: Option<u64>,
     pub model: ModelHandle,
     pub input: Vec<Message>,
     /// Requested tool surface. `None` means inherit the last episode's frozen tools at
@@ -1165,7 +1171,9 @@ mod tests {
             content: Vec::new(),
             directives: None,
             on_restart: None,
+            refuse_spend_limit: false,
             scope: Default::default(),
+            first_plan_folder_epoch: None,
             project_id: None,
             principal: None,
             model: ModelHandle::new("stub", "m"),
@@ -1263,7 +1271,9 @@ mod budget_compat_tests {
             content: Vec::new(),
             directives: None,
             on_restart: None,
+            refuse_spend_limit: false,
             scope: Default::default(),
+            first_plan_folder_epoch: None,
             project_id: None,
             principal: None,
             model: ModelHandle::new("stub", "m"),

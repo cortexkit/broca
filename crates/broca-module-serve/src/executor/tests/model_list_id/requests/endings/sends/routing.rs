@@ -369,7 +369,7 @@ async fn a_run_that_starts_without_its_sign_in_ends_for_the_withdrawn_list() {
     ask_claude(&broca, "r1").await;
     let answers = broca.answers("r1").await;
     let seen = journal(&broca.records().await, "r1");
-    assert_ended_with(&answers, &sampled(None), seen.ended_at_ms.unwrap());
+    assert_ended_without_request(&answers, &sampled(None), seen.ended_at_ms.unwrap());
     assert!(seen.attempts.is_empty(), "{seen:?}");
     model.assert_no_request();
     router.assert_none_live().await;

@@ -9,6 +9,79 @@ use broca_provider::wire::FrozenRenderConfig;
 use broca_session_store::record::RoutingAdmission;
 use serde_json::Value;
 
+pub(super) fn continuation_policy(
+    req: &broca_core::RunRequest,
+    wall: &broca_session_loop::account_move::Wall<'_>,
+) -> Option<bool> {
+    req.refuse_spend_limit.then_some(matches!(
+        wall.selection.auth_method.as_deref(),
+        Some("apikey" | "gateway")
+    ))
+}
+
+#[derive(Default)]
+pub(super) struct Spend {
+    pub(super) pause: Option<Box<broca_session_store::record::SpendLimitPause>>,
+    pub(super) end: Option<broca_protocol::SpendDeclined>,
+    pub(super) refused: Option<Refused>,
+}
+
+pub(super) fn spend(
+    job: &super::EpisodeJob<'_>,
+    fresh: bool,
+    request: Option<Box<RefusedAdmission>>,
+    refusal: AccountSelectionRefusal,
+) -> Result<Spend, RunError> {
+    use broca_session_store::record::{SpendLimitDisposition, SpendLimitQuestion};
+
+    let refuse = job.req.refuse_spend_limit;
+    if refuse && fresh {
+        // The known refusal is answered without a RunStart, or ends a queued send undelivered.
+        return Err(RunError::AccountSelectionRefused(refusal));
+    }
+    let Some(detail) = refusal
+        .routing_detail
+        .as_deref()
+        .and_then(|detail| serde_json::from_value(detail.clone()).ok())
+    else {
+        // Only a replay can keep waiting without a readable spending limit in the answer.
+        return if job.saved_admission.is_some() {
+            Ok(Spend::default())
+        } else {
+            Err(RunError::AccountSelectionRefused(refusal))
+        };
+    };
+    match SpendLimitDisposition::for_policy(detail, refuse, || {
+        (
+            broca_module_serve::account_routing::admission_id(&job.req.run_id.0),
+            SpendLimitQuestion::RoutingAdmission,
+        )
+    }) {
+        SpendLimitDisposition::End(_) if fresh && job.queued => {
+            Err(RunError::AccountSelectionRefused(refusal))
+        }
+        SpendLimitDisposition::End(end) => Ok(Spend {
+            end: Some(end),
+            ..Spend::default()
+        }),
+        SpendLimitDisposition::Pause(pause) => {
+            let refused = if job.recheck_spend_admission {
+                None
+            } else {
+                let Some(request) = request else {
+                    return Err(RunError::AccountSelectionRefused(refusal));
+                };
+                Some(Refused::new(request, refusal))
+            };
+            Ok(Spend {
+                pause: Some(pause),
+                refused,
+                end: None,
+            })
+        }
+    }
+}
+
 /// The refused request and routing's refusal, until the run's render config is known.
 pub(super) struct Refused {
     request: Box<RefusedAdmission>,

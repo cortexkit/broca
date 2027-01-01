@@ -1385,6 +1385,16 @@ async fn a_byte_capped_entries_read_projects_about_what_its_page_holds_at() {
     );
 }
 
+/// The rule that the runs these tests start clean their replies by.
+fn new_runs_rule() -> broca_protocol::tags::ReplyCleaning {
+    use broca_protocol::tags::ReplyCleaning;
+    if broca_session_loop::compaction::writes_reply_cleaning_6() {
+        ReplyCleaning::SECTION_SIGNS
+    } else {
+        ReplyCleaning::LEGACY
+    }
+}
+
 /// A store session's reads clean part-number notation out of a reply wherever its entry facts
 /// say its run cleans replies (`EntryFacts::clean_reply`): under a run whose plan renders part
 /// numbers, and under one whose plan only names a compaction provider, whose compaction view
@@ -1407,11 +1417,7 @@ async fn reads_clean_replies_where_their_facts_say_their_run_cleans_them_at() {
     let cleaned: Vec<String> = raw
         .iter()
         .map(|text| {
-            broca_protocol::tags::exposed_model_text(
-                Some(broca_protocol::tags::ReplyCleaning::LEGACY),
-                text,
-            )
-            .into_owned()
+            broca_protocol::tags::exposed_model_text(Some(new_runs_rule()), text).into_owned()
         })
         .collect();
     assert_eq!(cleaned[0], "Done.");
@@ -1575,11 +1581,7 @@ async fn every_exposure_serves_a_cleaned_reply_and_the_store_keeps_the_written_o
     let cleaned: Vec<String> = WRITTEN
         .iter()
         .map(|text| {
-            broca_protocol::tags::exposed_model_text(
-                Some(broca_protocol::tags::ReplyCleaning::LEGACY),
-                text,
-            )
-            .into_owned()
+            broca_protocol::tags::exposed_model_text(Some(new_runs_rule()), text).into_owned()
         })
         .collect();
     assert_eq!(cleaned[0], "Done.");
@@ -1645,11 +1647,8 @@ async fn every_exposure_serves_a_cleaned_reply_and_the_store_keeps_the_written_o
             for (entry, digest) in replies.iter().zip(digests) {
                 let mut written = broca_protocol::Message::clone(&entry.message);
                 written.ordinal = Some(entry.ordinal - 1);
-                let served = crate::store_exposure::served_message(
-                    &written,
-                    Some(broca_protocol::tags::ReplyCleaning::LEGACY),
-                )
-                .into_owned();
+                let served = crate::store_exposure::served_message(&written, Some(new_runs_rule()))
+                    .into_owned();
                 let identity = |message: &broca_protocol::Message| {
                     json!(broca_protocol::caller_message::message_content_identity(message).digest)
                 };

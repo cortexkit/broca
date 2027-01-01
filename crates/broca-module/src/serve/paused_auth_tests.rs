@@ -47,6 +47,7 @@ fn paused_auth_uses_frozen_identity_and_open_path_vocabulary() {
                     vault_request: None,
                     account_decision: Some(broca_records::record::AccountDecision {
                         path: frozen.into(),
+                        paid_credits: (frozen == "routed").then_some(broca_records::PaidCredits),
                         conversation_key: None,
                         conversation_key_source: None,
                         admission_id: None,
@@ -68,6 +69,25 @@ fn paused_auth_uses_frozen_identity_and_open_path_vocabulary() {
                 value["auth"]["account_ref"],
                 "7b66addd-0000-4000-8000-000000000001"
             );
+            if frozen == "routed" {
+                let mut unmarked = state.clone();
+                unmarked
+                    .auth_selection
+                    .as_mut()
+                    .unwrap()
+                    .account_decision
+                    .as_mut()
+                    .unwrap()
+                    .paid_credits = None;
+                assert_eq!(
+                    value,
+                    serde_json::to_value(run_status_response_with_reader_policy(
+                        Some(unmarked),
+                        false,
+                    ))
+                    .unwrap()
+                );
+            }
             let mut legacy = state;
             let selection = legacy.auth_selection.as_mut().unwrap();
             selection.resolved_credential_id = None;

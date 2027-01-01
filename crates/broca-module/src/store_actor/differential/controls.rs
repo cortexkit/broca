@@ -687,8 +687,12 @@ impl Ended {
     /// Pins the session's conversation, the compaction, tool and hook facts its runs' starts
     /// record, the messages each model call was sent, and reads with each opt-in.
     async fn pin(&self) {
+        self.pin_with_starts(&self.store_starts().await).await;
+    }
+
+    async fn pin_with_starts(&self, starts: &[Value]) {
         broca_test_support::pin!("the conversation", store::texts(&self.session).await);
-        broca_test_support::pin!("the runs' starts", self.store_starts().await);
+        broca_test_support::pin!("the runs' starts", starts);
         broca_test_support::pin!("the messages each model call was sent", self.prompts());
         super::display_reads(&self.session, &self.parts).await;
     }
@@ -714,16 +718,23 @@ async fn a_plan_naming_a_compaction_provider_starts_on_the_contract_alike() {
     broca_test_support::pin!("reply", store);
     pair.idle().await;
     let ended = pair.end().await;
-    ended.pin().await;
-    let starts = ended.store_starts().await;
+    let rule_6_enabled = broca_session_loop::compaction::writes_reply_cleaning_6();
+    let mut starts = ended.store_starts().await;
     assert_eq!(starts.len(), 2);
-    for start in &starts {
+    for start in &mut starts {
         assert_eq!(
             start["compaction_plan_version"],
-            json!(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
+            json!(if rule_6_enabled { 6 } else { 5 }),
             "{start}"
         );
+        // The pinned snapshot uses version 5, which a new run records with the switch off.
+        // The assertion above checks the real version; the remaining facts and requests must
+        // match the snapshot in either mode.
+        if rule_6_enabled {
+            start["compaction_plan_version"] = json!(5);
+        }
     }
+    ended.pin_with_starts(&starts).await;
     assert_eq!(
         new.setups(),
         1,

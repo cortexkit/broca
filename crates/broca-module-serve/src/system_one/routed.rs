@@ -1,6 +1,9 @@
 //! Routed classifier batches keep selection separate from dispatch. The batch owns its
 //! model/account choice; each dispatching call owns an admission and an immutable report.
 
+mod payment_refusal;
+use payment_refusal::{attempt_observation, payment_error, proof_matches};
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -9,10 +12,7 @@ use broca_store::system_one::{
     BatchClaim, BatchScope, Claimed, FrozenChoice, Outcome, RoutingRecord, StoredBatch,
     StoredOutcome,
 };
-use cortexkit_model_batch::{
-    estimate::{cost_nanos, nanos_to_usd, usd_to_nanos, Estimate, Rounding},
-    status::openai::{CREDIT_BALANCE_EXHAUSTED, INSUFFICIENT_QUOTA},
-};
+use cortexkit_model_batch::estimate::{cost_nanos, nanos_to_usd, usd_to_nanos, Estimate, Rounding};
 use cortexkit_role_classifier::{
     errors::{self, ItemError, Refusal, RoutingRefusal},
     identity::BatchIdentity,
@@ -32,7 +32,7 @@ use super::{
     credential::{CredentialSource, VaultCredential},
     internal_refusal,
     lease::Lease,
-    ModelPin, SystemOne,
+    CredentialRefusalProof, ModelPin, ProviderReply, SystemOne, CLEF, CLEF_FLASH, OPENAI_DECISIONS,
 };
 use crate::account_routing::{self, Candidates, RoutingCallError, RoutingClient};
 use crate::llm_tools::spend::{ItemSpend, MarkedItemError, Spend};
@@ -288,6 +288,8 @@ struct Run {
     output: Vec<Option<u64>>,
     costs: Vec<Option<u64>>,
     error: Option<ItemError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_refusal_proof: Option<CredentialRefusalProof>,
     report_queued: bool,
     renewals: u64,
     renewing: bool,
@@ -302,14 +304,39 @@ struct Run {
 }
 
 impl Run {
-    fn note_error(&mut self, error: ItemError) {
-        if self
-            .error
+    fn error_wins(&self, error: &ItemError) -> bool {
+        self.error
             .as_ref()
-            .is_none_or(|previous| error_significance(&error) > error_significance(previous))
-        {
+            .is_none_or(|previous| error_significance(error) > error_significance(previous))
+    }
+
+    fn note_error(&mut self, error: ItemError, proof: Option<CredentialRefusalProof>) {
+        if self.error_wins(&error) {
+            self.credential_refusal_proof = proof;
             self.error = Some(error);
         }
+    }
+
+    fn note_missing_error(&mut self, message: &str) {
+        if self.error.is_none() {
+            self.note_error(ItemError::for_code(errors::PROVIDER_ERROR, message), None);
+        }
+    }
+
+    fn proven_payment(&self) -> bool {
+        let Some(proof) = self.credential_refusal_proof else {
+            return false;
+        };
+        self.error
+            .as_ref()
+            .is_some_and(|error| proof_matches(proof, error, &self.choice.model))
+    }
+
+    fn credential_refused(&self) -> bool {
+        self.error
+            .as_ref()
+            .is_some_and(|error| error.code == errors::AUTH_FAILED)
+            || self.proven_payment()
     }
 
     /// Attempt number `attempt` of an item stays here. On the first one the item was never
@@ -444,15 +471,10 @@ fn pending_reselection(journal: &Journal) -> bool {
 fn reselection_due(journal: &Journal, any_answer: bool) -> bool {
     !any_answer
         && !journal.reselected
-        && journal.runs.last().is_some_and(|run| {
-            !run.renew_failed
-                && run.error.as_ref().is_some_and(|error| {
-                    matches!(
-                        error.code.as_str(),
-                        errors::AUTH_FAILED | errors::ACCOUNT_NOT_ENTITLED
-                    )
-                })
-        })
+        && journal
+            .runs
+            .last()
+            .is_some_and(|run| !run.renew_failed && run.credential_refused())
 }
 
 fn token() -> Result<String, Error> {
@@ -1119,21 +1141,29 @@ fn finished_report(
     if let Some(account) = &run.choice.account {
         report = report.with_credential_id(&account.account.credential_id);
     }
+    let same_error = match (error, run.error.as_ref()) {
+        (Some(chosen), Some(own)) => {
+            classify::item_error_json(chosen) == classify::item_error_json(own)
+        }
+        _ => false,
+    };
     if let Some(error) = error {
         report = report.with_runner_code(&error.code);
         if run.choice.describe.serves("report_outcomes")
             && !run.renew_failed
-            && matches!(
-                error.code.as_str(),
-                errors::AUTH_FAILED | errors::ACCOUNT_NOT_ENTITLED
-            )
+            && same_error
+            && run.credential_refused()
         {
             report = report.with_refusal_class(
                 cortexkit_role_routing::report::RefusalClass::CredentialRefused,
             );
         }
     }
-    if let Some(reset) = run.reset_at_ms {
+    let payment = error.is_some_and(payment_error) || run.error.as_ref().is_some_and(payment_error);
+    if let Some(reset) = run
+        .reset_at_ms
+        .filter(|_| !payment || (same_error && run.proven_payment()))
+    {
         report = report.with_reset_at_ms(reset);
     }
     report
@@ -1374,7 +1404,13 @@ async fn release_spending(
                 // Only the service that issued the hold: another one can use the same number.
                 Some(owner) => {
                     owner
-                        .release_at(run_id, hold.hold_id.clone(), hold.owner())
+                        .release(broca_session_loop::spend_limit::HoldRelease {
+                            issuer: Some(hold.owner()),
+                            ..broca_session_loop::spend_limit::HoldRelease::ordinary(
+                                run_id,
+                                &hold.hold_id,
+                            )
+                        })
                         .await
                 }
                 None => false,
@@ -1503,12 +1539,8 @@ async fn recover_claimed(
         {
             // A killed call has no more provider attempts. Its measured outcomes committed
             // atomically with this run's progress; missing outcomes remain unrecorded usage.
-            journal.runs[index].error.get_or_insert_with(|| {
-                ItemError::for_code(
-                    errors::PROVIDER_ERROR,
-                    "the dispatching call ended before its terminal was recorded",
-                )
-            });
+            journal.runs[index]
+                .note_missing_error("the dispatching call ended before its terminal was recorded");
         }
         queue_finished_run(journal, index, final_batch, batch.as_ref());
         changed = true;
@@ -1617,7 +1649,7 @@ async fn recover_batch(service: &Arc<SystemOne>, batch_id: &str) -> Result<(), E
                     run.renewing = false;
                 }
                 if !run.finished && run.input.len() != run.dispatched {
-                    run.note_error(ItemError::for_code(errors::PROVIDER_ERROR, "dispatch ended before its terminal was committed"));
+                    run.note_error(ItemError::for_code(errors::PROVIDER_ERROR, "dispatch ended before its terminal was committed"), None);
                 }
                 // Expiry ends this decision even when the last item was retryable.
                 queue_finished_run(&mut journal, index, true, batch.as_ref());
@@ -2423,10 +2455,20 @@ async fn dispatch(
     let replacement = if is_tool {
         None
     } else if pending_reselection(journal) {
-        journal
-            .reselection
-            .as_ref()
-            .and_then(|selection| selection.choice.clone())
+        let selection = journal.reselection.as_mut().expect("pending reselection");
+        let replacement = selection.choice.clone();
+        if journal.runs.last().is_some_and(|run| {
+            run.error.as_ref().is_some_and(payment_error) && !run.proven_payment()
+        }) {
+            // A recorded choice did not run yet. Release it without trusting it as evidence
+            // that the original payment refusal was proved.
+            selection.finished = true;
+            queue_abandoned_selection(journal, replacement.as_ref().expect("pending choice"));
+            save(service, &request.batch_id, journal).await?;
+            None
+        } else {
+            replacement
+        }
     } else if reselection_due(journal, any_answer) {
         Some(reselect(service, request, &estimates, journal, consumer).await?)
     } else {
@@ -2707,6 +2749,7 @@ async fn dispatch(
             output: Vec::new(),
             costs: Vec::new(),
             error: None,
+            credential_refusal_proof: None,
             report_queued: false,
             renewals: 0,
             renewing: false,
@@ -2742,12 +2785,7 @@ async fn dispatch(
         .await;
         if let Err(error) = result {
             // Store/export failures still release this call's account, then return the error.
-            journal.runs[run_index].error.get_or_insert_with(|| {
-                ItemError::for_code(
-                    errors::PROVIDER_ERROR,
-                    "the dispatching call could not finish",
-                )
-            });
+            journal.runs[run_index].note_missing_error("the dispatching call could not finish");
             finish_run(service, &request.batch_id, journal, run_index, false).await?;
             return Err(error);
         }
@@ -2767,16 +2805,7 @@ async fn dispatch(
                 }))
             )
         });
-        let should_reselect = !is_tool
-            && failure.as_ref().is_some_and(|error| {
-                matches!(
-                    error.code.as_str(),
-                    errors::AUTH_FAILED | errors::ACCOUNT_NOT_ENTITLED
-                )
-            })
-            && !any_answer
-            && !journal.reselected
-            && !journal.runs[run_index].renew_failed;
+        let should_reselect = !is_tool && reselection_due(journal, any_answer);
         let final_batch = slots.iter().all(|slot| match slot {
             Some(Slot::Stored(outcome)) => is_tool || retained(outcome),
             _ => false,
@@ -3138,9 +3167,10 @@ async fn dispatch_items(
                 error,
                 spend,
                 reported,
+                credential_refusal_proof,
             }) => {
                 let usage = reported.as_ref().map(|r| r.usage);
-                journal.runs[run_index].note_error(error.clone());
+                journal.runs[run_index].note_error(error.clone(), credential_refusal_proof);
                 if let ItemSpend::Measured(nanos) = spend {
                     let run = &mut journal.runs[run_index];
                     run.input.push(usage.and_then(|usage| usage.input_tokens));
@@ -3217,6 +3247,7 @@ async fn provider_call(
         error,
         spend: ItemSpend::Nothing,
         reported: None,
+        credential_refusal_proof: None,
     };
     let slot = service.model_slot(&pin.catalog_id);
     for attempt in 1..=service.config.max_attempts.max(2) {
@@ -3317,68 +3348,15 @@ async fn provider_call(
         if mapped.is_err() && !matches!(spend, ItemSpend::Measured(_)) {
             journal.runs[run_index].unmeasured_attempt = true;
         }
-        let retry_after = match &reply {
-            super::ProviderReply::Status { retry_after_ms, .. }
-            | super::ProviderReply::WorkersAiError { retry_after_ms, .. } => *retry_after_ms,
-            super::ProviderReply::ClassifiedError { error, .. } => error.retry_after_ms,
-            _ => None,
-        };
-        if mapped.as_ref().is_err_and(account_error) {
-            journal.runs[run_index].reset_at_ms =
-                retry_after.map(|delay| (received_at_ms.max(0) as u64).saturating_add(delay));
-        }
-        let run = &journal.runs[run_index];
-        let event_id = format!("{}:{}:{attempt}", run.id, run.dispatched);
-        let mut observation = json!({"event_id":event_id,"kind":"attempt","admission_id":run.observation_admission(),"run_id":run.id,"observed_at_ms":received_at_ms,"upstream_origin":"upstream"});
-        if let Err(error) = &mapped {
-            if error.code == errors::ACCOUNT_LIMIT_EXHAUSTED {
-                observation["kind"] = json!("account_limit_exhausted");
-                if let Some(reset) = run.reset_at_ms {
-                    observation["resets_at_ms"] = json!(reset);
-                    observation["resets_at_source"] = json!("retry_after");
-                }
-            }
-            if (error.code == errors::ACCOUNT_NOT_ENTITLED
-                || (error.code == errors::AUTH_FAILED && attempt > 1))
-                && !matches!(
-                    reply,
-                    super::ProviderReply::Credential(_)
-                        | super::ProviderReply::CredentialUnavailable(_)
-                )
-                && run.choice.describe.serves("observe_credential_refused")
-            {
-                observation["kind"] = json!("credential_refused");
-                observation["credential_id"] = json!(
-                    run.choice
-                        .account
-                        .as_ref()
-                        .expect("admitted")
-                        .account
-                        .credential_id
-                );
-                // A missing entitlement does not by itself establish depleted credit.
-                if error.code == errors::ACCOUNT_NOT_ENTITLED
-                    && pin.catalog_id == super::OPENAI_DECISIONS
-                    && matches!(
-                        &reply,
-                        super::ProviderReply::ClassifiedError { provider_code: Some(code), .. }
-                            if matches!(code.as_str(), CREDIT_BALANCE_EXHAUSTED | INSUFFICIENT_QUOTA)
-                    )
-                {
-                    observation["provider_code"] = json!(broca_protocol::error::BILLING_EXHAUSTED);
-                }
-            }
-            if matches!(
-                reply,
-                super::ProviderReply::Transport(_) | super::ProviderReply::Unconnected(_)
-            ) {
-                observation["terminal_reason"] = json!("transport_failure");
-            }
-        }
-        if !matches!(
-            reply,
-            super::ProviderReply::Credential(_) | super::ProviderReply::CredentialUnavailable(_)
-        ) {
+        let (observation, credential_refusal_proof) = attempt_observation(
+            &mut journal.runs[run_index],
+            &pin.catalog_id,
+            &reply,
+            mapped.as_ref().err(),
+            attempt,
+            received_at_ms,
+        );
+        if let Some(observation) = observation {
             journal.observe(observation);
         }
         // Terminal answers and observations are committed together by the caller.
@@ -3393,6 +3371,7 @@ async fn provider_call(
                 error,
                 spend,
                 reported,
+                credential_refusal_proof,
             }));
         }
         if mapped
@@ -3426,6 +3405,7 @@ async fn provider_call(
                 error,
                 spend,
                 reported,
+                credential_refusal_proof,
             }));
         }
     }
@@ -3491,12 +3471,7 @@ async fn renew_during_provider(
         let run = &mut journal.runs[index];
         run.renewing = false;
         run.renew_failed = true;
-        run.error.get_or_insert_with(|| {
-            ItemError::for_code(
-                errors::PROVIDER_ERROR,
-                "account lease renewal could not finish locally",
-            )
-        });
+        run.note_missing_error("account lease renewal could not finish locally");
     }
 }
 
@@ -3652,7 +3627,7 @@ async fn renew(
             }
             let error =
                 item_error.unwrap_or_else(|| ItemError::for_code(errors::PROVIDER_ERROR, message));
-            run.note_error(error.clone());
+            run.note_error(error.clone(), None);
             Some(error)
         }
     };

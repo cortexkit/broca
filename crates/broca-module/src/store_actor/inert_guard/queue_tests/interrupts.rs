@@ -12,13 +12,14 @@ struct CloseOutProbe {
 }
 
 impl CloseOutProbe {
-    fn attach(
+    async fn attach(
         actor: &mut StoreActor<impl SessionBackend + Send + Sync + 'static>,
     ) -> (Arc<Self>, Arc<broca_session_loop::spend_limit::RunBudget>) {
         let probe = Arc::new(Self::default());
         actor.executor = Arc::new(ProbedExecutor(probe.clone()));
         let budget = actor
             .budget_for(&RunId("original".into()), StoreRunMode::Resume)
+            .await
             .unwrap();
         budget.learn_hold("original-hold".into());
         (probe, budget)
@@ -75,7 +76,7 @@ impl broca_session_loop::spend_limit::BudgetOwner for CloseOutProbe {
         broca_session_loop::spend_limit::BudgetReply::Unavailable
     }
 
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
         self.spending_calls.fetch_add(1, Ordering::SeqCst);
         true
     }
@@ -100,22 +101,15 @@ pub(super) fn interrupt(actor: &mut Actor, id: &str, marked: bool) -> Record {
     Record::QueuedSend(send)
 }
 
-async fn retry_marked_interrupt(actor: &mut Actor) {
-    let before = actor.session.next_seq();
-    let earlier = actor
-        .pending_reply(SubmissionId(MARKED.into()), None, None)
-        .await;
-    assert_pending(earlier.clone(), "marked");
-    for _ in 0..2 {
-        assert_eq!(
-            live(actor, "marked", Delivery::Interrupt, None).await,
-            earlier
-        );
-        assert_eq!(actor.session.next_seq(), before, "a retry writes nothing");
-    }
+async fn retry_marked_interrupt(
+    actor: &mut StoreActor<impl SessionBackend + Send + Sync + 'static>,
+) -> SendOutcome {
+    let mut request = untooled("marked");
+    request.refuse_spend_limit = true;
+    live_request(actor, "marked", Delivery::Interrupt, None, request).await
 }
 
-async fn finish(
+pub(super) async fn finish(
     actor: &mut StoreActor<impl SessionBackend + Send + Sync + 'static>,
     run_id: &str,
     reason: RunFinishReason,
@@ -132,73 +126,50 @@ async fn finish(
         })
         .collect();
     assert_eq!(ends, [reason]);
-    assert_no_automatic_end(&records, MARKED);
     records
 }
 
 #[tokio::test]
-async fn marked_interrupt_leaves_an_active_run_and_its_ordered_delivery_alone() {
+async fn marked_interrupt_cancels_an_active_run_and_starts_once_despite_retries() {
     for cipher in CIPHERS {
-        for ordinary_interrupt in [false, true] {
-            let (rig, mut actor) = Rig::new(cipher).await;
-            let records = queued(&mut actor, "sub-first", false, None);
-            append(&mut actor, &records).await;
-            actor.recover().await;
-            // Stop driving the writer just after the start, before it processes a delivery boundary.
-            tokio::time::timeout(EVENT_HANG_GUARD, async {
-                while actor.unfinished_run().is_none() {
-                    let request = actor.run.as_mut().unwrap().link.next().await.unwrap();
-                    actor.serve_request(request).await;
-                }
-            })
-            .await
-            .expect("the first run has a durable start");
-            let marked = interrupt(&mut actor, "marked", true);
-            append(&mut actor, &[marked]).await;
-            retry_marked_interrupt(&mut actor).await;
-            assert!(!actor.run.as_ref().unwrap().cancel.is_cancelled());
-
-            if ordinary_interrupt {
-                assert_pending(
-                    live(&mut actor, "ordinary", Delivery::Interrupt, None).await,
-                    "ordinary",
-                );
-                assert!(actor.run.as_ref().unwrap().cancel.is_cancelled());
-                finish(&mut actor, "first", RunFinishReason::Cancelled).await;
-                assert_eq!(queue_ids(&actor), [MARKED, "sub-ordinary"]);
-            } else {
-                assert_pending(
-                    live(
-                        &mut actor,
-                        "ordered",
-                        Delivery::Queue,
-                        Some(json!({"modes":["steer"]})),
-                    )
-                    .await,
-                    "ordered",
-                );
-                let records = finish(&mut actor, "first", RunFinishReason::Completed).await;
-                assert_eq!(rig.calls(), 1);
-                let delivered: Vec<_> = records
-                    .iter()
-                    .filter_map(|(_, record)| match record {
-                        Record::Delivery(delivery) => {
-                            Some((delivery.run_id.as_str(), delivery.submission_id.as_str()))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(delivered, [("first", "sub-ordered")]);
-                assert_pending(
-                    live(&mut actor, "plain", Delivery::Queue, None).await,
-                    "plain",
-                );
-                assert_eq!(queue_ids(&actor), [MARKED, "sub-plain"]);
-                assert!(actor.run.is_none());
+        let (rig, mut actor) = Rig::new(cipher).await;
+        let first = queued(&mut actor, "sub-first", false, None);
+        append(&mut actor, &first).await;
+        actor.recover().await;
+        tokio::time::timeout(EVENT_HANG_GUARD, async {
+            while actor.unfinished_run().is_none() {
+                let request = actor.run.as_mut().unwrap().link.next().await.unwrap();
+                actor.serve_request(request).await;
             }
-            actor.session.close().await.unwrap();
-        }
+        })
+        .await
+        .expect("the first run has a durable start");
+        let first = retry_marked_interrupt(&mut actor).await;
+        assert_pending(first.clone(), "marked");
+        assert!(actor.run.as_ref().unwrap().cancel.is_cancelled());
+        assert_eq!(retry_marked_interrupt(&mut actor).await, first);
+        let records = finish(&mut actor, "first", RunFinishReason::Cancelled).await;
+        assert_marked_interrupt_started_once(&records);
+        assert!(queue_ids(&actor).is_empty());
+        assert_eq!(rig.calls(), 1);
+        actor.session.close().await.unwrap();
     }
+}
+
+fn assert_marked_interrupt_started_once(records: &[(u64, Record)]) {
+    let starts: Vec<_> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunStart(start) if start.submission_id.as_deref() == Some(MARKED) => {
+                Some(start)
+            }
+            _ => None,
+        })
+        .collect();
+    let [start] = starts.as_slice() else {
+        panic!("expected one start for the interrupt")
+    };
+    assert_eq!(start.refuse_spend_limit, Some(true));
 }
 
 async fn paused(cipher: Cipher, reason: PauseReason) -> (Rig, Actor) {
@@ -296,45 +267,40 @@ async fn refusal_order_interrupt_needs_a_current_original_before_ending_a_pause(
 }
 
 #[tokio::test]
-async fn marked_interrupt_retry_does_not_cancel_an_ordinary_pause() {
+async fn marked_interrupt_retry_ends_an_ordinary_pause_once() {
     for cipher in CIPHERS {
         for reason in [PauseReason::Restart, PauseReason::AccountLimit] {
             let (rig, mut actor) = paused(cipher, reason).await;
-            assert!(!actor.interrupt_waits_on_pause());
-            retry_marked_interrupt(&mut actor).await;
-            assert!(actor.run.is_none(), "a marked retry started a task");
-            assert_eq!(actor.paused(), Some((RunId("original".into()), reason)));
-            assert_eq!(queue_ids(&actor), [MARKED]);
-
-            assert_pending(
-                live(&mut actor, "ordinary", Delivery::Interrupt, None).await,
-                "ordinary",
-            );
             assert!(actor.interrupt_waits_on_pause());
-            finish(&mut actor, "original", RunFinishReason::Cancelled).await;
-            assert_eq!(rig.calls(), 0);
-            assert_eq!(queue_ids(&actor), [MARKED, "sub-ordinary"]);
+            let first = retry_marked_interrupt(&mut actor).await;
+            assert_pending(first.clone(), "marked");
+            assert_eq!(retry_marked_interrupt(&mut actor).await, first);
+            let records = finish(&mut actor, "original", RunFinishReason::Cancelled).await;
+            assert_marked_interrupt_started_once(&records);
+            assert_eq!(rig.calls(), 1);
+            assert!(queue_ids(&actor).is_empty());
             actor.session.close().await.unwrap();
         }
     }
 }
 
 #[tokio::test]
-async fn marked_interrupt_does_not_prevent_a_restart_pause_from_resuming() {
+async fn marked_interrupt_takes_precedence_over_resuming_a_restart_pause() {
     for cipher in CIPHERS {
         let (rig, actor) = paused(cipher, PauseReason::Restart).await;
         let mut actor = rig.reopen(actor).await;
         let registry = registry_over("marked-interrupt-restart", rig.executor.clone());
         registry.enable_restart_resumes();
         actor.registry = Some(registry.handle());
-        assert!(!actor.interrupt_waits_on_pause());
+        assert!(actor.interrupt_waits_on_pause());
         actor.recover().await;
-        let records = finish(&mut actor, "original", RunFinishReason::Completed).await;
-        assert!(records.iter().any(|(_, record)| matches!(record,
+        let records = finish(&mut actor, "original", RunFinishReason::Cancelled).await;
+        assert!(!records.iter().any(|(_, record)| matches!(record,
             Record::Resumed(resumed) if resumed.run_id == "original"
         )));
+        assert_marked_interrupt_started_once(&records);
         assert_eq!(rig.calls(), 1);
-        assert_eq!(queue_ids(&actor), [MARKED]);
+        assert!(queue_ids(&actor).is_empty());
         actor.session.close().await.unwrap();
     }
 }

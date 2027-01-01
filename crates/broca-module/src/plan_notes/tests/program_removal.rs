@@ -7,6 +7,7 @@ use serde_json::json;
 const MOVED: &str = "Tool \"read\" is now available only inside code programs. \
                      Call it as tools.read from codemode, not directly.";
 const PLAIN: &str = "Tool \"read\" is no longer available. Do not call it.";
+const AVAILABLE: &str = "Tool \"read\" is now available.";
 
 fn surface(
     offered: &[&str],
@@ -42,6 +43,13 @@ fn surface(
 
 fn answered() -> serde_json::Value {
     serde_json::json!({"provider":"m", "catalog_digest":"ok", "tools":[]})
+}
+
+/// The same answer from a provider that is called in another way.
+fn answered_otherwise() -> serde_json::Value {
+    let mut fetch = answered();
+    fetch["declarations_frozen"] = json!({"call_keepalive": true});
+    fetch
 }
 
 fn moved_surface() -> PlanManifest {
@@ -245,8 +253,83 @@ fn program_removal_gate_only_plain_correction_reanchors_without_reviving_the_mov
 }
 
 #[test]
+fn a_program_tool_that_comes_back_unchanged_is_available_again() {
+    let direct = surface(&["read"], json!({}), answered());
+    let moved = [prior_move()];
+    let corrected = [
+        prior_move(),
+        delivered(6, &[(PlanNoteKind::ToolRemoval, PLAIN)], &["read"]),
+    ];
+    for (history, turn_system) in [(&moved[..], true), (&corrected[..], true)] {
+        let input = Facts {
+            delivered: history,
+            turn_system,
+            ..facts(&direct, &direct)
+        };
+        let delivery = waiting(&input);
+        assert_eq!(texts(&at_start(&input)), [AVAILABLE]);
+        assert!(delivery.refused_tools.is_empty() && delivery.moved_tools.is_empty());
+        // Without a form for the note, the model can't be told, so the tool stays refused.
+        let AtStart::Wait(untold) = at_start(&Facts {
+            turn_system: false,
+            ..input
+        }) else {
+            panic!("the change waits");
+        };
+        assert!(
+            untold.is_none_or(
+                |delivery| delivery.notes.is_empty() && delivery.refused_tools == ["read"]
+            )
+        );
+    }
+}
+
+/// Without a form for the note, the model can't hear that the tool is back. The tool stays refused,
+/// but no longer as one that programs still have.
+#[test]
+fn a_returned_tool_stays_refused_where_the_model_cant_be_told() {
+    let direct = surface(&["read"], json!({}), answered());
+    let history = [prior_move()];
+    let delivery = waiting(&Facts {
+        delivered: &history,
+        turn_system: false,
+        ..facts(&direct, &direct)
+    });
+    assert!(delivery.notes.is_empty());
+    assert_eq!(delivery.refused_tools, ["read"]);
+    assert!(delivery.moved_tools.is_empty());
+}
+
+/// A view that covers the note takes it from the model, which would then read only that the tool
+/// is gone. The note comes again at the next start, and only then.
+#[test]
+fn a_returned_tools_note_is_repeated_once_a_view_covers_it() {
+    let direct = surface(&["read"], json!({}), answered());
+    let history = [
+        prior_move(),
+        delivered(6, &[(PlanNoteKind::ToolRestored, AVAILABLE)], &[]),
+    ];
+    for (visible, notes) in [(vec![4, 6], &[][..]), (vec![4], &[AVAILABLE][..])] {
+        let anchors = visible.into_iter().collect();
+        let input = Facts {
+            delivered: &history,
+            rendering_anchors: Some(&anchors),
+            ..facts(&direct, &direct)
+        };
+        if notes.is_empty() {
+            assert_eq!(at_start(&input), AtStart::Wait(None), "{anchors:?}");
+        } else {
+            let delivery = waiting(&input);
+            assert_eq!(texts(&at_start(&input)), notes, "{anchors:?}");
+            assert!(delivery.refused_tools.is_empty() && delivery.moved_tools.is_empty());
+        }
+    }
+}
+
+#[test]
 fn program_removal_direct_return_repeats_a_hidden_correction_when_the_move_is_visible() {
     let direct = surface(&["read"], json!({}), answered());
+    let returning = surface(&["read"], json!({}), answered_otherwise());
     let history = [
         prior_move(),
         delivered(6, &[(PlanNoteKind::ToolRemoval, PLAIN)], &["read"]),
@@ -261,7 +344,7 @@ fn program_removal_direct_return_repeats_a_hidden_correction_when_the_move_is_vi
         let input = Facts {
             delivered: &history,
             rendering_anchors: Some(&anchors),
-            ..facts(&direct, &direct)
+            ..facts(&direct, &returning)
         };
         if correction {
             let delivery = waiting(&input);
@@ -278,11 +361,12 @@ fn program_removal_direct_return_repeats_a_hidden_correction_when_the_move_is_vi
 #[test]
 fn program_removal_direct_return_does_not_correct_an_invisible_move_twice() {
     let direct = surface(&["read"], json!({}), answered());
+    let returning = surface(&["read"], json!({}), answered_otherwise());
     let history = [prior_move(), delivered(6, &[], &["read"])];
     let input = Facts {
         delivered: &history,
         window_start: 5,
-        ..facts(&direct, &direct)
+        ..facts(&direct, &returning)
     };
     assert_eq!(at_start(&input), AtStart::Wait(None));
     assert_eq!(

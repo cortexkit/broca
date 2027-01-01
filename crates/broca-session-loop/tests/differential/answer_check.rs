@@ -73,7 +73,7 @@ impl BudgetOwner for Unmetered {
         panic!("a positively unmetered run need not ask for a card")
     }
 
-    async fn release(&self, _: &str, _: String) -> bool {
+    async fn release(&self, _: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
         true
     }
 }

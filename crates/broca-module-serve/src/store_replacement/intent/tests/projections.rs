@@ -151,12 +151,9 @@ fn undo_preserves_a_new_reservation_and_a_chat_in_another_storage_class() {
     assert_eq!(fs::read(other_head).unwrap(), b"present but unreadable");
 }
 
-#[tokio::test]
-async fn even_without_an_index_a_reopened_encrypted_head_protects_its_earlier_part() {
-    let rig = Rig::new();
+async fn encrypted_consumer(rig: &Rig, source: &SessionAddr, name: &str) -> SessionAddr {
     let live = LocalBackend::for_state_root(rig.live(), &rig.state);
-    let source = chat(&live, "source", vec![]).await;
-    let identity = bind("continuation");
+    let identity = bind(name);
     let addr = SessionAddr(broca_core::session_addr(&identity));
     let key = DeploymentKey::new(4, &[8; 32]).creating(Cipher::XChaCha20Poly1305);
     Session::create_at_ordinal(
@@ -179,7 +176,7 @@ async fn even_without_an_index_a_reopened_encrypted_head_protects_its_earlier_pa
         store: broca_module::store_open::PART_STORE.into(),
         part: HistoryRef {
             locator: PartSession::locator(
-                &source,
+                source,
                 &broca_module::store_open::triple(&bind("source")),
             ),
             incarnation: "a".repeat(32),
@@ -202,6 +199,15 @@ async fn even_without_an_index_a_reopened_encrypted_head_protects_its_earlier_pa
         &rig.live().join("heads").join(&addr.0).join("head"),
         &encoded,
     );
+    addr
+}
+
+#[tokio::test]
+async fn even_without_an_index_a_reopened_encrypted_head_protects_its_earlier_part() {
+    let rig = Rig::new();
+    let live = LocalBackend::for_state_root(rig.live(), &rig.state);
+    let source = chat(&live, "source", vec![]).await;
+    let addr = encrypted_consumer(&rig, &source, "continuation").await;
     rig.place(vec![]);
     let lock = rig.lock();
     let evidence = Evidence::new(&lock, RUN).unwrap();
@@ -228,4 +234,25 @@ async fn even_without_an_index_a_reopened_encrypted_head_protects_its_earlier_pa
         [addr.0]
     );
     assert!(!state.join("run-index.db").exists());
+}
+
+#[tokio::test]
+async fn rebuilding_part_names_protects_readable_chats_parts_but_not_marked_chats_parts() {
+    let rig = Rig::new();
+    let live = LocalBackend::for_state_root(rig.live(), &rig.state);
+    let source = chat(&live, "source", vec![]).await;
+    let readable = encrypted_consumer(&rig, &source, "readable").await;
+    let closed = encrypted_consumer(&rig, &source, "marked").await;
+    live.mark_restore_key_absent(&closed).unwrap();
+
+    rig.place(vec![]);
+    let lock = rig.lock();
+    let evidence = Evidence::new(&lock, RUN).unwrap();
+    let state = evidence.root();
+    projection::rebuild(state, None, &rig.receipt(&evidence), &mut |_| Ok(())).unwrap();
+    part_names::finish(state).unwrap();
+    assert_eq!(
+        part_names::list(state, &source.0).unwrap().unwrap(),
+        [readable.0]
+    );
 }

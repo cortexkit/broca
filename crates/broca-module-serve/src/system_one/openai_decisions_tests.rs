@@ -1,4 +1,4 @@
-//! Loopback-only coverage of the Decisions translation, error boundary, and catalog gate.
+//! Decisions translation, error boundary, and catalog gate tests with synthetic replies.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicUsize;
@@ -13,8 +13,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::credential::CredentialSource;
-use super::openai_decisions::{OpenAiDecisions, CREDENTIAL_ID, MODEL};
+use super::openai_decisions::{http_error, OpenAiDecisions, CREDENTIAL_ID, MODEL};
 use super::*;
+use crate::llm_tools::spend::ItemSpend;
 
 const PREDICATE: &str =
     r#"{"model":"gpt-6-luna","answers":[{"name":"q","type":"predicate","probability":0.10}]}"#;
@@ -334,6 +335,141 @@ async fn missing_fields_refusals_and_incomplete_distributions_are_named_errors()
     for body in [r#"{"answers":[]}"#.to_owned(), r#"{"answers":[{"name":"q","type":"predicate","probability":0.5},{"name":"q","type":"predicate","probability":0.5}]}"#.to_owned()] {
         let (_, client) = start(vec![(200, body, None)]).await;
         assert_eq!(failed(client.call(simple().to_string()).await).code, "openai_decisions_unmappable_answer");
+    }
+}
+
+const PREPAID_REPLY: &str =
+    r#"{"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}"#;
+
+fn decisions_proof(url: &url::Url, status: u16, body: &[u8]) -> Option<CredentialRefusalProof> {
+    let reply = http_error(url, status, Some(7000), body);
+    let ProviderReply::ClassifiedError {
+        credential_refusal_proof,
+        ..
+    } = reply
+    else {
+        panic!("expected a classified error: {reply:?}");
+    };
+    credential_refusal_proof
+}
+
+#[test]
+fn openai_payment_proof_requires_an_exact_prepaid_reply() {
+    let url = url::Url::parse("https://api.openai.com/v1/decisions").unwrap();
+    let proof = Some(CredentialRefusalProof::OpenAiPrepaidCredit);
+    for body in [
+        PREPAID_REPLY,
+        r#"{"error":{"code":"credit_balance_exhausted","type":null}}"#,
+        r#"{"error":{"code":"credit_balance_exhausted"},"type":"error","param":null,"usage":null,"answers":null,"request_id":"�"}"#,
+    ] {
+        assert_eq!(decisions_proof(&url, 429, body.as_bytes()), proof, "{body}");
+    }
+    for status in [201, 400, 401, 402, 403] {
+        assert_eq!(
+            decisions_proof(&url, status, PREPAID_REPLY.as_bytes()),
+            None,
+            "HTTP {status}"
+        );
+    }
+    for origin in [
+        "http://api.openai.com/v1/decisions",
+        "https://api.openai.com.example/v1/decisions",
+    ] {
+        let url = url::Url::parse(origin).unwrap();
+        assert_eq!(
+            decisions_proof(&url, 429, PREPAID_REPLY.as_bytes()),
+            None,
+            "{origin}"
+        );
+    }
+
+    for body in [
+        r#"{"code":"credit_balance_exhausted","type":"insufficient_quota"}"#,
+        r#"{"error":{"code":"insufficient_quota","type":"insufficient_quota"}}"#,
+        r#"{"error":{"type":"insufficient_quota"}}"#,
+        r#"{"error":{"code":"Credit_balance_exhausted"}}"#,
+        r#"{"error":{"code":"credit_balance_exhausted","type":"billing_error"}}"#,
+        r#"{"error":{"code":"credit_balance_exhausted"},"type":null}"#,
+        r#"{"error":{"code":"credit_balance_exhausted"},"type":"response"}"#,
+        r#"{"error":{"code":"credit_balance_exhausted"},"code":null}"#,
+        r#"{"error":{"code":"credit_balance_exhausted"},"message":null}"#,
+        r#"{"error":{"code":"insufficient_quota","code":"credit_balance_exhausted"}}"#,
+        r#"{"error":{"code":"credit_balance_exhausted","type":null,"type":null}}"#,
+        r#"{"error":{"code":"credit_balance_exhausted","message":"refused","message":"refused"}}"#,
+        r#"{"error":null,"error":{"code":"credit_balance_exhausted"}}"#,
+        r#"{"error":{"code":"credit_balance_exhausted"},"answers":{"q":true},"answers":null}"#,
+        r#"{"error":{"code":"credit_balance_exhausted"},"usage":null,"usage":null}"#,
+    ] {
+        assert_eq!(decisions_proof(&url, 429, body.as_bytes()), None, "{body}");
+    }
+    for field in [
+        "param",
+        "usage",
+        "choices",
+        "output",
+        "content",
+        "tool_calls",
+        "answers",
+    ] {
+        for nested in [false, true] {
+            let mut body: Value = serde_json::from_str(PREPAID_REPLY).unwrap();
+            (if nested {
+                &mut body["error"]
+            } else {
+                &mut body
+            })[field] = json!({});
+            assert_eq!(
+                decisions_proof(&url, 429, body.to_string().as_bytes()),
+                None,
+                "{body}"
+            );
+        }
+    }
+    let invalid_utf8 =
+        b"{\"error\":{\"code\":\"credit_balance_exhausted\"},\"request_id\":\"\xff\"}";
+    assert_eq!(decisions_proof(&url, 429, invalid_utf8), None);
+}
+
+#[tokio::test]
+async fn openai_custom_origin_keeps_the_item_error_without_payment_proof() {
+    let url = url::Url::parse("https://api.openai.com/v1/decisions").unwrap();
+    let (stub, client) = start(vec![(429, PREPAID_REPLY.into(), Some("7".into()))]).await;
+    let custom = client.call(simple().to_string()).await;
+    assert_eq!(stub.received.lock().unwrap().len(), 1);
+    let proven = http_error(&url, 429, Some(7000), PREPAID_REPLY.as_bytes());
+    let duplicate = http_error(
+        &url,
+        429,
+        Some(7000),
+        br#"{"error":{"code":"insufficient_quota","code":"credit_balance_exhausted"}}"#,
+    );
+
+    let mut baseline = None;
+    for (reply, proof) in [
+        (proven, Some(CredentialRefusalProof::OpenAiPrepaidCredit)),
+        (custom, None),
+        (duplicate, None),
+    ] {
+        assert_eq!(classify::reply_spend(&reply), ItemSpend::Nothing);
+        let ProviderReply::ClassifiedError {
+            error,
+            provider_code,
+            may_have_spent,
+            reported,
+            credential_refusal_proof,
+        } = reply
+        else {
+            panic!("expected a classified error: {reply:?}");
+        };
+        assert_eq!(credential_refusal_proof, proof);
+        assert_eq!(provider_code.as_deref(), Some("credit_balance_exhausted"));
+        assert!(!may_have_spent);
+        assert!(reported.is_none());
+        let error = serde_json::to_value(error).unwrap();
+        assert_eq!(error["code"], "account_not_entitled");
+        assert_eq!(error["class"], "permanent");
+        assert_eq!(error["retry_after_ms"], 7000);
+        assert_eq!(*baseline.get_or_insert_with(|| error.clone()), error);
     }
 }
 

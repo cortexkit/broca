@@ -59,6 +59,7 @@ pub(crate) async fn facts<B: SessionBackend>(
             .await?
             .and_then(|record| match record {
                 Record::SessionRefresh(refresh) => Some(Accepted {
+                    generation: refresh.generation,
                     plan_identity: ManifestRef::of_refresh(&refresh)
                         .plan_identity()
                         .unwrap_or_default()

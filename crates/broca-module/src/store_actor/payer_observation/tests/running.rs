@@ -12,6 +12,7 @@ pub(super) fn attach<B: SessionBackend + Send + Sync + 'static>(
 ) -> ActorWriter {
     let (writer, link) = ActorWriter::new(&actor.session, None);
     actor.run = Some(ActiveRun {
+        folder_permit: None,
         terminal_retry: None,
         restart_from_seq: None,
         cancelling_pause: None,

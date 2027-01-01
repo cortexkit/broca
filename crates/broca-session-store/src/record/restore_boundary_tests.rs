@@ -291,7 +291,11 @@ fn the_boundary_has_its_own_kind_and_is_not_chat_activity() {
         crate::record::kind_stream(124),
         Some(crate::record::Stream::Ledger)
     );
-    assert_eq!(crate::record::kind_stream(125), None);
+    assert_eq!(
+        crate::record::kind_stream(125),
+        Some(crate::record::Stream::Ledger)
+    );
+    assert_eq!(crate::record::kind_stream(126), None);
     assert!(record.setup_parts().refs().is_empty());
     assert!(record_ids(&record).is_empty());
 }

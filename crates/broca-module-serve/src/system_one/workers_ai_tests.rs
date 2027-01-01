@@ -12,13 +12,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use broca_catalog::ModelBatchRow;
 use broca_store::SystemOneStore;
+use cortexkit_model_batch::status::workers_ai_codes;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::credential::{CredentialSource, ProviderSecret};
-use super::workers_ai::{WorkersAi, CLEF_FLASH_MODEL_PATH, CLEF_MODEL_PATH, CREDENTIAL_ID};
+use super::workers_ai::{
+    reply_from, WorkersAi, CLEF_FLASH_MODEL_PATH, CLEF_MODEL_PATH, CREDENTIAL_ID,
+};
 use super::*;
+use crate::llm_tools::spend::ItemSpend;
 
 /// A Cloudflare account id shaped like a real one (32 hex digits).
 pub(super) const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
@@ -463,6 +467,159 @@ async fn clef_flash_takes_its_own_endpoint_and_images_are_forwarded_as_written()
         body.ends_with(&format!(r#","images":{images}}}"#)),
         "the images reach Clef as written: {body}"
     );
+}
+
+fn workers_proof(url: &url::Url, status: u16, body: &[u8]) -> Option<CredentialRefusalProof> {
+    let reply = reply_from(url, status, Some(7000), body);
+    let ProviderReply::WorkersAiError {
+        credential_refusal_proof,
+        ..
+    } = reply
+    else {
+        panic!("expected a Workers AI error: {reply:?}");
+    };
+    credential_refusal_proof
+}
+
+#[test]
+fn workers_ai_payment_proof_requires_an_exact_entitlement_reply() {
+    let url = url::Url::parse(
+        "https://api.cloudflare.com/client/v4/accounts/example/ai/run/@cf/cloudflare/clef",
+    )
+    .unwrap();
+    let proof = Some(CredentialRefusalProof::WorkersAiEntitlement);
+    for code in [
+        workers_ai_codes::NEEDS_PAID_PLAN,
+        workers_ai_codes::MODEL_AGREEMENT,
+        workers_ai_codes::ACCOUNT_BLOCKED,
+    ] {
+        for count in [1, 2] {
+            let body = json!({
+                "success": false, "result": null, "usage": null, "answers": null, "output": null,
+                "errors": vec![json!({"code": code, "message": "�"}); count],
+            });
+            assert_eq!(
+                workers_proof(&url, 403, body.to_string().as_bytes()),
+                proof,
+                "{body}"
+            );
+        }
+    }
+
+    let code = workers_ai_codes::NEEDS_PAID_PLAN;
+    let clean = json!({"errors": [{"code": code}]}).to_string();
+    assert_eq!(workers_proof(&url, 403, clean.as_bytes()), proof);
+    for status in [200, 201, 299] {
+        assert_eq!(
+            workers_proof(&url, status, clean.as_bytes()),
+            None,
+            "HTTP {status}"
+        );
+    }
+    for origin in [
+        "http://api.cloudflare.com/client/v4",
+        "https://api.cloudflare.com.example/client/v4",
+    ] {
+        let url = url::Url::parse(origin).unwrap();
+        assert_eq!(workers_proof(&url, 403, clean.as_bytes()), None, "{origin}");
+    }
+    for errors in [
+        json!([]),
+        json!([{"code": code}, {"code": workers_ai_codes::MODEL_AGREEMENT}]),
+        json!([{"code": code}, {}]),
+        json!([{"code": code}, {"code": null}]),
+        json!([{"code": code}, {"code": code.to_string()}]),
+        json!([{"code": code}, {"code": code as f64}]),
+        json!([{"code": 1}]),
+    ] {
+        let body = json!({"errors": errors}).to_string();
+        assert_eq!(workers_proof(&url, 403, body.as_bytes()), None, "{body}");
+    }
+
+    for body in [
+        "{}".to_owned(),
+        format!(r#"{{"errors":[{{"code":{code},"code":{code}}}]}}"#),
+        format!(r#"{{"errors":[],"errors":[{{"code":{code}}}]}}"#),
+        format!(r#"{{"errors":[{{"code":{code}}}],"success":true,"success":false}}"#),
+        format!(r#"{{"errors":[{{"code":{code}}}],"output":{{}},"output":null}}"#),
+        json!({"errors": [{"code": code}], "success": true}).to_string(),
+    ] {
+        assert_eq!(workers_proof(&url, 403, body.as_bytes()), None, "{body}");
+    }
+    for field in ["result", "usage", "answers", "output"] {
+        let mut body: Value = serde_json::from_str(&clean).unwrap();
+        body[field] = json!({});
+        assert_eq!(
+            workers_proof(&url, 403, body.to_string().as_bytes()),
+            None,
+            "{body}"
+        );
+    }
+    let mut invalid_utf8 = format!(r#"{{"errors":[{{"code":{code},"message":""#).into_bytes();
+    invalid_utf8.extend_from_slice(b"\xff\"}]}");
+    assert_eq!(workers_proof(&url, 403, &invalid_utf8), None);
+}
+
+#[tokio::test]
+async fn workers_ai_custom_origin_keeps_the_item_error_without_payment_proof() {
+    let code = workers_ai_codes::NEEDS_PAID_PLAN;
+    let body = json!({"errors": [{"code": code}]}).to_string();
+    let cloudflare = Arc::new(Cloudflare::default());
+    cloudflare.script(
+        "refused",
+        vec![Answer::Error {
+            status: 403,
+            code: Some(code),
+            retry_after_s: Some(7),
+        }],
+    );
+    let base = start(cloudflare.clone()).await;
+    let client = WorkersAi::new(
+        Some(&base),
+        CLEF_MODEL_PATH,
+        Arc::new(credential::NoCredential),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let custom = client.call(json!({"state": "refused"}).to_string()).await;
+    assert_eq!(cloudflare.calls("refused"), 1);
+    let url = url::Url::parse(
+        "https://api.cloudflare.com/client/v4/accounts/example/ai/run/@cf/cloudflare/clef",
+    )
+    .unwrap();
+    let proven = reply_from(&url, 403, Some(7000), body.as_bytes());
+    let mixed = json!({"errors": [{"code": "not an integer"}, {"code": code}, {"code": workers_ai_codes::MODEL_AGREEMENT}]}).to_string();
+    let mixed = reply_from(&url, 403, Some(7000), mixed.as_bytes());
+    let pin = ModelPin::clef(Arc::new(client));
+
+    let mut baseline = None;
+    for (reply, proof) in [
+        (proven, Some(CredentialRefusalProof::WorkersAiEntitlement)),
+        (custom, None),
+        (mixed, None),
+    ] {
+        assert_eq!(classify::reply_spend(&reply), ItemSpend::Nothing);
+        let ProviderReply::WorkersAiError {
+            status,
+            code: actual,
+            retry_after_ms,
+            reported,
+            credential_refusal_proof,
+        } = &reply
+        else {
+            panic!("expected a Workers AI error: {reply:?}");
+        };
+        assert_eq!(*credential_refusal_proof, proof);
+        assert_eq!(*status, 403);
+        assert_eq!(*actual, Some(code));
+        assert_eq!(*retry_after_ms, Some(7000));
+        assert!(reported.is_none());
+        let error = classify::map_reply(reply, &pin).unwrap_err();
+        let error = serde_json::to_value(error).unwrap();
+        assert_eq!(error["code"], "account_not_entitled");
+        assert_eq!(error["class"], "permanent");
+        assert_eq!(*baseline.get_or_insert_with(|| error.clone()), error);
+    }
 }
 
 /// Every Workers AI row of the role's code table, sent by the stand-in as Cloudflare sends it,

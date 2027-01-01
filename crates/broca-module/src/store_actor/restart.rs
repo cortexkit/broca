@@ -105,6 +105,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
             return self.drain().await;
         };
+        if crate::paid_key::recovering(run) && run.paused.is_none() {
+            return self.retry_restart_resume().await;
+        }
         if run.paused == Some(broca_protocol::PauseReason::Restart) && run.cancel.is_none() {
             return self.retry_restart_resume().await;
         }
@@ -301,7 +304,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(self.restart_recovery());
         }
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
-            run.finished.is_none() && run.paused == Some(broca_protocol::PauseReason::Restart)
+            run.finished.is_none()
+                && (run.paused == Some(broca_protocol::PauseReason::Restart)
+                    || (run.paused.is_none() && crate::paid_key::recovering(run)))
         }) else {
             return Ok(self.restart_recovery());
         };
@@ -314,7 +319,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // An old pause ends here whether or not the run's dependencies have registered: it
         // needs none of them. A cancelled run skips this and ends Cancelled below, as its
         // caller asked.
-        if !cancelled {
+        if !cancelled && !crate::paid_key::recovering(run) {
             let paused_at_ms = match timing
                 .measure("restart_pause_read", self.restart_paused_at_ms(&run_id.0))
                 .await
@@ -344,6 +349,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         if !cancelled && !self.restart_resumes_ready() {
+            if crate::paid_key::recovering(run) {
+                self.restart_retry.later();
+            }
             return Ok(RestartRecovery::PendingRoutes);
         }
         if !cancelled && self.stop_alls.hold_runs() {

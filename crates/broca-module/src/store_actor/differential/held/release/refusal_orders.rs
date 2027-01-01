@@ -200,11 +200,11 @@ async fn rearm(selected: bool, bound: bool, promoted: bool, original: Original) 
     assert!(actor.waiting_on_hold());
     let before = actor.session.position();
     let pending = actor.session.operations().queue.clone();
-    let ordinary = original == Original::Ordinary;
+    let readable = matches!(original, Original::Ordinary | Original::Marked);
     if !promoted {
         assert_eq!(
             actor.takes_queued_steer(ID).await,
-            ordinary,
+            readable,
             "{selected} {bound} {original:?}"
         );
     }
@@ -225,7 +225,7 @@ async fn rearm(selected: bool, bound: bool, promoted: bool, original: Original) 
         );
         assert_eq!(
             calls,
-            ordinary
+            readable
                 .then_some((&expected.0, &expected.1, expected.2))
                 .into_iter()
                 .collect::<Vec<_>>(),
@@ -236,7 +236,7 @@ async fn rearm(selected: bool, bound: bool, promoted: bool, original: Original) 
 }
 
 #[tokio::test]
-async fn refusal_order_hand_back_requires_a_readable_ordinary_original() {
+async fn refusal_order_hand_back_requires_a_readable_original() {
     for selected in [false, true] {
         for bound in [false, true] {
             for promoted in [false, true] {

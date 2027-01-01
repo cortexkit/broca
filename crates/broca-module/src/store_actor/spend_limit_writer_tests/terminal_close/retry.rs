@@ -704,6 +704,7 @@ async fn spending_terminal_retry_never_looks_up_a_missing_hold() {
     assert!(!fixture
         .actor
         .budget_for(&RunId(RUN.into()), StoreRunMode::Resume)
+        .await
         .unwrap()
         .has_hold());
     let cards = Cards::install(&fixture, false).await;

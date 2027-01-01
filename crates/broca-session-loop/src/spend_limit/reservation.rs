@@ -1,6 +1,6 @@
 //! A spending check independent of a chat's own reservation: a refresh, fork or batch.
 
-use super::{BindIdentity, BudgetOwner, RunBudget};
+use super::{BindIdentity, BudgetOwner, ModelDispatch, RunBudget};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -47,7 +47,7 @@ impl Reservation {
         issuer: Option<&str>,
     ) -> Self {
         let hold = hold.map(|id| {
-            let budget = RunBudget::new(owner, session);
+            let budget = RunBudget::new(owner, session).from_recovery(false);
             if let Some(issuer) = issuer {
                 budget.exact_hold_answer(issuer, Some(id), None);
             } else {
@@ -60,11 +60,19 @@ impl Reservation {
 
     /// The hold of a run. When the run has `ended`, its release says so to a service that counts
     /// by run.
-    pub(super) fn of_run(self, ended: bool) -> Self {
-        if let Some(budget) = self.hold.as_ref().filter(|_| ended) {
-            budget.mark_run_ended();
+    pub(super) fn for_run(self, ended: bool, dispatch: ModelDispatch) -> Self {
+        if let Some(budget) = &self.hold {
+            let mut state = budget.state.lock().unwrap();
+            state.ended = ended;
+            state.dispatch = dispatch;
         }
         self
+    }
+
+    pub fn mark_model_sent(&self) {
+        if let Some(budget) = &self.hold {
+            budget.mark_model_sent();
+        }
     }
 
     /// Only release a hold that this check actually got. Looking up an unanswered question

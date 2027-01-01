@@ -7,12 +7,12 @@ pub(super) use broca_records::floor::OPENING_AGENT_ID_FEATURE;
 use broca_records::floor::{
     ACCOUNT_WAIT_FEATURE, ANSWER_CHECK_FEATURE, BILLING_BINDING_FEATURE, CATALOG_TRUST_FEATURE,
     CHAT_ARRIVAL_ORDER_FEATURE, HARNESS_EXPORT_FEATURE, HARNESS_FREEZE_FEATURE,
-    HOOKED_HELD_RESULT_FEATURE, LOGICAL_SERVICE_TIER_FEATURE, MODEL_CHANGE_FEATURE,
-    MODEL_CHOICE_FEATURE, PERSISTENT_REASONING_FEATURE, PREPAID_REFUSAL_FEATURE,
-    QUEUED_ADMISSION_FEATURE, RECORD_FIELDS_FEATURE_V7, ROUTING_ADMISSION_FEATURE,
-    SEALED_IMPORT_FEATURE_V2, SELECTED_TURN_FEATURE, SEND_PROMOTED_FEATURE, SEND_WAITING_FEATURE,
-    SESSION_HOLD_FEATURE, SPEND_CHECK_WAIT_FEATURE, STEP_SPEND_QUESTION_FEATURE,
-    TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    HOOKED_HELD_RESULT_FEATURE, KEY_SEARCH_FEATURE, LOGICAL_SERVICE_TIER_FEATURE,
+    MODEL_CHANGE_FEATURE, MODEL_CHOICE_FEATURE, PERSISTENT_REASONING_FEATURE,
+    PREPAID_REFUSAL_FEATURE, QUEUED_ADMISSION_FEATURE, RECORD_FIELDS_FEATURE_V7,
+    ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE_V2, SELECTED_TURN_FEATURE,
+    SEND_PROMOTED_FEATURE, SEND_WAITING_FEATURE, SESSION_HOLD_FEATURE, SPEND_CHECK_WAIT_FEATURE,
+    STEP_SPEND_QUESTION_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub use broca_records::floor::SPEND_RETRY_FEATURE;
@@ -23,6 +23,7 @@ pub(super) struct SegmentFeatures {
     prepaid_refusal: bool,
     model_choice: bool,
     model_change: bool,
+    key_search: bool,
     pub(super) selected_turn: bool,
     spend_check: bool,
     step_spend: bool,
@@ -36,6 +37,7 @@ impl SegmentFeatures {
         self.spend_check |= record_is_spend_check(record);
         self.step_spend |= record_has_step_spend_question(record);
         self.model_change |= matches!(record, Record::ModelChange(_));
+        self.key_search |= record_has_key_search(record);
         self.model_choice |= match record {
             Record::RunStart(start) => start.model_follow.is_some(),
             Record::SessionRefresh(refresh) => refresh.model_timing.is_some(),
@@ -209,6 +211,14 @@ pub(super) fn record_has_step_spend_question(record: &Record) -> bool {
     matches!(record, Record::StepSpendQuestion(_))
 }
 
+pub(super) fn record_has_key_search(record: &Record) -> bool {
+    matches!(record, Record::KeySearch(_))
+}
+
+pub(super) fn state_has_key_search(state: &Operations) -> bool {
+    state.run.as_ref().and_then(Run::key_search).is_some()
+}
+
 pub(super) fn state_has_step_spend_question(state: &Operations) -> bool {
     state
         .run
@@ -217,10 +227,15 @@ pub(super) fn state_has_step_spend_question(state: &Operations) -> bool {
         .is_some()
 }
 
-pub(super) fn reject_imported_step_spend_questions(records: &[Record]) -> Result<(), SessionError> {
+pub(super) fn reject_imported_step_spend_evidence(records: &[Record]) -> Result<(), SessionError> {
     if records.iter().any(record_has_step_spend_question) {
         return Err(SessionError::StepSpendQuestionRefused(
             "an import cannot write a step spending question",
+        ));
+    }
+    if records.iter().any(record_has_key_search) {
+        return Err(SessionError::StepSpendQuestionRefused(
+            "an import cannot write a key search",
         ));
     }
     Ok(())
@@ -430,6 +445,9 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     if state_has_model_change(state) {
         needed.push(MODEL_CHANGE_FEATURE);
     }
+    if state_has_key_search(state) {
+        needed.push(KEY_SEARCH_FEATURE);
+    }
     if state.owner.opening_agent_id.is_some() {
         needed.push(OPENING_AGENT_ID_FEATURE);
     }
@@ -493,9 +511,9 @@ impl<B: SessionBackend> Session<B> {
         let question = records.iter().any(record_has_step_spend_question);
         if question {
             if source == AppendSource::Import {
-                reject_imported_step_spend_questions(records)?;
+                reject_imported_step_spend_evidence(records)?;
             }
-            if records.len() != 1 || !barrier {
+            if !barrier || (records.len() != 1 && !step_spend_pair::allowed(records)) {
                 return Err(SessionError::StepSpendQuestionRefused(
                     "a caller must write one step spending question alone and synced",
                 ));
@@ -1295,6 +1313,9 @@ impl<B: SessionBackend> Session<B> {
         if segment.model_change && !needed.contains(&MODEL_CHANGE_FEATURE) {
             needed.push(MODEL_CHANGE_FEATURE);
         }
+        if segment.key_search && !needed.contains(&KEY_SEARCH_FEATURE) {
+            needed.push(KEY_SEARCH_FEATURE);
+        }
         if segment.selected_turn && !needed.contains(&SELECTED_TURN_FEATURE) {
             needed.push(SELECTED_TURN_FEATURE);
         }
@@ -1345,12 +1366,17 @@ impl<B: SessionBackend> Session<B> {
         if needed.contains(&MODEL_CHANGE_FEATURE) && !self.head.names(MODEL_CHANGE_FEATURE) {
             self.require_record_feature(MODEL_CHANGE_FEATURE).await?;
         }
+        if needed.contains(&KEY_SEARCH_FEATURE) && !self.head.names(KEY_SEARCH_FEATURE) {
+            self.require_record_feature(KEY_SEARCH_FEATURE).await?;
+        }
         for name in needed {
             mark_required(&mut self.head, name);
         }
         Ok(())
     }
 }
+
+mod step_spend_pair;
 
 #[cfg(test)]
 mod tests {

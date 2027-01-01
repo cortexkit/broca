@@ -116,20 +116,24 @@ async fn surfaces(commands: &Commands, run: &str) -> Value {
 
 /// Every surface reports `error`, waiting on the caller since `since_ms`, and names no time to
 /// retry at.
-fn assert_reports(seen: &Value, error: &Value, since_ms: u64) {
+fn assert_reports(seen: &Value, error: &Value, since_ms: u64, nothing_ran: bool) {
     let published = serde_json::from_value(error.clone()).unwrap();
     let awaits = serde_json::to_value(errors::ending_awaits(&published, since_ms)).unwrap();
     assert_eq!(awaits, json!({"party": "caller", "since_ms": since_ms}));
+    let mut projected = error.clone();
+    if nothing_ran {
+        projected["nothing_ran"] = json!(true);
+    }
     for reply in ["status", "result"] {
         assert_eq!(seen[reply]["state"], "error", "{seen}");
-        assert_eq!(&seen[reply]["error"], error, "{seen}");
+        assert_eq!(seen[reply]["error"], projected, "{seen}");
     }
     assert_eq!(&seen["error"]["error"], error, "{seen}");
     for reply in ["status", "result", "last_run_state", "error", "finished"] {
         assert_eq!(seen[reply]["awaits"], awaits, "{reply}: {seen}");
     }
     // The head leaves out the message and repeats everything else.
-    let mut summary = error.clone();
+    let mut summary = projected;
     summary.as_object_mut().unwrap().remove("message").unwrap();
     assert_eq!(seen["last_run_error"], summary, "{seen}");
 }
@@ -248,7 +252,7 @@ async fn a_due_turn_refused_for_its_model_list_reports_its_cause_everywhere() {
         });
         let (rig, commands, served) = refuse_a_due_turn(name, refusal).await;
         let live = surfaces(&commands, "r1").await;
-        assert_reports(&live, &error, NOW);
+        assert_reports(&live, &error, NOW, true);
         drop(commands);
         let session = served.await.unwrap();
         assert!(session.operations.queue.is_empty());
@@ -336,7 +340,7 @@ async fn a_started_run_reports_the_cause_that_ended_it_everywhere() {
             Record::RunEnd(end) => end.ts_ms,
             _ => None,
         });
-        assert_reports(&live, &error, ended.unwrap());
+        assert_reports(&live, &error, ended.unwrap(), false);
         drop(session);
 
         let (commands, served) = rig.reopen().await;

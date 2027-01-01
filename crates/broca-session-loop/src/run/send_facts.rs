@@ -9,6 +9,7 @@ pub struct SendFacts {
     /// under the key is compared with the digest.
     pub send_id: Option<String>,
     pub request_identity_digest: Option<String>,
+    pub refuse_spend_limit: bool,
     /// The caller's label for the send.
     pub title: Option<String>,
     pub session_class: Option<String>,

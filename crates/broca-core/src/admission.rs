@@ -54,7 +54,9 @@ pub fn submission_difference(
         project_id: _, // Record the bind in the log, but Some/None must not change send-id identity.
         principal: _,  // Same send from two principals is one send; the principal is only recorded.
         scope: _, // The route's scope stamp: checked against the session's owner, never part of send identity.
+        first_plan_folder_epoch: _, // Runner evidence, not part of the caller's payload.
         on_restart: existing_on_restart,
+        refuse_spend_limit: existing_refuse_spend_limit,
         model: existing_model,
         input: _,
         tools: existing_tools,
@@ -90,7 +92,9 @@ pub fn submission_difference(
         project_id: _, // Record the bind in the log, but Some/None must not change send-id identity.
         principal: _,  // Same send from two principals is one send; the principal is only recorded.
         scope: _, // The route's scope stamp: checked against the session's owner, never part of send identity.
+        first_plan_folder_epoch: _,
         on_restart: requested_on_restart,
+        refuse_spend_limit: requested_refuse_spend_limit,
         model: requested_model,
         input: _,
         tools: requested_tools,
@@ -130,6 +134,10 @@ pub fn submission_difference(
         (
             existing_on_restart.unwrap_or_default() != requested_on_restart.unwrap_or_default(),
             "on_restart",
+        ),
+        (
+            existing_refuse_spend_limit != requested_refuse_spend_limit,
+            "on_spend_limit",
         ),
         (existing_model != requested_model, "model"),
         (logical_input(existing) != logical_input(requested), "input"),
@@ -208,6 +216,12 @@ struct SubmissionIdentityDigestV1 {
     directives: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     on_restart: Option<String>,
+    #[serde(
+        default,
+        rename = "on_spend_limit",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    refuse_spend_limit: bool,
     version: u8,
     model: String,
     input: String,
@@ -397,7 +411,9 @@ fn identity_digest_v1(
         project_id: _, // Record the bind in the log, but Some/None must not change send-id identity.
         principal: _,  // Same send from two principals is one send; the principal is only recorded.
         scope: _, // The route's scope stamp: checked against the session's owner, never part of send identity.
+        first_plan_folder_epoch: _,
         on_restart,
+        refuse_spend_limit,
         model,
         input: _,
         tools,
@@ -435,6 +451,7 @@ fn identity_digest_v1(
         version: 1,
         on_restart: (*on_restart == Some(broca_protocol::request::OnRestart::Resume))
             .then(|| digest_json(serde_json::json!("resume"))),
+        refuse_spend_limit: *refuse_spend_limit,
         model: digest_json(serde_json::json!(model)),
         input: digest_json(serde_json::json!(logical_input(request))),
         tools: digest_json(serde_json::json!(tools)),
@@ -543,6 +560,10 @@ pub fn send_identity_difference_with_conversation_key(
             "conversation_key",
         ),
         (stored.on_restart != requested.on_restart, "on_restart"),
+        (
+            stored.refuse_spend_limit != requested.refuse_spend_limit,
+            "on_spend_limit",
+        ),
         (stored.model != requested.model, "model"),
         (stored.input != requested.input, "input"),
         (stored.tools != requested.tools, "tools"),
@@ -788,6 +809,28 @@ mod tests {
         }
     }
 
+    /// Asking first and ending at once are two different orders at a full spending limit. So a
+    /// repeat under the same id may not change one into the other, in memory or from the log.
+    #[test]
+    fn a_repeat_cant_change_what_happens_at_a_spending_limit() {
+        let asks = request("hello");
+        let mut ends = asks.clone();
+        ends.refuse_spend_limit = true;
+        for (first, repeat) in [(&asks, &ends), (&ends, &asks)] {
+            assert_eq!(submission_difference(first, repeat), Some("on_spend_limit"));
+            assert_eq!(
+                send_identity_difference_with_conversation_key(
+                    &submission_identity_digest(first),
+                    repeat,
+                    Delivery::default(),
+                    None,
+                ),
+                Some("on_spend_limit")
+            );
+        }
+        assert_eq!(submission_difference(&ends, &ends.clone()), None);
+    }
+
     /// The send's restart policy no longer changes what a run does at a restart, but it stays
     /// in the send's identity exactly as before, so a retry of a send recorded under either
     /// spelling still matches its run: no policy and `interrupt` digest alike, and `resume`
@@ -894,7 +937,9 @@ mod tests {
             content: Vec::new(),
             directives: None,
             on_restart: None,
+            refuse_spend_limit: false,
             scope: Default::default(),
+            first_plan_folder_epoch: None,
             project_id: None,
             principal: None,
             model: ModelHandle::new("stub", "queued"),

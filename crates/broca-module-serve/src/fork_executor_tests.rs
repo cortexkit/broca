@@ -855,25 +855,99 @@ async fn fork_names_the_head_admission_when_routing_declares_fork_of() {
 }
 
 #[tokio::test]
+async fn fork_credit_estimate_comes_only_from_its_pinned_admission() {
+    use broca_records::PaidCredits;
+    use serde_json::{json, Value};
+
+    for (name, head_mark, fork_mark) in [("paid", false, true), ("unmarked", true, false)] {
+        let mut reply: Value = serde_json::from_str(include_str!(
+            "../tests/samples/route-paid-credits-v1/06-side-question.reply.json"
+        ))
+        .unwrap();
+        let result = reply["result"].as_object_mut().unwrap();
+        result.get_mut("account").unwrap()["account_id"] = json!("head-account");
+        result.get_mut("account").unwrap()["credential_id"] = json!("apikey:anthropic");
+        result.get_mut("admission").unwrap()["id"] = json!("fork-admission");
+        if !fork_mark {
+            result.remove("paid_credits");
+            result.remove("budget_hold");
+        }
+        let router = fork_routing(Ok(Ok(serde_json::to_vec(&reply).unwrap())));
+        let (root, _vault, executor, server) = fork_fixture(name, router.clone()).await;
+        let mut job = fork_job(&root, &server.url);
+        job.base
+            .config
+            .auth_selection
+            .as_mut()
+            .unwrap()
+            .account_decision
+            .as_mut()
+            .unwrap()
+            .paid_credits = head_mark.then_some(PaidCredits);
+
+        let expected = fork_mark.then_some(PaidCredits);
+        let latest = Arc::new(Mutex::new(None));
+        job.on_step = Some(Arc::new({
+            let latest = latest.clone();
+            move |spend| *latest.lock().unwrap() = Some(spend)
+        }));
+        job.on_usage = Some(Arc::new({
+            let latest = latest.clone();
+            move |_| {
+                let latest = latest.lock().unwrap();
+                let spend: &broca_module::executor::ForkStepSpend = latest.as_ref().unwrap();
+                assert_eq!(spend.paid_credits, expected);
+                assert_eq!(spend.provider_paid_credits, None);
+            }
+        }));
+        assert!(matches!(
+            executor.fork_call(job).await,
+            ForkCallOutcome::Answered { .. }
+        ));
+        assert_eq!(
+            latest.lock().unwrap().as_ref().unwrap().paid_credits,
+            expected
+        );
+        assert_fork_release(&router, 1);
+        let requests = router.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "one admission and one release");
+        assert_eq!(requests[0]["params"]["admission_id"], "fork-admission");
+        for request in requests.iter() {
+            assert!(request["params"].get("paid_credits").is_none());
+            assert!(request["params"].get("provider_paid_credits").is_none());
+        }
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn fork_static_account_skips_routing() {
     let router = fork_routing(Err("must not route".into()));
     let (root, _vault, executor, server) = fork_fixture("static", router.clone()).await;
     let mut job = fork_job(&root, &server.url);
-    job.base
+    let head_choice = job
+        .base
         .config
         .auth_selection
         .as_mut()
         .unwrap()
         .account_decision
         .as_mut()
-        .unwrap()
-        .path = "legacy_static".into();
+        .unwrap();
+    head_choice.path = "legacy_static".into();
+    head_choice.paid_credits = Some(broca_records::PaidCredits);
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let captured = steps.clone();
+    job.on_step = Some(Arc::new(move |step| captured.lock().unwrap().push(step)));
     assert!(matches!(
         executor.fork_call(job).await,
         ForkCallOutcome::Answered { .. }
     ));
     assert!(router.requests.lock().unwrap().is_empty());
     assert_eq!(server.requests.lock().unwrap().len(), 1);
+    let steps = steps.lock().unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].paid_credits, None);
 }
 
 #[tokio::test]
@@ -905,6 +979,100 @@ async fn fork_unsendable_config_is_unsupported_and_releases() {
 }
 
 struct ForkUsageErrorProvider;
+
+#[tokio::test]
+async fn fork_credit_statements_cover_only_sends_counted_in_each_report() {
+    use broca_module::executor::ForkStepSpend;
+    use broca_protocol::provider::StoppedAttemptUsage;
+    use broca_protocol::{
+        AttemptTierObservation, FinishReason, ModelAttempt, NormalizedEvent, ProviderControl, Usage,
+    };
+    use broca_records::PaidCredits;
+    use serde_json::json;
+
+    let counts = |input_tokens| Usage {
+        input_tokens,
+        ..Usage::default()
+    };
+    let finished_attempt = |ordinal, outcome, statement, input_tokens: Option<u64>| {
+        let mut attempt: ModelAttempt = serde_json::from_value(json!({
+            "attempt": ordinal, "request_body_len": 10, "request_body_sha256": "aa",
+            "response_body_len": 8, "response_body_sha256": "bb", "ts_ms": 1_000,
+            "sent_at_ms": 900, "outcome": outcome,
+        }))
+        .unwrap();
+        attempt.tier_observation = Some(Box::new(AttemptTierObservation {
+            service_tier_used: None,
+            speed_used: None,
+            provider_paid_credits: statement,
+        }));
+        attempt.stopped_usage = input_tokens.map(|input| {
+            Box::new(StoppedAttemptUsage {
+                began: true,
+                usage: counts(Some(input)),
+                estimated: Vec::new(),
+            })
+        });
+        NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })
+    };
+    let root = broca_test_support::scratch_root();
+    for (stopped_count, stopped_statement, completed_statement, expected) in [
+        (Some(3), Some(false), Some(false), Some(false)),
+        (Some(3), Some(true), Some(false), None),
+        (Some(3), None, Some(false), None),
+        (Some(3), Some(false), None, None),
+        (None, Some(true), Some(false), Some(false)),
+        (None, Some(true), None, None),
+    ] {
+        let mut job = fork_job(&root, "http://unused.invalid");
+        let provider = broca_core::provider::StubProvider::new(vec![vec![
+            finished_attempt(0, "http_error", stopped_statement, stopped_count),
+            finished_attempt(1, "complete", completed_statement, None),
+            NormalizedEvent::Control(ProviderControl::StepFinished {
+                step_id: job.base.step_id,
+                usage: Usage::default(),
+                finish_reason: FinishReason::Stop,
+                raw_finish_reason: None,
+                service_tier_used: None,
+                speed_used: None,
+                served_model: None,
+                usage_iterations: None,
+            }),
+            NormalizedEvent::Control(ProviderControl::AssistantMessage {
+                message: fork_reply_message(vec![fork_reply_text("answer")]),
+            }),
+            NormalizedEvent::Control(ProviderControl::Finished {
+                usage: counts(Some(7)),
+                finish_reason: FinishReason::Stop,
+                retries_used: 1,
+            }),
+        ]]);
+        let steps = Arc::new(Mutex::new(Vec::<ForkStepSpend>::new()));
+        job.on_step = Some(Arc::new({
+            let steps = steps.clone();
+            move |step| steps.lock().unwrap().push(step)
+        }));
+        let result = fork_step_noting(&provider, &job, None, &mut None, Some(PaidCredits)).await;
+        let ForkCallOutcome::Answered { usage, .. } = result else {
+            panic!("{result:?}")
+        };
+        let total = Some(stopped_count.unwrap_or(0) + 7);
+        assert_eq!(usage.input_tokens, total);
+        assert_eq!(provider.calls().len(), 1);
+        let steps = steps.lock().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].usage.input_tokens, stopped_count);
+        assert_eq!(
+            steps[0].provider_paid_credits,
+            stopped_count.and(stopped_statement)
+        );
+        assert_eq!(steps[1].usage.input_tokens, total);
+        assert_eq!(steps[1].provider_paid_credits, expected);
+        assert!(steps
+            .iter()
+            .all(|step| step.paid_credits == Some(PaidCredits)));
+    }
+}
 
 #[async_trait]
 impl broca_core::Provider for ForkUsageErrorProvider {
@@ -1034,6 +1202,7 @@ async fn a_fork_step_keeps_its_first_retired_attempt_and_answers_unchanged() {
         &job,
         None,
         &mut retired,
+        None,
     )
     .await;
     let attempt = retired.expect("the refused attempt is kept");
@@ -1056,6 +1225,7 @@ async fn a_fork_step_keeps_its_first_retired_attempt_and_answers_unchanged() {
         &job,
         None,
         &mut none,
+        None,
     )
     .await;
     assert!(none.is_none());

@@ -209,6 +209,7 @@ impl BudgetOwner for Tracker {
             extends_unpriced: false,
             reports_limits: true,
             approves_runs: false,
+            releases_unused: false,
             approves_at_placement: false,
         })
     }
@@ -276,13 +277,15 @@ impl BudgetOwner for Tracker {
         Some(self.answer(serde_json::to_value(request).unwrap()).await)
     }
 
-    async fn release(&self, _: &str, hold_id: String) -> bool {
-        self.released.lock().unwrap().push(hold_id);
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        if release.issuer.is_some_and(|issuer| issuer != self.module) {
+            return false;
+        }
+        self.released
+            .lock()
+            .unwrap()
+            .push(release.hold_id.to_owned());
         *self.says.lock().unwrap() != Says::NotInstalled
-    }
-
-    async fn release_at(&self, run_id: &str, hold_id: String, issuer: &str) -> bool {
-        issuer == self.module && self.release(run_id, hold_id).await
     }
 }
 

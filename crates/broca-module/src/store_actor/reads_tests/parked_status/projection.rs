@@ -42,11 +42,13 @@ fn bytes(reply: StoreReadReply) -> Vec<u8> {
             outcome,
             reason,
             cause,
-        })) => serde_json::to_vec(&broca_wire::ordered_send_ended_reply_with_cause(
+            detail,
+        })) => serde_json::to_vec(&broca_wire::ordered_send_ended_reply_with_detail(
             &submission_id,
             outcome,
             reason,
             cause,
+            detail.as_deref(),
         ))
         .unwrap(),
         StoreReadReply::SendStatus(Err(error)) | StoreReadReply::RunStatusReply(Err(error)) => {

@@ -65,6 +65,15 @@ pub(super) async fn sign_in_at_start<W: Writer, P: Provider, T: ToolPlane>(
             transport.finished(&finished);
             return Ok(finished);
         }
+        Some(crate::account_move::AtWall::SpendDeclined(declined)) => {
+            return super::close_out::end_declined_spend(
+                writer,
+                seams,
+                &admission.run_id,
+                &declined,
+            )
+            .await;
+        }
         Some(crate::account_move::AtWall::Ended(end)) => {
             let run_id = &admission.run_id;
             return end_with_error(writer, seams, run_id, RunFinishReason::Error, &end).await;

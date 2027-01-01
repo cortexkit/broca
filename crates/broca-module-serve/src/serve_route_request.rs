@@ -363,6 +363,11 @@ where
                 .await;
             }
             let mut send_params = req.params.clone();
+            if !broca_session_loop::spend_refuse::ends_at_spend_limit() {
+                if let Some(params) = send_params.as_object_mut() {
+                    params.remove(cortexkit_role_llm_runner::send::ON_SPEND_LIMIT_FIELD);
+                }
+            }
             if selected.is_some() {
                 let params = send_params
                     .as_object_mut()
@@ -697,13 +702,7 @@ where
             } else {
                 inherit_frozen
             };
-            if let Some(detail) = send_root_refusal(
-                session,
-                bind.stamped_project.as_ref(),
-                recorded_scope_folder(handler, session),
-            )
-            .await
-            {
+            if let Some(detail) = checked_send_root(handler, session, bind).await {
                 return send_error(
                     writer,
                     ver,
@@ -740,57 +739,58 @@ where
                 return send_error_body(writer, ver, channel, epoch, corr, approve_scope_error())
                     .await;
             }
-            let plan = match req.params.get("plan").filter(|plan| !plan.is_null()) {
-                None => None,
-                Some(plan) => {
-                    let scope = match &bind.scope {
-                        broca_protocol::SendScope::Stamped(stamp) => Some(&stamp.scope),
-                        _ => None,
-                    };
-                    match admit_send_plan(
-                        handler.as_ref(),
-                        session,
-                        &req.params,
-                        plan,
-                        scope,
-                        // An inherited model is known only to the session's actor, which checks
-                        // the plan's models against it; the placeholder must never be compared.
-                        if model_inherited && plan_selection.is_none() {
-                            None
-                        } else {
-                            params.model.as_ref()
-                        },
-                        |senders, owner| {
-                            if params.urgent_yield {
-                                broca_module::serve::check_urgent_yield(
-                                    owner,
-                                    bind.principal.as_ref(),
-                                    params.legacy_delivery(),
-                                    order.as_ref(),
-                                    senders,
-                                )
+            let (plan, first_plan_folder_epoch) =
+                match req.params.get("plan").filter(|plan| !plan.is_null()) {
+                    None => (None, None),
+                    Some(plan) => {
+                        let scope = match &bind.scope {
+                            broca_protocol::SendScope::Stamped(stamp) => Some(&stamp.scope),
+                            _ => None,
+                        };
+                        match admit_send_plan(
+                            handler.as_ref(),
+                            session,
+                            &req.params,
+                            plan,
+                            (scope, bind.principal.as_ref()),
+                            // An inherited model is known only to the session's actor, which checks
+                            // the plan's models against it; the placeholder must never be compared.
+                            if model_inherited && plan_selection.is_none() {
+                                None
                             } else {
-                                Ok(())
+                                params.model.as_ref()
+                            },
+                            |senders, owner| {
+                                if params.urgent_yield {
+                                    broca_module::serve::check_urgent_yield(
+                                        owner,
+                                        bind.principal.as_ref(),
+                                        params.legacy_delivery(),
+                                        order.as_ref(),
+                                        senders,
+                                    )
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )
+                        .await
+                        {
+                            Ok((plan, epoch)) => (Some(plan), epoch),
+                            Err(refusal) => {
+                                return send_error_body(
+                                    writer,
+                                    ver,
+                                    channel,
+                                    epoch,
+                                    corr,
+                                    refusal.wire_body(),
+                                )
+                                .await
                             }
-                        },
-                    )
-                    .await
-                    {
-                        Ok(plan) => Some(plan),
-                        Err(refusal) => {
-                            return send_error_body(
-                                writer,
-                                ver,
-                                channel,
-                                epoch,
-                                corr,
-                                refusal.wire_body(),
-                            )
-                            .await
                         }
                     }
-                }
-            };
+                };
             // A storage policy is decoded and checked before anything reaches the session. A send
             // carries it or the older `retention` seconds, never both.
             let retention_policy = match req
@@ -864,6 +864,7 @@ where
                 req.params.pointer("/generation/stop_sequences").is_some();
             send_req.request.principal = bind.principal.clone();
             send_req.request.scope = bind.scope.clone();
+            send_req.request.first_plan_folder_epoch = first_plan_folder_epoch;
             send_req.opening_agent_id = bind.opening_agent_id.clone();
             send_req.plan = plan;
             send_req.list_wait = list_wait;
@@ -878,6 +879,7 @@ where
             }
             let refusal_session_ref = send_req.session.session.clone();
             let refusal_send_id = send_req.send_id.clone();
+            let refuse_spend_limit = send_req.request.refuse_spend_limit;
             let (response, refusal_delivery_mode) = match selected {
                 Some(selected) => (
                     handler.send_selected(send_req, *selected).await,
@@ -976,6 +978,11 @@ where
                             upload_error_body(upload, true),
                         )
                         .await;
+                    }
+                    if let Some(body) =
+                        crate::account_routing::direct_spending_refusal(&error, refuse_spend_limit)
+                    {
+                        return send_error_body(writer, ver, channel, epoch, corr, body).await;
                     }
                     send_serve_error(writer, ver, channel, epoch, corr, &error).await
                 }
@@ -1823,7 +1830,19 @@ where
         }
         OP_ROLE_DESCRIBE => {
             trace_describe("authorized", channel, epoch, corr);
-            let describe = crate::serves::describe(handler.as_ref(), serves).await;
+            let mut describe = crate::serves::describe(handler.as_ref(), serves).await;
+            if handler.selected_turn_enabled() {
+                describe
+                    .role
+                    .capabilities
+                    .push(cortexkit_role_llm_runner::capabilities::SELECTED_TURN.into());
+            }
+            if handler.follows_folder_enabled() {
+                describe
+                    .role
+                    .capabilities
+                    .push(cortexkit_role_llm_runner::capabilities::FOLLOWS_FOLDER.into());
+            }
             trace_describe("response_ready", channel, epoch, corr);
             let sent = send_json_response(writer, ver, channel, epoch, corr, &describe).await;
             if sent.is_ok() {
@@ -1863,7 +1882,14 @@ where
                     .await;
             }
             match handler
-                .head_for(session, bind.principal.as_ref(), &bind.scope)
+                .head_for_folder(
+                    session,
+                    bind.principal.as_ref(),
+                    &bind.scope,
+                    bind.stamped_project
+                        .as_ref()
+                        .and_then(|stamp| stamp.workdir.as_deref()),
+                )
                 .await
             {
                 Ok(mut head) => {

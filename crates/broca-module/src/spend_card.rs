@@ -4,20 +4,10 @@ pub mod delivery;
 pub mod evidence;
 pub(crate) mod terminal;
 
-// Both write formats that 0.4.304 is the first public version to read: record-fields/v37 (the mark of a
-// run that goes on after a restart) and record-fields/v36 (a saved spending question).
+// Its format, record-fields/v37 (the mark of a run that goes on after a restart), was first read by
+// the public version 0.4.304.
 pub const CLOSES_ENDED_CARDS: bool = true;
-pub const WAITS_FOR_SPENDING_CHECKS: bool = true;
-
-pub fn waits_for_spending_checks() -> bool {
-    #[cfg(all(debug_assertions, feature = "test-hooks"))]
-    if std::env::var_os("BROCA_TEST_HOOKS_SPEND_WAIT_V1").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-    {
-        return true;
-    }
-    WAITS_FOR_SPENDING_CHECKS
-}
+pub use broca_session_loop::spend_refuse::{waits_for_spending_checks, WAITS_FOR_SPENDING_CHECKS};
 
 #[cfg(test)]
 mod spend_wait_switch_tests;
@@ -110,6 +100,12 @@ pub(crate) async fn before_append<B: SessionBackend>(
             Record::RunEnd(ended) => Some((index, ended)),
             _ => None,
         })?;
+    if ended.error.as_ref().is_some_and(|error| {
+        broca_protocol::SpendDeclined::detail_from_error(&error.parse()).is_some()
+    }) {
+        // A decline is already an answer to the card, not an abandoned question.
+        return None;
+    }
     for record in records[..end].iter().rev() {
         match record {
             Record::Pause(pause) if pause.run_id == ended.run_id => {

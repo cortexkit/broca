@@ -1,18 +1,17 @@
 use super::*;
 
 #[tokio::test]
-async fn refusal_order_recovery_index_keeps_each_guard_and_retires_an_ordinary_join() {
+async fn refusal_order_recovery_index_retires_readable_joins_even_with_refusal_mode() {
     let disk = DiskRig::new(false).await;
     let mut keys = Vec::new();
-    for (name, marked, selected, stored_only, deadline) in [
-        ("mode", true, false, false, false),
-        ("selection", false, true, false, false),
-        ("stored-only", true, false, true, false),
-        ("ordinary-join", false, false, false, false),
-        ("ordinary-deadline", true, false, false, true),
+    for (name, marked, stored_only, deadline) in [
+        ("mode", true, false, false),
+        ("stored-only", true, true, false),
+        ("ordinary-join", false, false, false),
+        ("ordinary-deadline", true, false, true),
     ] {
         let (_, mut actor) = Rig::new(Cipher::None).await;
-        let mut records = if !marked && !selected {
+        let mut records = if !marked {
             let id = "sub-floor";
             let mut records = queued(&mut actor, id, true, None);
             records.push(Record::Retraction(
@@ -26,20 +25,12 @@ async fn refusal_order_recovery_index_keeps_each_guard_and_retires_an_ordinary_j
         } else {
             Vec::new()
         };
-        let order =
-            (stored_only || (!marked && !selected)).then(|| json!({"modes":["tool_result"]}));
-        let mut pending = queued(&mut actor, MARKED, marked, order);
-        if selected {
-            let Record::QueuedSend(send) = &mut pending[0] else {
-                unreachable!()
-            };
-            send.delivery = Some("selected_turn".into());
-            send.replaces_send_id = Some("prior-send".into());
-            let mut request = send.request.as_ref().unwrap().parse();
-            request["service_tier_level"] = Value::Null;
-            send.request = Some(request.into());
-        }
-        records.extend(pending);
+        records.extend(queued(
+            &mut actor,
+            MARKED,
+            marked,
+            Some(json!({"modes":["tool_result"]})),
+        ));
         if deadline {
             records.extend(queued(
                 &mut actor,
@@ -65,7 +56,7 @@ async fn refusal_order_recovery_index_keeps_each_guard_and_retires_an_ordinary_j
             session.close().await.unwrap();
         }
         assert!(disk.registered(&key));
-        keys.push((key, marked || selected));
+        keys.push((key, deadline));
     }
 
     // Retirement is a decision about members of a complete index, not about a rebuild's scan.
@@ -73,17 +64,19 @@ async fn refusal_order_recovery_index_keeps_each_guard_and_retires_an_ordinary_j
     let registry = disk.registry();
     let first = sweep(&registry).await;
     assert_eq!(first.inspected, keys.len(), "{first:?}");
-    assert_eq!(first.retired, 1, "{first:?}");
-    for (key, held) in &keys {
-        assert_eq!(disk.registered(key), *held, "{}", key.session);
-        if *held {
+    assert_eq!(first.retired, 3, "{first:?}");
+    assert_eq!(first.recovered, 1, "{first:?}");
+    for (key, deadline) in &keys {
+        if *deadline {
             let actor = registry.actor_for(key).await.unwrap();
             actor_idle(&actor).await;
+        } else {
+            assert!(!disk.registered(key), "{}", key.session);
         }
     }
     assert!(registry.stop_and_seal().await);
-    for (key, held) in &keys {
-        assert_eq!(disk.registered(key), *held, "{}", key.session);
+    for (key, _) in &keys {
+        assert!(!disk.registered(key), "{}", key.session);
         let view = disk.view(key).await;
         assert_eq!(view.operations.queue.len(), 1, "{}", key.session);
         let pending = &view.operations.queue[0];
@@ -108,12 +101,9 @@ async fn refusal_order_recovery_index_keeps_each_guard_and_retires_an_ordinary_j
 
     let reboot = disk.registry();
     let second = sweep(&reboot).await;
-    assert_eq!(second.inspected, keys.len() - 1, "{second:?}");
+    assert_eq!(second.inspected, 0, "{second:?}");
     assert_eq!(second.retired, 0, "{second:?}");
     assert!(reboot.stop_and_seal().await);
-    for (key, held) in &keys {
-        assert_eq!(disk.registered(key), *held, "{}", key.session);
-    }
     assert!(disk.runner.provider.inner.calls().is_empty());
     assert!(disk.runner.rebuild_points.lock().unwrap().is_empty());
 }

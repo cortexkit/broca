@@ -131,6 +131,26 @@ async fn a_part_is_released_once_and_only_by_its_owner_after_the_session_was_lef
 }
 
 #[tokio::test]
+async fn a_marked_chat_does_not_prevent_release_of_the_part_it_names() {
+    let rig = Rig::new("part-named-by-closed-restore", Duration::from_secs(600)).await;
+    let source = rig.key("source");
+    let consumer = rig.key("consumer");
+    let part = left_chat(&rig, &source).await;
+    seed_continuing(&rig, &consumer, &part).await;
+    part_names::add(&rig.root, &addr(&source).0, &addr(&consumer).0).unwrap();
+    assert_eq!(rig.release_part(&part).await, Err("sealed_part_in_use"));
+
+    LocalBackend::new(CLASS.store_root(&rig.root))
+        .mark_restore_key_absent(&addr(&consumer))
+        .unwrap();
+    assert_eq!(rig.release_part(&part).await, Ok(true));
+    assert!(!rig.stored(&source));
+    let head =
+        broca_records::session_storage::session_storage_head(&rig.root, CLASS, &addr(&consumer).0);
+    assert!(head.is_file());
+}
+
+#[tokio::test]
 async fn a_part_stays_while_a_session_here_names_it() {
     let rig = Arc::new(Rig::new("part-named", Duration::from_secs(600)).await);
     let (first, second) = (rig.key("first"), rig.key("second"));

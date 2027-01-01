@@ -108,7 +108,8 @@ impl BudgetOwner for Tracker {
         self.note("budget.verdict", request, &verdict);
         BudgetReply::answer(verdict)
     }
-    async fn release(&self, _: &str, hold_id: String) -> bool {
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        let hold_id = release.hold_id.to_owned();
         let reply = ReleaseReply::new(true);
         self.note("budget.release", ReleaseRequest::new(hold_id), reply);
         true

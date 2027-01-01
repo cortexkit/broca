@@ -124,7 +124,7 @@ pub fn queued_send(
     Ok(QueuedSend {
         wait_for_account: None,
         replaces_send_id: None,
-        refuse_spend_limit: None,
+        refuse_spend_limit: request.refuse_spend_limit.then_some(true),
         // Filled as the record is appended, by the append that stores the media's bytes
         // (`Session::append_input_media`).
         media: Vec::new(),
@@ -259,6 +259,7 @@ fn rebuild_request(
     let mut request: SubmissionRequest =
         serde_json::from_value(Value::Object(request)).map_err(json)?;
     request.cache = cache;
+    request.refuse_spend_limit = send.refuse_spend_limit == Some(true);
     Ok(request)
 }
 

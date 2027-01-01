@@ -86,7 +86,7 @@ fn records(case: &Value, ended: bool) -> [Record; 2] {
 
 /// `reply` answers every member the contract records, and beside them only what Broca adds to
 /// each failed run's status: here, that it sent, used and retried nothing.
-fn answers(mut reply: Value, contract: &Value) {
+fn answers(mut reply: Value, contract: &Value, nothing_ran: bool) {
     let members = reply.as_object_mut().unwrap();
     if let Some(usage) = members.remove("usage") {
         assert_eq!(
@@ -100,7 +100,11 @@ fn answers(mut reply: Value, contract: &Value) {
     if let Some(steers) = members.remove("undelivered_steers") {
         assert_eq!(steers, json!([]));
     }
-    assert_eq!(&reply, contract);
+    let mut expected = contract.clone();
+    if nothing_ran {
+        expected["error"]["nothing_ran"] = json!(true);
+    }
+    assert_eq!(reply, expected);
 }
 
 async fn append(m: &Module, records: &[Record], seal: bool) {
@@ -194,7 +198,9 @@ async fn check_routing_refusal(display: Option<Value>) {
             case["send_status"]
         );
         let status = compared(&m, &run(id), "error").await;
-        assert_eq!(status["error"], case["status"]["error"]);
+        let mut projected = case["status"]["error"].clone();
+        projected["nothing_ran"] = json!(true);
+        assert_eq!(status["error"], projected);
         assert_eq!(status["awaits"], case["status"]["awaits"]);
         assert_eq!(result(&m, id).await["error"], status["error"]);
         let current = head(&m).await;
@@ -269,16 +275,26 @@ async fn refused_starts_keep_their_receipt_and_full_error_after_sealing() {
             if sealed {
                 append(&m, &[], true).await;
             }
+            let mut receipt = case["send_status"].clone();
+            if reason == "spend_limit_reached" {
+                receipt["detail"] = error["detail"].clone();
+            }
             assert_eq!(
                 compared(&m, &send(id, id, None), "not_delivered").await,
-                case["send_status"]
+                receipt
             );
             let status = compared(&m, &run(id), "error").await;
-            assert_eq!(status["error"], error);
-            assert_eq!(status["usage"]["steps"], 0);
+            let mut projected = error.clone();
+            projected["nothing_ran"] = json!(true);
+            assert_eq!(status["error"], projected);
+            // Only a spending refusal leaves the usage out; every other start that never ran names
+            // zero steps.
+            let usage = status.get("usage").map(|usage| &usage["steps"]);
+            let spending = reason == "spend_limit_reached";
+            assert_eq!(usage, (!spending).then_some(&json!(0)), "{status}");
             let result = result(&m, id).await;
             assert_eq!(result["run_id"], id);
-            assert_eq!(result["error"], error);
+            assert_eq!(result["error"], projected);
         }
     }
 }
@@ -301,8 +317,8 @@ async fn an_undelivered_send_reads_as_the_contract_records_it() {
             }
             let reply = compared(&m, &send(id, id, None), "not_delivered").await;
             assert_eq!(reply, send_status);
-            answers(compared(&m, &run(id), "error").await, &case["status"]);
-            answers(result(&m, id).await, &case["result"]);
+            answers(compared(&m, &run(id), "error").await, &case["status"], true);
+            answers(result(&m, id).await, &case["result"], true);
             let head = head(&m).await;
             // Broca's head repeats a failed run's state as its reason.
             let mut last = head["last_run_state"].clone();
@@ -311,7 +327,9 @@ async fn an_undelivered_send_reads_as_the_contract_records_it() {
                 Some(json!("error"))
             );
             assert_eq!(last, case["head"], "sealed: {sealed}");
-            assert_eq!(head["last_run_error"], case["last_run_error"]);
+            let mut summary = case["last_run_error"].clone();
+            summary["nothing_ran"] = json!(true);
+            assert_eq!(head["last_run_error"], summary);
             let lineage = lineage(&m).await;
             assert_eq!(lineage["last_run_id"], id);
             assert_eq!(lineage["state"], "error");
@@ -427,6 +445,7 @@ async fn a_refused_send_without_an_end_keeps_its_answers() {
         answers(
             status,
             &json!({"state": "error", "error": case["status"]["error"]}),
+            false,
         );
         for key in ["last_run_state", "last_run_error"] {
             assert_eq!(head(&m).await[key], before.0[key], "{key}");

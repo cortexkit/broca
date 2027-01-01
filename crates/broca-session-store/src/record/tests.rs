@@ -35,6 +35,78 @@ fn cache_write_lifetimes_roundtrip_in_step_end_record() {
 }
 
 #[test]
+fn stored_attempt_and_warm_billing_read_only_valid_credit_members() {
+    use broca_records::{PaidCreditDetails, PaidCredits};
+    use serde_json::json;
+
+    let usage = Usage {
+        input_tokens: Some(12),
+        output_tokens: Some(2),
+        ..Usage::default()
+    };
+    let mut checked = 0;
+    for mut record in client_mode_records() {
+        let billing = match &mut record {
+            Record::Attempt(attempt) => {
+                attempt.stopped_usage = Some(usage);
+                &mut attempt.billing
+            }
+            Record::Warmed(warm) => {
+                warm.usage = usage;
+                &mut warm.billing
+            }
+            _ => continue,
+        };
+        *billing = Some(json!({"admission_id": "synthetic-admission"}).into());
+        let legacy_bytes = record.encode_body();
+        let legacy = Record::decode(record.kind(), &legacy_bytes).unwrap();
+        assert_eq!(legacy.encode_body(), legacy_bytes);
+
+        for (estimate, provider, expected) in [
+            (json!(false), json!(false), (None, Some(false))),
+            (json!("true"), json!(true), (None, Some(true))),
+            (
+                json!(true),
+                json!({"invalid": true}),
+                (Some(PaidCredits), None),
+            ),
+            (json!(true), json!(null), (Some(PaidCredits), None)),
+        ] {
+            let mut record = record.clone();
+            let billing = match &mut record {
+                Record::Attempt(attempt) => &mut attempt.billing,
+                Record::Warmed(warm) => &mut warm.billing,
+                _ => unreachable!(),
+            };
+            *billing = Some(
+                json!({
+                    "admission_id": "synthetic-admission",
+                    "paid_credits": estimate,
+                    "provider_paid_credits": provider,
+                })
+                .into(),
+            );
+
+            let replayed = Record::decode(record.kind(), &record.encode_body()).unwrap();
+            let (billing, replayed_usage) = match &replayed {
+                Record::Attempt(attempt) => (&attempt.billing, attempt.stopped_usage),
+                Record::Warmed(warm) => (&warm.billing, Some(warm.usage)),
+                _ => unreachable!(),
+            };
+            assert_eq!(replayed_usage, Some(usage));
+            let read = PaidCreditDetails::from_billing(billing.as_ref());
+            assert_eq!((read.paid_credits, read.provider_paid_credits), expected);
+            assert_eq!(
+                billing.as_ref().unwrap().parse()["admission_id"],
+                "synthetic-admission"
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
+}
+
+#[test]
 fn stopped_step_usage_round_trips_and_an_older_decoder_refuses_it() {
     crate::message! {
         @fixture

@@ -20,8 +20,6 @@ const BATCH: &str = "original-b1";
 enum Cut {
     Unpaused,
     Paused(PauseReason),
-    NaturalEnd,
-    UnresolvedCall,
     HeldCall,
     Submit,
 }
@@ -135,7 +133,7 @@ pub(super) fn open_call(held: bool) -> Vec<Record> {
     records
 }
 
-pub(super) fn refusal() -> Record {
+pub(in crate::store_actor::inert_guard) fn refusal() -> Record {
     Record::Attempt(Box::new(Attempt {
         run_id: RUN.into(),
         step_id: 1,
@@ -177,6 +175,15 @@ pub(super) fn refusal() -> Record {
     }))
 }
 
+pub(in crate::store_actor::inert_guard) fn paid_start(start: &mut RunStart) {
+    start.refuse_spend_limit = None;
+    start.auth_selection = Some(json!({
+        "credential_id": "key", "resolved_credential_id": "key", "auth_method": "apikey",
+        "account_decision": {"path": "routed", "admission_id": "admission", "decision_id": "decision",
+            "conversation_key": "conversation", "routed_ref": "route"}
+    }));
+}
+
 async fn fixture(cut: Cut) -> (Rig, Actor) {
     fixture_with_cipher(cut, Cipher::None).await
 }
@@ -185,14 +192,11 @@ async fn fixture_with_cipher(cut: Cut, cipher: Cipher) -> (Rig, Actor) {
     use broca_protocol::structured_output::{self, FrozenStructuredOutput};
     let (rig, mut actor, mut start) = ordinary_start(cipher).await;
     let spend = matches!(cut, Cut::Paused(PauseReason::SpendLimit));
+    let paid = spend || matches!(cut, Cut::Unpaused | Cut::Paused(PauseReason::Restart));
     let quota = matches!(cut, Cut::Paused(PauseReason::AccountLimit));
-    start.refuse_spend_limit = (!spend).then_some(true);
-    if spend {
-        start.auth_selection = Some(json!({
-            "credential_id": "key", "resolved_credential_id": "key", "auth_method": "apikey",
-            "account_decision": {"path": "routed", "admission_id": "admission", "decision_id": "decision",
-                "conversation_key": "conversation", "routed_ref": "route"}
-        }));
+    start.refuse_spend_limit = (!paid).then_some(true);
+    if paid {
+        paid_start(&mut start);
     }
     let submit = matches!(cut, Cut::Submit).then(|| {
         let config = json!({"structured_output": {
@@ -208,15 +212,15 @@ async fn fixture_with_cipher(cut: Cut, cipher: Cipher) -> (Rig, Actor) {
         FrozenStructuredOutput::from_frozen_render_config(Some(&config)).unwrap()
     });
     append(&mut actor, &[Record::RunStart(start)]).await;
-    if spend || quota {
+    if paid || quota {
         append(&mut actor, &[step_start()]).await;
     }
     let attempt_seq = actor.session.next_seq();
     let records = match cut {
-        Cut::Unpaused => vec![step_start()],
+        Cut::Unpaused => vec![refusal()],
         Cut::Paused(reason) => {
             let mut records = Vec::new();
-            if spend {
+            if paid {
                 records.push(refusal());
             } else if quota {
                 let Record::Attempt(mut attempt) = refusal() else {
@@ -274,8 +278,7 @@ async fn fixture_with_cipher(cut: Cut, cipher: Cipher) -> (Rig, Actor) {
             }));
             records
         }
-        Cut::NaturalEnd => vec![step_start(), step_end(0)],
-        Cut::UnresolvedCall | Cut::HeldCall => {
+        Cut::HeldCall => {
             let mut records = vec![step_start(), tool_turn("read"), step_end(1)];
             records.extend(open_call(matches!(cut, Cut::HeldCall)));
             records
@@ -301,13 +304,8 @@ async fn fixture_with_cipher(cut: Cut, cipher: Cipher) -> (Rig, Actor) {
     let run = actor.unfinished_run().unwrap();
     assert!(run.is_marked());
     match cut {
-        Cut::UnresolvedCall => assert!(matches!(run.resolution(), Resolution::Interrupted(_))),
         Cut::HeldCall => assert!(
             matches!(run.resolution(), Resolution::ProviderHeld(calls) if !calls.is_empty())
-        ),
-        Cut::NaturalEnd => assert_eq!(
-            run.resolution(),
-            Resolution::Idle(RunFinishReason::Completed)
         ),
         Cut::Submit => assert_eq!(run.resolution(), Resolution::Resume),
         _ => {}
@@ -354,22 +352,23 @@ async fn assert_cold_cancel(actor: &Actor) {
 }
 
 async fn assert_only_cancelled(actor: &mut Actor, before: u64) {
-    actor.run_to_end().await;
-    let run = actor.session.operations().run.as_ref().unwrap();
-    assert_eq!(run.run_id, RUN);
-    assert_eq!(run.finished, Some(RunFinishReason::Cancelled), "{run:?}");
+    if actor.unfinished_run().is_some_and(|run| run.run_id == RUN) {
+        actor.run_current_to_end().await;
+    }
     let records = actor.session.open_log_records().await.unwrap();
-    assert_eq!(
-        records
-            .iter()
-            .filter(|(_, record)| matches!(record,
-                Record::RunEnd(end) if end.run_id == RUN && end.reason == RunFinishReason::Cancelled
-            ))
-            .count(),
-        1
-    );
+    let ends: Vec<_> = records
+        .iter()
+        .filter_map(|(seq, record)| match record {
+            Record::RunEnd(end) if end.run_id == RUN => Some((*seq, end.reason)),
+            _ => None,
+        })
+        .collect();
+    let [(end_seq, reason)] = ends.as_slice() else {
+        panic!("expected one ending: {ends:?}")
+    };
+    assert_eq!(*reason, RunFinishReason::Cancelled);
     for (seq, record) in records {
-        if seq >= before {
+        if (before..=*end_seq).contains(&seq) {
             assert!(
                 matches!(
                     record,
@@ -403,10 +402,6 @@ async fn ending(cut: Cut, cause: Cause) {
     // The provider now reports a different renderer configuration. It is not consulted to close
     // the marked run. Load the override before starting the existing resume executor.
     *rig.executor.next_render_config.lock().unwrap() = Some(json!({"provider":"changed"}));
-    if matches!(cause, Cause::Interrupt { .. }) {
-        let marked = interrupts::interrupt(&mut actor, "marked", true);
-        append(&mut actor, &[marked]).await;
-    }
     match cause {
         Cause::Stop(at) => assert!(matches!(stop(&mut actor, at).await, CancelOutcome::Ack)),
         Cause::SavedCancel(at) => {
@@ -437,25 +432,21 @@ async fn ending(cut: Cut, cause: Cause) {
     }
     assert_only_cancelled(&mut actor, before).await;
     assert_eq!(rig.calls(), 0);
-    let mut actor = rig.reopen(actor).await;
-    actor.recover().await;
-    assert_only_cancelled(&mut actor, before).await;
-    assert!(matches!(
-        stop(&mut actor, RunCancelAt::Now).await,
-        CancelOutcome::NotActive
-    ));
     if matches!(cause, Cause::Interrupt { .. }) {
-        assert_eq!(queue_ids(&actor), [MARKED, "sub-ordinary"]);
-        assert_eq!(
-            actor.retract(SubmissionId(MARKED.into())).await,
-            RetractOutcome::Retracted
-        );
         actor.run_to_end().await;
         assert_eq!(rig.calls(), 1);
         let run = actor.session.operations().run.as_ref().unwrap();
         assert_eq!(run.run_id, "ordinary");
         assert_eq!(run.finished, Some(RunFinishReason::Completed));
     }
+    let mut actor = rig.reopen(actor).await;
+    let before = actor.session.next_seq();
+    actor.recover().await;
+    assert_eq!(actor.session.next_seq(), before);
+    assert!(matches!(
+        stop(&mut actor, RunCancelAt::Now).await,
+        CancelOutcome::NotActive
+    ));
     actor.session.close().await.unwrap();
 }
 
@@ -464,11 +455,7 @@ async fn marked_ending_all_causes_take_the_cancelled_close_out() {
     for cut in [
         Cut::Unpaused,
         Cut::Paused(PauseReason::Restart),
-        Cut::Paused(PauseReason::AccountLimit),
-        Cut::Paused(PauseReason::AuthRequired),
         Cut::Paused(PauseReason::SpendLimit),
-        Cut::NaturalEnd,
-        Cut::UnresolvedCall,
     ] {
         for cause in [
             Cause::Stop(RunCancelAt::Now),
@@ -487,15 +474,22 @@ async fn marked_ending_all_causes_take_the_cancelled_close_out() {
 }
 
 #[tokio::test]
-async fn marked_ending_an_interrupt_never_completes_a_recorded_submit() {
-    for reopen in [false, true] {
-        broca_test_support::wait_for(
-            "the recorded submit to close without completing",
-            ending(Cut::Submit, Cause::Interrupt { reopen }),
-            || format!("reopen: {reopen}"),
-        )
-        .await;
-    }
+async fn marked_ending_a_recorded_cancel_does_not_complete_a_recorded_submit() {
+    let (rig, mut actor) = fixture(Cut::Submit).await;
+    append(
+        &mut actor,
+        &[Record::CancelRequest(CancelRequest {
+            run_id: RUN.into(),
+            at: CancelPoint::Now,
+            reason: None,
+        })],
+    )
+    .await;
+    let mut actor = rig.reopen(actor).await;
+    actor.recover().await;
+    interrupts::finish(&mut actor, RUN, RunFinishReason::Cancelled).await;
+    assert_eq!(rig.calls(), 0);
+    actor.session.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -559,25 +553,18 @@ async fn marked_ending_only_stop_can_end_a_provider_held_call() {
         );
         assert!(actor.run.is_none());
         let mut actor = rig.reopen(actor).await;
-        let before = actor.session.next_seq();
         actor.recover().await;
         assert!(actor.run.is_none());
-        assert_eq!(actor.session.next_seq(), before);
         assert!(matches!(
             stop(&mut actor, RunCancelAt::Now).await,
             CancelOutcome::Ack
         ));
-        assert_only_cancelled(&mut actor, before).await;
-        assert!(actor
-            .session
-            .operations()
-            .run
-            .as_ref()
-            .unwrap()
-            .open_batch
-            .is_none());
-        assert_eq!(queue_ids(&actor), [MARKED, "sub-ordinary"]);
-        assert_eq!(rig.calls(), 0);
+        let records = interrupts::finish(&mut actor, RUN, RunFinishReason::Cancelled).await;
+        assert!(records.iter().any(
+            |(_, record)| matches!(record, Record::BatchEnd(batch) if batch.batch_id == BATCH)
+        ));
+        assert!(queue_ids(&actor).is_empty());
+        assert_eq!(rig.calls(), 2);
         actor.session.close().await.unwrap();
     })
     .await
@@ -652,33 +639,34 @@ async fn ending_under_freeze(
         before
     };
     assert_only_cancelled(&mut actor, before).await;
-    assert_eq!(queue_ids(&actor), [MARKED, "sub-ordinary"]);
+    actor.run_to_end().await;
+    assert!(queue_ids(&actor).is_empty());
+    assert_eq!(rig.calls(), 2);
     let mut actor = rig.reopen(actor).await;
     let reopened = actor.session.next_seq();
     actor.recover().await;
     assert_eq!(actor.session.next_seq(), reopened);
-    assert_eq!(rig.calls(), 0);
+    assert_eq!(rig.calls(), 2);
     actor.session.close().await.unwrap();
 }
 
 async fn paused_endings_at(interrupt_timing: InterruptTiming) {
-    for reason in [PauseReason::AuthRequired, PauseReason::SpendLimit] {
-        for cipher in CIPHERS {
-            for checkpoint in [false, true] {
-                for reopen_after_thaw in [None, Some(false), Some(true)] {
-                    tokio::time::timeout(
-                        EVENT_HANG_GUARD,
-                        ending_under_freeze(
-                            Cut::Paused(reason),
-                            cipher,
-                            checkpoint,
-                            reopen_after_thaw,
-                            interrupt_timing,
-                        ),
-                    )
-                    .await
-                    .expect("freeze leaves the marked run parked only until Stop or thaw");
-                }
+    let reason = PauseReason::SpendLimit;
+    for cipher in CIPHERS {
+        for checkpoint in [false, true] {
+            for reopen_after_thaw in [None, Some(false), Some(true)] {
+                tokio::time::timeout(
+                    EVENT_HANG_GUARD,
+                    ending_under_freeze(
+                        Cut::Paused(reason),
+                        cipher,
+                        checkpoint,
+                        reopen_after_thaw,
+                        interrupt_timing,
+                    ),
+                )
+                .await
+                .expect("freeze leaves the marked run parked only until Stop or thaw");
             }
         }
     }

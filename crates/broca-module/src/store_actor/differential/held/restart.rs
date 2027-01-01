@@ -353,6 +353,7 @@ async fn assert_recovered_model_decision(model_decision: Option<&str>) {
                         "path": "routed", "admission_id": "r1", "decision_id": "later-account-decision"
                     }
                 }),
+                replaces: None,
             }),
             Record::Pause(Pause {
                 run_id: "r1".into(),

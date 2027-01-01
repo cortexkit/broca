@@ -17,6 +17,7 @@ pub(crate) const NEXT_VIEW_REASON: &str = "next_view";
 /// was answered with, which an identical repeat is answered with again.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Accepted {
+    pub generation: u64,
     pub plan_identity: String,
     pub policy: String,
     /// The providers it asked to read afresh, empty when it named none.
@@ -122,7 +123,11 @@ pub(crate) fn refresh_order_with_choice(
     fn named(list: &[String]) -> Option<&[String]> {
         (!list.is_empty()).then_some(list)
     }
-    let earlier = facts.accepted.as_ref().map(|accepted| {
+    let accepted = facts
+        .accepted
+        .as_ref()
+        .filter(|accepted| accepted.generation == generation);
+    let earlier = accepted.map(|accepted| {
         (
             accepted.plan_identity.as_str(),
             accepted.policy.as_str(),
@@ -143,10 +148,7 @@ pub(crate) fn refresh_order_with_choice(
         earlier,
     ) {
         RefreshOrder::Repeat => {
-            let accepted = facts
-                .accepted
-                .as_ref()
-                .expect("a repeat names an accepted refresh");
+            let accepted = accepted.expect("a repeat names an accepted refresh");
             // An identical repeat carries the same note too (llm-runner `plan_notes`); another
             // body under an accepted generation is stale, as any other change would be. A
             // `notes_until_rebuild` refresh recorded with no note didn't change the system text,
@@ -705,6 +707,7 @@ mod tests {
             accepted_generation: 2,
             current_manifest: Some(Arc::new(manifest("old", &["a"], "text"))),
             accepted: Some(Accepted {
+                generation: 2,
                 plan_identity: "plan-2".into(),
                 policy: "immediately".into(),
                 refetch: Vec::new(),
@@ -827,22 +830,37 @@ mod tests {
     #[test]
     fn a_refresh_is_a_repeat_new_or_stale_by_what_was_accepted() {
         let facts = facts();
+        let fresh = ChangeFacts {
+            accepted: None,
+            ..facts.clone()
+        };
         assert_eq!(
             refresh_order(&facts, 2, "plan-2", "immediately", &[], None),
             Ok(Some((true, true)))
         );
         assert_eq!(
-            refresh_order(&facts, 3, "plan-3", "immediately", &[], None),
+            refresh_order(&fresh, 3, "plan-3", "immediately", &[], None),
             Ok(None)
         );
         assert_eq!(
             refresh_order(&facts, 2, "plan-other", "immediately", &[], None),
             Err(SessionChangeError::GenerationStale { accepted: 2 })
         );
-        let mut older = facts;
-        older.accepted = None;
         assert_eq!(
-            refresh_order(&older, 1, "plan-1", "immediately", &[], None),
+            refresh_order(&fresh, 1, "plan-1", "immediately", &[], None),
+            Err(SessionChangeError::GenerationStale { accepted: 2 })
+        );
+    }
+
+    #[test]
+    fn a_refresh_does_not_repeat_an_acceptance_for_another_generation() {
+        let facts = facts();
+        assert_eq!(
+            refresh_order(&facts, 3, "plan-2", "immediately", &[], None),
+            Ok(None)
+        );
+        assert_eq!(
+            refresh_order(&facts, 1, "plan-2", "immediately", &[], None),
             Err(SessionChangeError::GenerationStale { accepted: 2 })
         );
     }
@@ -877,15 +895,23 @@ mod tests {
                 "{other:?}"
             );
         }
+        let fresh = ChangeFacts {
+            accepted: None,
+            ..facts
+        };
         assert_eq!(
-            refresh_order(&facts, 3, "plan-2", "immediately", &list(&["aft"]), None),
+            refresh_order(&fresh, 3, "plan-2", "immediately", &list(&["aft"]), None),
             Ok(None)
         );
     }
 
     #[test]
     fn a_new_refresh_applies_from_the_next_run_when_immediate_or_flushed() {
-        let mut facts = facts();
+        let previous = facts();
+        let mut facts = ChangeFacts {
+            accepted: None,
+            ..previous.clone()
+        };
         let next = manifest("plan-3", &["a"], "text");
         assert_eq!(
             accept_refresh(&facts, 3, "on_prefix_rebuild", &next, &[], None, false),
@@ -904,7 +930,7 @@ mod tests {
         );
         assert_eq!(
             accept_refresh(
-                &facts,
+                &previous,
                 2,
                 "immediately",
                 &manifest("plan-2", &[], ""),
@@ -921,7 +947,10 @@ mod tests {
 
     #[test]
     fn a_refresh_changing_the_compaction_item_or_an_unsupported_rung_is_refused() {
-        let facts = facts();
+        let facts = ChangeFacts {
+            accepted: None,
+            ..facts()
+        };
         let mut compacting = manifest("plan-3", &["a"], "text");
         compacting.plan = broca_records::record::OpaqueJson::from_json_text(
             r#"{"compaction_item":{"provider":"p"}}"#,

@@ -250,7 +250,8 @@ impl BudgetOwner for Owner {
         })
     }
 
-    async fn release(&self, _: &str, hold_id: String) -> bool {
+    async fn release(&self, release: broca_session_loop::spend_limit::HoldRelease<'_>) -> bool {
+        let hold_id = release.hold_id.to_owned();
         self.released.lock().unwrap().push(hold_id);
         true
     }
@@ -815,11 +816,9 @@ async fn an_approved_saved_admission_steps_down_with_tighter_bounds_before_its_f
     let (pause_seq, pause) = rig.latest_pause().await;
     let evidence = Record::Pause(pause).encode_body();
 
-    rig.routing.answer(approved(
-        OPENAI_ALIAS_KEY,
-        "standard",
-        Some(limits(64, 50_000)),
-    ));
+    let mut approval = approval(OPENAI_ALIAS_KEY, "standard", Some(limits(64, 50_000)));
+    approval["paid_credits"] = json!(true);
+    rig.routing.answer(reply(approval));
     let end = rig.recheck(None).await;
     assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
 
@@ -864,6 +863,7 @@ async fn an_approved_saved_admission_steps_down_with_tighter_bounds_before_its_f
     assert_eq!(decision["decision_id"], "approved-decision");
     assert_eq!(decision["conversation_key"], SAVED_KEY);
     assert_eq!(decision["conversation_key_source"], "caller");
+    assert_eq!(decision["paid_credits"], true);
 
     // The durable config a reload reads is the one the request used.
     let config = rig.run_config().await;
@@ -888,6 +888,7 @@ async fn an_approved_saved_admission_steps_down_with_tighter_bounds_before_its_f
             .starts_with("POST /v1/chat/completions "));
         let sent = body(&requests[0]);
         assert_eq!(sent["model"], MODEL);
+        assert!(sent.get("paid_credits").is_none());
         assert_eq!(sent["service_tier"], "default");
         assert_eq!(max_tokens(&sent), Some(64));
         requests[0].body.len() as u64
@@ -1281,7 +1282,8 @@ async fn reapproval_on_the_same_account_preserves_the_moved_runs_limits() {
     let config = rig.run_config().await;
     assert_eq!(config.frozen_render_config["max_output_tokens"], 100);
     rig.session.append(&[Record::AuthRefrozen(broca_session_store::record::AuthRefrozen{
-        run_id:RUN.into(),ts_ms:Some(NOW),auth_selection:json!({"credential_id":OPENAI_ALIAS_KEY,"resolved_credential_id":OPENAI_ALIAS_KEY,"account_ref":OPENAI_ALIAS_KEY,"auth_method":"apikey"})
+        run_id:RUN.into(),ts_ms:Some(NOW),auth_selection:json!({"credential_id":OPENAI_ALIAS_KEY,"resolved_credential_id":OPENAI_ALIAS_KEY,"account_ref":OPENAI_ALIAS_KEY,"auth_method":"apikey"}),
+        replaces: None,
     })],true).await.unwrap();
     rig.save_admission(false, |_| {}).await;
     rig.routing.answer(approved(

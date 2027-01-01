@@ -303,6 +303,14 @@ impl<B: SessionBackend> Session<B> {
         self.fence_routing_admission_records(routing_evidence)
             .await?;
         self.fence_step_spend_questions(step_spend).await?;
+        if carry
+            .records
+            .iter()
+            .any(super::store_features::record_has_key_search)
+        {
+            self.require_record_feature(broca_records::floor::KEY_SEARCH_FEATURE)
+                .await?;
+        }
         if model_choice {
             self.require_record_feature(broca_records::floor::MODEL_CHOICE_FEATURE)
                 .await?;

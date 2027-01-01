@@ -1,4 +1,5 @@
 use super::*;
+use broca_session_store::record::SpendLimitDisposition;
 
 pub(super) struct Fallback<'a> {
     pub step: u64,
@@ -203,17 +204,18 @@ fn pause(held: &mut HeldRequest, opening_id: Option<&str>, verdict: Verdict) -> 
     let Some(detail) = detail(verdict) else {
         return Authorization::Unavailable;
     };
-    let request_id = if let Some(id) = opening_id {
-        // The opener's answer does not resolve an already submitted extension.
-        id.to_owned()
-    } else {
-        held.quote.request.request_id.clone()
-    };
-    Authorization::Paused(Box::new(SpendLimitPause {
-        detail,
-        request_id,
-        question: SpendLimitQuestion::BudgetOwner,
-    }))
+    match SpendLimitDisposition::from_answer(detail, || {
+        let request_id = if let Some(id) = opening_id {
+            // The opener's answer does not resolve an already submitted extension.
+            id.to_owned()
+        } else {
+            held.quote.request.request_id.clone()
+        };
+        (request_id, SpendLimitQuestion::BudgetOwner)
+    }) {
+        SpendLimitDisposition::Pause(pause) => Authorization::Paused(pause),
+        SpendLimitDisposition::End(declined) => Authorization::Declined(declined),
+    }
 }
 
 fn unanswered(reply: BudgetReply) -> Authorization {

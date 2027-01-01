@@ -103,11 +103,11 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "broca-memory-relief"
-version = "0.4.305"
+version = "0.4.306"
 
 [[package]]
 name = "broca-owner-only"
-version = "0.4.305"
+version = "0.4.306"
 dependencies = [
  "subc-os",
  "windows-sys 0.61.2",
@@ -115,14 +115,14 @@ dependencies = [
 
 [[package]]
 name = "broca-protocol"
-version = "0.4.305"
+version = "0.4.306"
 dependencies = [
  "cortexkit-anthropic-policy",
  "cortexkit-bus-naming",
  "cortexkit-compaction-view",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.126",
+ "cortexkit-role-llm-runner 0.10.127",
  "cortexkit-role-llm-runner 0.7.48",
  "jiff",
  "jsonschema",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "broca-records"
-version = "0.4.305"
+version = "0.4.306"
 dependencies = [
  "broca-owner-only",
  "broca-protocol",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "broca-session-store"
-version = "0.4.305"
+version = "0.4.306"
 dependencies = [
  "broca-memory-relief",
  "broca-owner-only",
@@ -153,6 +153,7 @@ dependencies = [
  "broca-records",
  "chacha20",
  "chacha20poly1305",
+ "cortexkit-role-routing",
  "crc32c",
  "getrandom 0.2.17",
  "ring",
@@ -308,7 +309,7 @@ version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "148000374b6a9f0b2e13e881565db0f6ddef714abb049ef17cd7dabb0f17972d"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.126",
+ "cortexkit-role-llm-runner 0.10.127",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -331,9 +332,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.126"
+version = "0.10.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b51da99531bb692b78672fdddc187c8b3fe2b8b4bb1d489f1e3904a3266f68"
+checksum = "6d3157ef0361e7b19a81f233eca12e4f720c4898158eb7e749d5bbb83561912f"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
@@ -344,6 +345,32 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "cortexkit-role-media"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0c172e257cf34d98e71aa7f7a3bd66dab71fd96ffa31897f9555f6df8b132f0"
+dependencies = [
+ "base64 0.22.1",
+ "cortexkit-role-budget",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
+name = "cortexkit-role-routing"
+version = "0.10.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccb70e22df71a365a00094385e2acf85e793db25cea4073d6fc29b5e885a4d1d"
+dependencies = [
+ "cortexkit-role-budget",
+ "cortexkit-role-media",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -29,6 +29,26 @@ pub(super) async fn pause_before_batch<W: Writer, P, T>(
     .await
 }
 
+/// The in-memory run remembers both the final answer and the stop, but not which came first.
+/// If the last answered step's records show no earlier stop, preserve the answer as a live run would.
+pub(super) async fn stop_preceded_last_answer<W: Writer>(writer: &W, run_id: &str) -> bool {
+    let Ok(records) = writer.newest_answered_step().await else {
+        return false;
+    };
+    let Some(answer) = records.iter().rposition(|(_, record)| {
+        matches!(record,
+            Record::StepEnd(step) if step.run_id == run_id && step.stopped != Some(true)
+        )
+    }) else {
+        return false;
+    };
+    records[..answer].iter().any(|(_, record)| {
+        matches!(record,
+            Record::CancelRequest(stop) if stop.run_id == run_id && stop.at == CancelPoint::Now
+        )
+    })
+}
+
 /// The stop condition that the run's last step met, when that step asked for calls: the run ends
 /// there, and none of the calls is sent. The live loop ends it right after the answer
 /// ([`hard_stop`]), so a run that a crash stopped in between ends the same way rather than asking
@@ -400,7 +420,22 @@ pub(crate) async fn append_end<W: Writer>(
         .append_with(
             &mut |_, operations, first_seq| {
                 let mut batch = records.take().expect("one batch");
-                let end = batch.pop().expect("the batch ends with the run's end");
+                let mut end = batch.pop().expect("the batch ends with the run's end");
+                // A Stop can reach the journal before the writer sees its cancellation token.
+                if let Record::RunEnd(end) = &mut end {
+                    if operations
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.run_id == end.run_id && run.cancel.is_some())
+                        && end.error.as_ref().is_some_and(|error| {
+                            broca_protocol::SpendDeclined::detail_from_error(&error.parse())
+                                .is_some()
+                        })
+                    {
+                        end.reason = RunFinishReason::Cancelled;
+                        end.error = None;
+                    }
+                }
                 batch.extend(placed_copies(operations, &run_id));
                 batch.push(end);
                 name_resumed_from(&mut batch, operations, first_seq, marks_spend_resumes);

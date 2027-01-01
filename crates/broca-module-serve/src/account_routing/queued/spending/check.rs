@@ -122,7 +122,7 @@ impl SpendingRefusal {
             || pause.spend_limit.as_deref().is_none_or(|spend| {
                 spend.question != SpendLimitQuestion::RoutingAdmission
                     || spend.request_id != id
-                    || spend.detail != stored_spend_limit_detail(self.detail.clone())
+                    || spend.detail != stored_spend_limit_detail(self.pause.detail.clone())
             })
         {
             return false;

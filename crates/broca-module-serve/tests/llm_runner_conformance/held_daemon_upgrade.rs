@@ -37,10 +37,36 @@ pub(crate) struct DaemonUpgradeRig {
     pub(crate) executable: PathBuf,
     port: u16,
     delay_resume_hello: bool,
+    freeze: bool,
     printed_failure: AtomicBool,
 }
 
 impl DaemonUpgradeRig {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn check_local_socket(&self, connection: &Path) -> Result<(), HarnessError> {
+        use std::os::unix::fs::FileTypeExt;
+        use subc_transport::connection_file::{read_for_client_with_local_endpoint, LocalEndpoint};
+
+        let endpoint = read_for_client_with_local_endpoint(connection)
+            .map_err(|error| {
+                HarnessError::new(format!(
+                    "Reading the upgrade fixture connection file failed: {error}"
+                ))
+            })?
+            .local_endpoint;
+        if matches!(endpoint, Some(LocalEndpoint::Unix { path }) if std::fs::metadata(&path).is_ok_and(|entry| entry.file_type().is_socket()))
+        {
+            Ok(())
+        } else {
+            Err(HarnessError::new(
+                "The upgrade fixture daemon did not open a local Unix socket.",
+            ))
+        }
+    }
+
     fn new(case: char, delay_resume_hello: bool) -> Option<Self> {
         if !rig_ready() {
             return None;
@@ -60,6 +86,20 @@ impl DaemonUpgradeRig {
             !delay_resume_hello || cfg!(feature = "test-hooks"),
             "the missed-resume native case requires broca-module-serve --features test-hooks"
         );
+        Some(Self::from_binary(
+            case,
+            &binary,
+            delay_resume_hello,
+            !delay_resume_hello,
+        ))
+    }
+
+    pub(crate) fn from_binary(
+        case: char,
+        binary: &Path,
+        delay_resume_hello: bool,
+        freeze: bool,
+    ) -> Self {
         let root = short_socket_root(case);
         let run = root.join("data-home/cortexkit/run");
         std::fs::create_dir_all(&run).unwrap();
@@ -72,13 +112,14 @@ impl DaemonUpgradeRig {
             .local_addr()
             .unwrap()
             .port();
-        Some(Self {
+        Self {
             root,
             executable,
             port,
             delay_resume_hello,
+            freeze,
             printed_failure: AtomicBool::new(false),
-        })
+        }
     }
 
     pub(crate) fn configure(&self, command: &mut tokio::process::Command, connection: &Path) {
@@ -92,9 +133,37 @@ impl DaemonUpgradeRig {
             .env("SUBC_TEST_OPERATOR_SCRIPT", self.root.join("approve"))
             .env_remove("SUBC_TEST_RESUME_PAUSE_MODULE")
             .env_remove("SUBC_TEST_UPGRADE_FREEZE_GATE");
-        if !self.delay_resume_hello {
+        if self.freeze {
             command.env("SUBC_TEST_UPGRADE_FREEZE_GATE", self.root.join("freeze"));
         }
+    }
+
+    pub(crate) async fn unfrozen_upgrade(&self, live: &Live) -> Result<Value, HarnessError> {
+        let checksum = self.stage();
+        let (kind, receipt) = tokio::time::timeout(
+            WAIT_FOR_EXEC,
+            control(
+                &live.connection_file,
+                self.port,
+                json!({"op":"daemon.upgrade_in_place", "executable_sha256":checksum}),
+            ),
+        )
+        .await
+        .map_err(|error| {
+            HarnessError::new(format!("waiting for daemon.upgrade_in_place: {error}"))
+        })?
+        .map_err(|error| HarnessError::new(format!("sending daemon.upgrade_in_place: {error}")))?;
+        if kind != FrameType::Response
+            || !receipt["carried"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&json!("broca")))
+        {
+            return Err(HarnessError::new(format!(
+                "daemon.upgrade_in_place returned {kind:?}: {receipt}"
+            )));
+        }
+        self.resumed(live).await;
+        Ok(receipt)
     }
 
     pub(crate) fn configure_broca(&self, env: &mut Value) {
@@ -161,7 +230,7 @@ impl DaemonUpgradeRig {
         .expect("daemon did not report Broca resumed");
     }
 
-    async fn rebind_owner(&self, live: &Live, previous_nonce: &str, receipt: &Value) {
+    pub(crate) async fn rebind_owner(&self, live: &Live, previous_nonce: &str, receipt: &Value) {
         // The stand-in is cold-started after exec, so a live owner on the replacement
         // daemon is a new registration, not a carried one.
         assert!(
@@ -203,6 +272,28 @@ impl DaemonUpgradeRig {
         let mut connections = live.connections.lock().await;
         connections.clear();
         connections.insert(format!("reserved:{OWNER_MODULE}"), Arc::new(connection));
+    }
+
+    pub(crate) async fn owner_enabled(
+        &self,
+        live: &Live,
+        module: &str,
+        enabled: bool,
+    ) -> Result<(), HarnessError> {
+        let body = if enabled {
+            json!({"op":"supervisor.set_enabled","module_id":module,"enabled":true})
+        } else {
+            json!({"op":"supervisor.stop_for_update","module_id":module})
+        };
+        let (kind, reply) = control(&live.connection_file, self.port, body.clone())
+            .await
+            .map_err(|error| HarnessError::new(format!("{body}: {error}")))?;
+        if kind != FrameType::Response || reply["applied"] != true {
+            return Err(HarnessError::new(format!(
+                "{body} returned {kind:?}: {reply}"
+            )));
+        }
+        Ok(())
     }
 
     fn print_failure(&self) {

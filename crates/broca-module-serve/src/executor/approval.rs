@@ -1,17 +1,17 @@
 use broca_core::{AllowAll, ApprovalPolicy};
 
 pub(super) fn policy() -> &'static dyn ApprovalPolicy {
-    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+    #[cfg(all(debug_assertions, feature = "test-clock"))]
     if std::env::var_os("BROCA_TEST_ANSWER_CHECK_CUTS").is_some() {
         return &ScriptedDenial;
     }
     &AllowAll
 }
 
-#[cfg(all(debug_assertions, feature = "test-answer-check"))]
+#[cfg(all(debug_assertions, feature = "test-clock"))]
 struct ScriptedDenial;
 
-#[cfg(all(debug_assertions, feature = "test-answer-check"))]
+#[cfg(all(debug_assertions, feature = "test-clock"))]
 #[async_trait::async_trait]
 impl ApprovalPolicy for ScriptedDenial {
     async fn decide(&self, call: &broca_protocol::ToolCall) -> broca_protocol::ApprovalResponse {

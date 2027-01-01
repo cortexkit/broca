@@ -46,6 +46,7 @@ async fn delayed_grant(step: BudgetSocketStep, unpriced: bool, known: bool, stop
     let waiting = tokio::spawn(async move {
         let guard = RecheckGuard {
             confirm_removal: false,
+            dispatch: broca_session_loop::spend_limit::ModelDispatch::Unknown,
             cancel: &observed,
             known_hold: known.then_some(HOLD),
         };
@@ -158,6 +159,7 @@ async fn exact_spend_late_extension_keeps_only_the_hold_the_run_already_knows() 
                         cancel: &observed,
                         known_hold: Some(HOLD),
                         confirm_removal: true,
+                        dispatch: broca_session_loop::spend_limit::ModelDispatch::Unknown,
                     },
                     Instant::now() + EVENT_HANG_GUARD,
                     None,

@@ -19,6 +19,7 @@ mod fact_session;
 pub(crate) mod fact_wire;
 pub mod input;
 
+pub use broca_records::PaidCredits;
 pub use input::{BillingEvent, BillingRecord};
 
 /// Version of the canonical provider-usage interpretation that counts xAI's sibling
@@ -180,6 +181,12 @@ pub struct SpendSegment (legacy_overrides = true) {
     /// Opaque workload class declared by the caller and frozen at run admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_class: Option<String>,
+    /// Routing chose paid extras for this request. A summary of several attempts has no mark.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub paid_credits: Option<PaidCredits>,
+    /// Only a statement by the provider about this call. False explicitly rules out paid extras.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub provider_paid_credits: Option<bool>,
     charge_basis_group,
     /// Identifies the frozen usage interpretation under which this segment was normalized.
     ///
@@ -312,6 +319,7 @@ struct OpenRun {
     segments: Vec<SpendSegment>,
     freeze_ts_ms: Option<u64>,
     usage: Usage,
+    credit_details: broca_records::PaidCreditDetails,
     /// The open segment's usage from steps that reported a service tier, by that tier.
     usage_by_service_tier: BTreeMap<String, Usage>,
     retries_used: u32,
@@ -371,6 +379,7 @@ impl OpenRun {
             segments: Vec::new(),
             freeze_ts_ms: ts_ms,
             usage: Usage::default(),
+            credit_details: Default::default(),
             usage_by_service_tier: BTreeMap::new(),
             retries_used: 0,
             terminal_ts_ms: None,
@@ -422,6 +431,9 @@ impl OpenRun {
             let share_model = model.model_id.clone();
             let serving = (model != self.config.model).then_some(model);
             closed_retries = closed_retries.saturating_add(self.bill_under(serving, at_ms));
+            if let BillingEvent::StepFinished { credit_details, .. } = record {
+                self.credit_details = *credit_details;
+            }
             self.segment_calls = self.segment_calls.saturating_add(1);
             self.usage += *usage;
             let last = index + 1 == entries.len();
@@ -558,6 +570,8 @@ impl OpenRun {
             vault_request,
             account_decision,
             work_class,
+            paid_credits: self.credit_details.paid_credits,
+            provider_paid_credits: self.credit_details.provider_paid_credits,
             // The spending tracker values new usage, so new facts carry no charge basis.
             charge_basis: None,
             charge_basis_mapping_version: None,
@@ -583,6 +597,7 @@ impl OpenRun {
             usage_in_attempts: no_request,
         });
         self.usage = Usage::default();
+        self.credit_details = Default::default();
         self.usage_by_service_tier.clear();
         self.retries_used = 0;
         self.freeze_ts_ms = None;
@@ -862,12 +877,13 @@ fn compute_segments_matching(
             BillingEvent::Warmed {
                 run_id,
                 admission_id: warm_admission,
+                source_payer,
                 step_id,
                 usage,
                 sent_at_ms,
                 envelope,
+                credit_details,
                 trigger,
-                ..
             } => {
                 // A warm is billed under the run whose request it re-sent. A warm naming a run
                 // this log holds no start of has no config to bill it with, and yields no fact.
@@ -891,6 +907,7 @@ fn compute_segments_matching(
                             run_id,
                             session,
                             routed.as_ref().unwrap_or(config),
+                            source_payer.as_deref(),
                             envelope
                                 .as_deref()
                                 .map_or(*usage, |e| e.usage.unwrap_or_default()),
@@ -903,6 +920,8 @@ fn compute_segments_matching(
                         );
                         segment.admission_id =
                             warm_admission.clone().or_else(|| admission_id.clone());
+                        segment.paid_credits = credit_details.paid_credits;
+                        segment.provider_paid_credits = credit_details.provider_paid_credits;
                         segment.agent_id = scope.as_ref().and_then(|scope| scope.agent_id.clone());
                         segment.agent_run_id =
                             scope.as_ref().and_then(|scope| scope.run_id.clone());
@@ -1013,13 +1032,15 @@ fn warm_segment(
     run_id: &RunId,
     session: &BindIdentity,
     config: &broca_records::record::RunConfig,
+    source_payer: Option<&input::WarmPayer>,
     usage: Usage,
     wal_seq: u64,
     sent_at_ms: u64,
     outcome: Option<broca_records::record::BillingAttemptOutcome>,
 ) -> SpendSegment {
-    let selection = config.auth_selection.as_ref();
-    let credential_id = selection.map(|selection| selection.credential_id.clone());
+    let payer = source_payer
+        .cloned()
+        .unwrap_or_else(|| input::WarmPayer::from_selection(config.auth_selection.as_ref()));
     SpendSegment {
         agent_id: None,
         agent_run_id: None,
@@ -1031,15 +1052,14 @@ fn warm_segment(
         fact_id: warm_fact_id(source_instance_id, session, run_id, wal_seq),
         provider: config.billed_provider().into(),
         model: config.model.model_id.clone(),
-        auth_selection: credential_id,
-        account_ref: selection.and_then(|selection| selection.account_ref.clone()),
-        resolved_credential_id: selection
-            .and_then(|selection| selection.resolved_credential_id.clone()),
-        vault_request: selection.and_then(|selection| selection.vault_request.clone()),
-        account_decision: selection
-            .and_then(|selection| selection.account_decision.as_ref())
-            .map(|decision| decision.path.clone()),
+        auth_selection: payer.credential_id,
+        account_ref: payer.account_ref,
+        resolved_credential_id: payer.resolved_credential_id,
+        vault_request: payer.vault_request,
+        account_decision: payer.account_decision,
         work_class: config.work_class.clone(),
+        paid_credits: None,
+        provider_paid_credits: None,
         charge_basis: None,
         charge_basis_mapping_version: None,
         charge_basis_overrides: None,
@@ -1115,11 +1135,13 @@ mod tests {
             3,
             BillingEvent::Warmed {
                 run_id: RunId("billed".into()),
+                source_payer: None,
                 admission_id: None,
                 step_id: StepId(1),
                 usage: usage(4, 1),
                 sent_at_ms: 150,
                 envelope: None,
+                credit_details: Default::default(),
                 trigger: None,
             },
         ));
@@ -1297,6 +1319,7 @@ mod tests {
                 reply_mid: None,
                 written_at_ms: None,
                 usage,
+                credit_details: Default::default(),
                 usage_owned_by_attempt: false,
                 retries_used,
                 service_tier_used: None,

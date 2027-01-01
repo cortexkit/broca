@@ -258,7 +258,7 @@ pub(in crate::run) fn gave_up<'a>(
     }
 }
 
-#[cfg(all(debug_assertions, feature = "test-answer-check"))]
+#[cfg(all(debug_assertions, feature = "test-clock"))]
 pub(in crate::run) async fn cut_after_failure(outcome: &Result<Step, StepFailure>) {
     if matches!(outcome, Err(StepFailure::Error(..))) {
         super::test_cut::hold("AnswerCheckAfterFailure").await;

@@ -207,7 +207,7 @@ async fn a_retry_after_a_sign_in_ends_a_run_whose_list_is_gone() {
                 &records[before..]
             );
             let since_ms = journal(&records, "first").ended_at_ms.unwrap();
-            assert_ended_with(&answers, &sampled(cause), since_ms);
+            assert_ended_without_request(&answers, &sampled(cause), since_ms);
             assert_eq!(starts_of(&records), [("first", Some(A))]);
 
             let replay = ask_google(&broca, "first", "hello", QUEUE).await;

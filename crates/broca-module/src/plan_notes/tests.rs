@@ -178,7 +178,7 @@ fn a_rendering_note_is_not_delivered_again_and_a_sealed_one_is() {
     again.pending = &current;
     assert_eq!(
         texts(&at_start(&again)),
-        vec!["Answer in German.".to_owned()]
+        ["Answer in German.", "Tool \"grep\" is now available."]
     );
     again.turn_system = false;
     assert_eq!(at_start(&again), AtStart::Wait(None));

@@ -2,7 +2,7 @@
 
 use super::*;
 use broca_records::floor::PREPAID_REFUSAL_FEATURE;
-use broca_session_loop::inert::{dispatch, guarded_or_missing, guarded_send, MarkedRun};
+use broca_session_loop::inert::{dispatch, guarded_or_missing, guarded_send, held_run, MarkedRun};
 use broca_session_store::{fold::operations::Operations, session::StoredLedger};
 use broca_session_store::{idindex::IdKind, record::Record};
 use std::collections::HashMap;
@@ -41,10 +41,11 @@ pub fn register_candidate(root: &Path, addr: &SessionAddr) -> std::io::Result<()
     super::recovery_index::insert(root, addr)
 }
 
-/// A marked item stays discoverable for a later reader, even if opening it would do nothing.
+/// An item that this build holds stays discoverable for a later one that goes on with it, even if
+/// opening it would do nothing now. An item of the same kind that this build runs itself follows
+/// the ordinary rules, or every start would look at its chat again.
 fn must_stay_registered(operations: &Operations) -> bool {
-    operations.queue.iter().any(guarded_send)
-        || operations.run.as_ref().is_some_and(|run| run.is_marked())
+    operations.queue.iter().any(guarded_send) || operations.run.as_ref().is_some_and(held_run)
 }
 
 /// The actor also keeps sessions that owe boot work or may need their cache warming timer back.
@@ -114,6 +115,13 @@ pub(crate) fn recovery_owed(
         .is_some_and(|change| change.phase == broca_session_store::record::ModelChangePhase::Asked)
     {
         return Some("model_admission_release");
+    }
+    if operations
+        .run
+        .as_ref()
+        .is_some_and(crate::paid_key::recovering)
+    {
+        return Some("run_paused_paid_key");
     }
     match dispatch(operations).marked_run() {
         Some(MarkedRun::Held) => {

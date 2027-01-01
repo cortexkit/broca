@@ -26,6 +26,7 @@ use std::any::TypeId;
 use std::collections::BTreeSet;
 
 const V39: &str = broca_records::floor::MODEL_CHANGE_FEATURE;
+const V40: &str = broca_records::floor::KEY_SEARCH_FEATURE;
 
 mod selected_turn;
 
@@ -181,6 +182,7 @@ const MESSAGES: &[MessageCoverage] = &[
         ),
         (45, "model_transition", V39),
         (46, "model_placement", V39),
+        (47, "key_search", V40),
     ]),
     message::<crate::fold::operations::Call>(&[
         (9, "wake_at_ms", V8),
@@ -282,6 +284,7 @@ const KINDS: &[FloorRow] = &[
         broca_records::floor::STEP_SPEND_QUESTION_FEATURE,
     ),
     (124, "ModelChange", V39),
+    (125, "KeySearch", V40),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup

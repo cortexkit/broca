@@ -172,6 +172,7 @@ pub struct RunFacts {
     open_tools: bool,
     /// The routing detail of a refused queued send or typed media detail from a run end.
     admission_error_detail: Option<Box<Value>>,
+    nothing_ran: bool,
     /// Why an interrupted run was interrupted, as its end recorded it.
     pub interrupt_reason: Option<String>,
     /// Whether the run's start asked for the trailing `wake` directive of its final message.
@@ -1125,9 +1126,13 @@ impl Walk {
                         .as_ref()
                         .map(|error| decode(error, "a run end's error"))
                         .transpose()?;
-                    self.admission_error_detail = raw
-                        .as_ref()
-                        .and_then(broca_protocol::media_limits::terminal_detail);
+                    self.admission_error_detail = raw.as_ref().and_then(|error| {
+                        broca_protocol::media_limits::terminal_detail(error).or_else(|| {
+                            broca_protocol::SpendDeclined::limit_from_error(error)
+                                .cloned()
+                                .map(Box::new)
+                        })
+                    });
                     self.end(End {
                         reason: end.reason,
                         usage: end.usage.unwrap_or_default(),
@@ -1413,6 +1418,7 @@ struct RunWalk {
     walk: Walk,
     wait: crate::store_awaits::RunWait,
     held: held::Calls,
+    dispatch: crate::store_head::terminal_error::Dispatch,
     /// Whether the run itself started. The records of an id that names only a queued send hold no
     /// start.
     started: bool,
@@ -1427,6 +1433,7 @@ impl RunWalk {
             walk: Walk::new(run_id),
             wait: Default::default(),
             held: Default::default(),
+            dispatch: Default::default(),
             started: false,
             model_started: false,
             applied_mid_run: false,
@@ -1435,6 +1442,7 @@ impl RunWalk {
 
     fn record(&mut self, seq: u64, record: &Record, parts: &dyn Parts) -> Result<(), StatusError> {
         self.walk.record(seq, record, parts)?;
+        self.dispatch.record(&self.walk.run_id, record);
         // An undelivered send's record ends a run that never started, so in a started run's
         // records it speaks of another run and says nothing of this one's wait.
         let other_run = self.started
@@ -1661,6 +1669,7 @@ async fn run_facts_from<B: SessionBackend>(
         mut walk,
         mut wait,
         held,
+        dispatch,
         started: _,
         model_started,
         applied_mid_run,
@@ -1668,13 +1677,15 @@ async fn run_facts_from<B: SessionBackend>(
     // A resumed run goes on before its next step clears the pause, for as long as the tool calls
     // it still has to send take.
     let going = live
-        && !latest.is_some_and(Run::is_marked)
+        && !latest.is_some_and(broca_session_loop::inert::held_run)
         && broca_session_loop::freeze::run_goes_on(source.operations());
     let unfinished = latest.filter(|run| run.finished.is_none() && (run.paused.is_none() || going));
     let mut predicted = false;
-    if let Some(run) = latest
-        .filter(|run| !live && run.finished.is_none() && (unfinished.is_some() || run.is_marked()))
-    {
+    if let Some(run) = latest.filter(|run| {
+        !live
+            && run.finished.is_none()
+            && (unfinished.is_some() || broca_session_loop::inert::held_run(run))
+    }) {
         if let Some(end) = match source.full() {
             Some(session) => predicted_end(session, run, &mut walk).await?,
             // The closed reader has already checked that recovery wouldn't change this read.
@@ -1719,12 +1730,20 @@ async fn run_facts_from<B: SessionBackend>(
         } else {
             None
         };
+    let nothing_ran = state.state == RunIndexState::Error
+        && state.error.as_ref().is_some_and(|error| {
+            dispatch.nothing_ran(
+                error.provider_code.as_deref(),
+                rest.admission_error_detail.as_deref(),
+            )
+        });
     let facts = RunFacts {
         wait,
         state,
         model_started,
         open_tools: latest.is_some_and(|run| run.open_batch.is_some()),
         admission_error_detail: rest.admission_error_detail,
+        nothing_ran,
         interrupt_reason: rest.interrupt_reason,
         wake_directive: rest.wake_directive,
         applied_mid_run,
@@ -1812,7 +1831,7 @@ async fn predicted_end<B: SessionBackend>(
         interrupt_reason,
         error,
     };
-    if run.is_marked()
+    if broca_session_loop::inert::held_run(run)
         && run.cancel.is_none()
         && broca_session_loop::inert::interruptible(&session.operations)
     {
@@ -1863,7 +1882,7 @@ async fn predicted_end<B: SessionBackend>(
                 Some(broca_core::seal::crash_orphan_error()),
             )))
         }
-        Some(StoreRunMode::Resume) if run.is_marked() => {
+        Some(StoreRunMode::Resume) if broca_session_loop::inert::held_run(run) => {
             close_open_batch(session, run, walk);
             Ok(Some(end(RunFinishReason::Cancelled, None, None)))
         }
@@ -2486,6 +2505,7 @@ impl Reader<'_> {
         let RunFacts {
             state,
             admission_error_detail,
+            nothing_ran,
             interrupt_reason,
             wake_directive,
             final_message,
@@ -2495,7 +2515,12 @@ impl Reader<'_> {
         let detail = state.budget_detail.clone();
         let context_ceiling = state.context_ceiling.clone();
         let structured_output = state.structured_output.clone();
-        let usage = state.run_usage.clone();
+        let usage = (!crate::store_head::terminal_error::omit_usage(
+            state.error.as_ref(),
+            admission_error_detail.as_deref(),
+            state.run_usage.steps,
+        ))
+        .then(|| state.run_usage.clone());
         let finish = state.finish.clone();
         let spend_limit = state.spend_limit.clone();
         let status = crate::serve::run_status_response_with_reader_policy(Some(state), false);
@@ -2532,7 +2557,11 @@ impl Reader<'_> {
                 state,
                 reason,
                 spend_limit,
-                error: error.map(|error| error.with_admission_detail(admission_error_detail)),
+                error: error.map(|error| {
+                    error
+                        .with_admission_detail(admission_error_detail)
+                        .with_nothing_ran(nothing_ran)
+                }),
                 final_message,
                 structured_output,
             },
@@ -2579,6 +2608,11 @@ pub(crate) fn status_response(
             RunIndexState::Active
         };
     }
+    let omit_usage = crate::store_head::terminal_error::omit_usage(
+        facts.state.error.as_ref(),
+        facts.admission_error_detail.as_deref(),
+        facts.state.run_usage.steps,
+    );
     let mut response =
         crate::serve::run_status_response_with_reader_policy(Some(facts.state), false);
     match &mut response {
@@ -2619,11 +2653,21 @@ pub(crate) fn status_response(
             }
         }
         RunStatusResponse::Paused { awaits, .. } => *awaits = wait.awaits,
-        RunStatusResponse::Error { error, awaits, .. } => {
+        RunStatusResponse::Error {
+            error,
+            awaits,
+            usage,
+            ..
+        } => {
             *awaits = wait.awaits;
-            *error = error
-                .take()
-                .map(|error| error.with_admission_detail(facts.admission_error_detail));
+            if omit_usage {
+                *usage = None;
+            }
+            *error = error.take().map(|error| {
+                error
+                    .with_admission_detail(facts.admission_error_detail)
+                    .with_nothing_ran(facts.nothing_ran)
+            });
         }
         RunStatusResponse::Interrupted { reason, .. } => *reason = facts.interrupt_reason,
         RunStatusResponse::Completed { directives, .. } if facts.wake_directive => {
@@ -2750,6 +2794,23 @@ async fn observed_queued_fate<B: SessionBackend>(
             None | Some((QueuedSendFate::Pending, _)) => fate = Some((settled, spending)),
             Some(_) => {}
         }
+    }
+    if let Some((
+        QueuedSendFate::Ended(broca_records::record::SendEndReason::SpendLimitReached),
+        spending @ None,
+    )) = &mut fate
+    {
+        *spending = source
+            .find_id(IdKind::RunId, run_id)
+            .await?
+            .iter()
+            .find_map(|(_, record)| {
+                let Record::RunEnd(end) = record else {
+                    return None;
+                };
+                (end.run_id == run_id).then_some(())?;
+                spending_end::from_run_error(&end.error.as_ref()?.parse())
+            });
     }
     Ok(fate)
 }
@@ -3811,6 +3872,7 @@ impl Reader<'_> {
                 submission_id,
                 reason: spending.reason,
                 cause: spending.cause,
+                detail: spending.detail,
             }));
         }
         Ok(Some(match fate {

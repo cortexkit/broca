@@ -658,6 +658,7 @@ async fn call_provider(
                     error,
                     spend,
                     reported,
+                    credential_refusal_proof: None,
                 });
             }
         }
@@ -668,6 +669,7 @@ pub(super) struct FailedAnswer {
     pub(super) error: ItemError,
     pub(super) spend: ItemSpend,
     pub(super) reported: Option<Box<ReportedErrorUsage>>,
+    pub(super) credential_refusal_proof: Option<super::CredentialRefusalProof>,
 }
 
 /// What `reply` cost if its answer can't be used, and the usage the provider reported for it.
@@ -1450,6 +1452,9 @@ async fn serve_claimed(
             raw.items[index].state.get(),
         );
         *dispatched = true;
+        if let Some(hold) = spend_hold.as_ref() {
+            hold.mark_model_sent();
+        }
         let answer = call_provider(service, pin, body, &frozen).await;
         if let Err(FailedAnswer { error, .. }) = &answer {
             if is_tool && error.code == COST_UNPRICEABLE {
@@ -1537,6 +1542,7 @@ async fn serve_claimed(
                 error,
                 spend,
                 reported,
+                ..
             }) => {
                 if error.is_stored() {
                     let usage = reported.as_ref().map(|r| r.usage);

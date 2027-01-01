@@ -7,9 +7,10 @@ use crate::spend_limit::{
     TrackerDamage,
 };
 use broca_protocol::spend_budget::{Kind, Verdict};
-use broca_protocol::{PauseReason, SessionScope};
+use broca_protocol::{PauseReason, SessionScope, SpendDeclined};
 use broca_session_store::record::{
-    Pause, Record, SpendLimitPause, SpendLimitQuestion, StepSpendQuestionInput,
+    Pause, Record, SpendLimitDisposition, SpendLimitPause, SpendLimitQuestion,
+    StepSpendQuestionInput,
 };
 use broca_session_store::record::{StepSpendPhase as Phase, StepSpendQuestion as Question};
 use serde_json::{json, Value};
@@ -19,6 +20,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 mod gate;
+#[cfg(test)]
+mod linked_names_tests;
 mod named;
 pub(super) use gate::Gate;
 
@@ -26,6 +29,7 @@ pub(super) enum ResultOfCheck {
     Ready,
     Waiting(u64),
     Limit(Box<SpendLimitPause>, u64),
+    Declined(SpendDeclined),
     Ended(Box<broca_protocol::ProviderError>, Option<Value>),
     PayerRefused(Box<broca_protocol::ProviderError>),
     PayerWaitInterrupted,
@@ -131,7 +135,7 @@ pub(super) async fn first<W: Writer>(
         () = first.cancel.cancelled() => return Ok(ResultOfCheck::Waiting(started)),
         owner = budget.exact_owner(deadline) => owner,
     };
-    let stamp = if let Some(gate) = &gate {
+    let mut stamp = if let Some(gate) = &gate {
         let payer = gate.payer().payer();
         SpendCheckStamp {
             agent_id: payer.agent_id.clone(),
@@ -141,13 +145,20 @@ pub(super) async fn first<W: Writer>(
     } else {
         budget.exact_stamp(first.scope, deadline).await
     };
-    // A step billed to another payer never shares this run's approval.
-    let names_run = gate.is_none()
-        && first.ordinary_model
-        && owner
-            .as_ref()
-            .is_some_and(|owner| owner.accepts_named_step(first.estimate));
-    let named_target = if names_run {
+    let refuses_at_limit = CheckWait::run_refuses_at_limit(run_state(writer));
+    if refuses_at_limit {
+        stamp.card = Some(broca_protocol::spend_budget::CardPolicy::Never);
+    }
+    // A linked chat names its own run, so it cannot use the parent's run approval.
+    // Its card policy is always never, so naming the run cannot open an approval card.
+    let run_member = RunMember::for_step(
+        gate.is_some(),
+        first.ordinary_model,
+        owner.as_ref(),
+        first.estimate,
+        first.run_id,
+    );
+    let named_target = if matches!(run_member, RunMember::Ordinary(_)) {
         Some(named::Target::for_step(writer, budget, first.run_id, first.step).await)
     } else {
         None
@@ -186,14 +197,7 @@ pub(super) async fn first<W: Writer>(
     let plain = hold
         .zip(named_target.as_ref())
         .is_some_and(|(hold, target)| target.plain(budget, &input, hold));
-    let question = encode(
-        input,
-        stamp,
-        first.estimate,
-        hold,
-        names_run.then_some(first.run_id),
-        plain,
-    )?;
+    let question = encode(input, stamp, first.estimate, hold, run_member, plain)?;
     ask(
         writer,
         budget,
@@ -360,10 +364,18 @@ async fn ask<W: Writer>(
             // owner can also answer the unpriced debit this question would need next.
             return missing(writer, budget, attempt, None).await;
         }
+        let repeats_live_card = attempt
+            .limit
+            .is_some_and(|limit| limit.detail.card_id.is_some())
+            && budget.exact_limit_question().as_ref() == Some(&attempt.question);
         if attempt.question.phase() == Phase::Lookup
-            || ((attempt.saved || reopen_hold) && attempt.question.phase() == Phase::Extension)
+            || ((reopen_hold || (attempt.saved && !repeats_live_card))
+                && attempt.question.phase() == Phase::Extension)
         {
-            let params = lookup(&attempt.question);
+            let params = lookup(
+                &attempt.question,
+                attempt.gate.is_some() && owner.accepts_named_step(Some(0)),
+            );
             let answer = match attempt.verdict(writer, budget, &owner, params).await? {
                 Ok(answer) => answer,
                 Err(refusal) => return Ok(refusal),
@@ -402,13 +414,14 @@ async fn ask<W: Writer>(
                             return Ok(ResultOfCheck::Waiting(since));
                         }
                     }
-                    _ if attempt.limit.is_some() => return Ok(ResultOfCheck::Waiting(since)),
                     answer => {
                         return Ok(limit(
                             budget,
                             &attempt.question,
                             attempt.question.placement_id(),
                             answer,
+                            attempt.limit.is_some(),
+                            CheckWait::run_refuses_at_limit(run_state(writer)),
                         ))
                     }
                 },
@@ -439,20 +452,33 @@ async fn ask<W: Writer>(
                         } else {
                             budget.exact_extension_without_hold();
                         }
-                        if attempt.question.terms().run_id().is_some() {
+                        if attempt.gate.is_none() && attempt.question.terms().run_id().is_some() {
                             budget.named_step_allowed(step, attempt.question.credential_id());
                         } else {
                             budget.exact_allowed(step);
                         }
+                        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+                        crate::billing_evidence::allowed(&attempt.question);
                         return Ok(ResultOfCheck::Ready);
                     }
                     answer => {
-                        return Ok(limit(
+                        let result = limit(
                             budget,
                             &attempt.question,
                             attempt.question.wire_request_id(),
                             answer,
-                        ))
+                            false,
+                            CheckWait::run_refuses_at_limit(run_state(writer)),
+                        );
+                        // When the refusal has a card ID, keep its price and target so a new
+                        // writer asks the same question instead of using the legacy check.
+                        if !attempt.saved
+                            && matches!(&result, ResultOfCheck::Limit(pause, _) if pause.detail.card_id.is_some())
+                            && !persist(writer, attempt.question).await?
+                        {
+                            return Ok(ResultOfCheck::Waiting(since));
+                        }
+                        return Ok(result);
                     }
                 },
                 SpendCheckReply::Unanswered => {}
@@ -483,7 +509,10 @@ async fn missing<W: Writer>(
     if attempt.cancel.is_cancelled() {
         return Ok(ResultOfCheck::Waiting(since));
     }
-    if attempt.limit.is_none() && !budget.exact_must_wait() {
+    if attempt.limit.is_none()
+        && !budget.exact_must_wait()
+        && !CheckWait::run_refuses_at_limit(run_state(writer))
+    {
         budget.exact_allowed(attempt.question.step_id());
         return Ok(ResultOfCheck::Ready);
     }
@@ -511,19 +540,28 @@ fn limit(
     question: &Question,
     request_id: &str,
     answer: Verdict,
+    recovery_lookup_with_open_card: bool,
+    refuses_at_limit: bool,
 ) -> ResultOfCheck {
     let Some(detail) = crate::spend_limit::step_limit_detail(answer) else {
-        return placement_unconfirmed();
+        return if recovery_lookup_with_open_card {
+            ResultOfCheck::Waiting(question.started_at_ms())
+        } else {
+            placement_unconfirmed()
+        };
     };
-    budget.remember_exact_limit(question);
-    ResultOfCheck::Limit(
-        Box::new(SpendLimitPause {
-            detail,
-            request_id: request_id.to_owned(),
-            question: SpendLimitQuestion::BudgetOwner,
-        }),
-        question.started_at_ms(),
-    )
+    match SpendLimitDisposition::for_policy(detail, refuses_at_limit, || {
+        (request_id.to_owned(), SpendLimitQuestion::BudgetOwner)
+    }) {
+        SpendLimitDisposition::Pause(_) if recovery_lookup_with_open_card => {
+            ResultOfCheck::Waiting(question.started_at_ms())
+        }
+        SpendLimitDisposition::Pause(pause) => {
+            budget.remember_exact_limit(question);
+            ResultOfCheck::Limit(pause, question.started_at_ms())
+        }
+        SpendLimitDisposition::End(declined) => ResultOfCheck::Declined(declined),
+    }
 }
 
 fn placement_unconfirmed() -> ResultOfCheck {
@@ -553,12 +591,53 @@ async fn persist<W: Writer>(writer: &mut W, question: Question) -> Result<bool, 
     Ok(!saved.is_empty())
 }
 
+#[derive(Clone, Copy)]
+enum RunMember<'a> {
+    Omitted,
+    Ordinary(&'a str),
+    Linked(&'a str),
+}
+
+impl<'a> RunMember<'a> {
+    fn for_step(
+        linked: bool,
+        ordinary: bool,
+        owner: Option<&SpendCheckOwner>,
+        estimate: Option<u64>,
+        run_id: &'a str,
+    ) -> Self {
+        let run = owner
+            .filter(|owner| owner.accepts_named_step(estimate))
+            .map(|_| run_id);
+        if linked || ordinary {
+            Self::stored(linked, run)
+        } else {
+            Self::Omitted
+        }
+    }
+
+    fn stored(linked: bool, run: Option<&'a str>) -> Self {
+        match (linked, run) {
+            (false, Some(run)) => Self::Ordinary(run),
+            (true, Some(run)) => Self::Linked(run),
+            (_, None) => Self::Omitted,
+        }
+    }
+
+    fn wire(self) -> Option<&'a str> {
+        match self {
+            Self::Omitted => None,
+            Self::Ordinary(run) | Self::Linked(run) => Some(run),
+        }
+    }
+}
+
 fn encode(
     input: StepSpendQuestionInput,
     stamp: SpendCheckStamp,
     estimate: Option<u64>,
     hold: Option<&str>,
-    wire_run: Option<&str>,
+    run_member: RunMember<'_>,
     plain_step_id: bool,
 ) -> Result<Question, LoopError> {
     let id = hold.map(|hold| {
@@ -569,7 +648,7 @@ fn encode(
             && plain != input.placement_id
         {
             plain
-        } else if wire_run.is_some() {
+        } else if matches!(run_member, RunMember::Ordinary(_)) {
             target_id_with_issuer(&input, hold, Some(&input.issuer))
         } else {
             target_id(&input, hold)
@@ -583,7 +662,7 @@ fn encode(
         ("kind", Some(json!(Kind::Model))),
         ("project_id", stamp.project_id.map(Value::from)),
         ("request_id", id.map(Value::from)),
-        ("run_id", wire_run.map(Value::from)),
+        ("run_id", run_member.wire().map(Value::from)),
     ]);
     let terms: BTreeMap<_, _> = terms
         .into_iter()
@@ -620,12 +699,17 @@ fn target_id_with_issuer(
     format!("model-step-{:x}", digest.finalize())
 }
 
-fn lookup(question: &Question) -> Value {
-    placement_lookup(
+fn lookup(question: &Question, names_linked_lookup: bool) -> Value {
+    let mut params = placement_lookup(
         question.placement_id(),
         question.terms().agent_id(),
         question.terms().project_id(),
-    )
+    );
+    if let Some(run) = question.terms().run_id().filter(|_| names_linked_lookup) {
+        params["run_id"] = json!(run);
+        params["credential_id"] = json!(question.credential_id());
+    }
+    params
 }
 
 pub(super) fn placement_lookup(
@@ -731,7 +815,7 @@ impl Attempt<'_> {
             },
             old.terms().est_cost_nanos(),
             hold,
-            old.terms().run_id(),
+            RunMember::stored(self.gate.is_some(), old.terms().run_id()),
             plain,
         )?;
         if self.cancel.is_cancelled() {
@@ -780,6 +864,7 @@ impl Attempt<'_> {
                     cancel: self.cancel,
                     known_hold: known.as_ref().map(|(hold, _)| hold.as_str()),
                     confirm_removal: true,
+                    dispatch: budget.model_dispatch(),
                 },
                 self.deadline,
                 payer,

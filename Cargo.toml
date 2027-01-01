@@ -49,7 +49,7 @@ exclude = ["crates/broca-session-store/fuzz"]
 # checkouts are used only to build integration-test rig binaries.
 
 [workspace.package]
-version = "0.4.305"
+version = "0.4.306"
 edition = "2021"
 rust-version = "1.96"
 license = "MIT"
@@ -65,7 +65,7 @@ broca-owner-only = { path = "crates/broca-owner-only" }
 cortexkit-anthropic-policy = "0.1.5"
 cortexkit-chatgpt-policy = "=0.1.1"
 cortexkit-tls = { version = "=0.1.4", features = ["tokio"] }
-fusiform-protocol = { version = "=0.111.0", default-features = false }
+fusiform-protocol = { version = "=0.114.0", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 # Keep shared normal-dependency features identical across package selections.
 # Tokio's paused-clock support is deliberately dev-only: test-util adds clock
@@ -101,13 +101,13 @@ cortexkit-role-tool-provider = "=0.15.50"
 cortexkit-llm-tools = "=0.4.0"
 cortexkit-role-tool-provider-conformance = "=0.15.55"
 cortexkit-role-budget = "0.1.36"
-cortexkit-role-llm-runner = "0.10.126"
+cortexkit-role-llm-runner = "0.10.127"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "0.7.48" }
 cortexkit-bus-naming = "0.5.38"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.136"
+cortexkit-role-llm-runner-conformance = "=0.19.139"
 cortexkit-usage-steps = "=0.2.13"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.
@@ -126,7 +126,7 @@ cortexkit-role-classifier = "=0.6.10"
 cortexkit-role-classifier-conformance = "=0.8.10"
 cortexkit-role-extractor = "=0.3.2"
 cortexkit-role-extractor-conformance = "=0.5.2"
-cortexkit-role-routing = "=0.10.42"
+cortexkit-role-routing = "0.10.42"
 cortexkit-model-batch = "=0.3.4"
 # The vault's scoped-inventory watch notice and its tracker. Default features off: broca reads
 # the watch over its own subc connection, so only the pure decoder and tracker are linked.

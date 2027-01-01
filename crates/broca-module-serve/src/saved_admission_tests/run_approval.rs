@@ -42,6 +42,7 @@ impl Tracker {
             extends_unpriced: true,
             reports_limits: true,
             approves_runs: self.modern,
+            releases_unused: false,
             approves_at_placement: self.modern,
         }
     }

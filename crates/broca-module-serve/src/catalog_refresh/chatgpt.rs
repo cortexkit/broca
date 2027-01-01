@@ -5,7 +5,10 @@ use broca_catalog::PackedCatalogResponse;
 use broca_protocol::AuthMethod;
 use tokio::time::Instant;
 
-use super::{read_reply, CatalogPoller, PollError, PollRouteHandle, ReadError, RefreshKey};
+use super::{
+    read_reply, CatalogPoller, PollError, PollRouteHandle, ReadError, RefreshKey,
+    FUSIFORM_CATALOG_TOOL,
+};
 
 const PROVIDER: &str = "openai";
 const CONTEXT_FACT: &str = "limit.context";
@@ -46,7 +49,7 @@ impl CatalogPoller {
             )
             .await
             .and_then(|reply| {
-                read_reply(&reply, |body| {
+                read_reply(&reply, FUSIFORM_CATALOG_TOOL, |body| {
                     let trust_id = body.string("trust_id");
                     if body.string("code").as_deref() == Some("no_coverage")
                         && (!verified || key.is_some_and(|key| key.matches(trust_id.as_deref())))

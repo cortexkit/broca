@@ -290,12 +290,26 @@ async fn refusal_order_expired_follower_retries_only_the_read_needed_to_end_it()
         .await
         .unwrap();
     let mut parts = SharedParts::new(Box::new(MemoryParts::default()));
-    let front = send(&mut parts, FRONT, "held front", true);
+    let front = send(&mut parts, FRONT, "waiting to join a tool result", true);
+    session
+        .append(
+            &[
+                Record::DeliveryOrdered(DeliveryOrdered {
+                    submission_id: FRONT.into(),
+                    order: json!({"modes":["tool_result"]}),
+                    sent_by: None,
+                }),
+                front,
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+    session.seal(None, 1).await.unwrap();
     let follower = send(&mut parts, NEXT, "expired follower", false);
     session
         .append(
             &[
-                front,
                 Record::DeliveryOrdered(DeliveryOrdered {
                     submission_id: NEXT.into(),
                     order: json!({"modes":["idle_start"], "expires_at_ms": 1}),
@@ -322,7 +336,7 @@ async fn refusal_order_expired_follower_retries_only_the_read_needed_to_end_it()
         .with_clock(Arc::new(move || clock.load(Relaxed)));
     let fault = Fault::new(disk.ledger(&sealed.change.0), Unreadable::Transient);
     let before = actor.session.next_seq();
-    actor.drain().await;
+    actor.expire_ordered().await.unwrap();
     assert_eq!(actor.session.next_seq(), before);
     assert_eq!(actor.session.operations().queue, expected);
     assert!(actor.run.is_none());

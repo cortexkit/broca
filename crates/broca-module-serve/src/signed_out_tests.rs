@@ -148,8 +148,18 @@ struct SignedOutRig {
     status_b: Arc<std::sync::atomic::AtomicU16>,
     reset_after_s: Arc<std::sync::atomic::AtomicU64>,
     scripted_b: Arc<std::sync::Mutex<VecDeque<String>>>,
+    #[cfg(feature = "test-clock")]
+    scripted_http: Arc<std::sync::Mutex<VecDeque<ScriptedAccountResponse>>>,
     /// Runs once, when the provider got a request and before it answers.
     on_request: OnRequest,
+}
+
+#[cfg(feature = "test-clock")]
+enum ScriptedAccountResponse {
+    QuotaWall,
+    Disconnect,
+    Pending,
+    Body(&'static str),
 }
 
 type OnRequest = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -202,6 +212,11 @@ impl SignedOutRig {
         let reset = reset_after_s.clone();
         let scripted_b: Arc<std::sync::Mutex<VecDeque<String>>> = Arc::default();
         let body_script = scripted_b.clone();
+        #[cfg(feature = "test-clock")]
+        let scripted_http: Arc<std::sync::Mutex<VecDeque<ScriptedAccountResponse>>> =
+            Arc::default();
+        #[cfg(feature = "test-clock")]
+        let response_script = scripted_http.clone();
         let on_request: OnRequest = Arc::default();
         let requested = on_request.clone();
         let server = tokio::spawn(async move {
@@ -255,16 +270,30 @@ impl SignedOutRig {
                     cuts.entry(account.clone())
                         .or_insert_with(|| backend.power_loss());
                 }
-                let usage_wall = account == A && status.load(Ordering::SeqCst) == 429;
-                let limit_body = json!({"error":{"type":"usage_limit_reached","message":"usage exhausted","resets_in_seconds":reset.load(Ordering::SeqCst)}}).to_string();
+                let wall = account == A && status.load(Ordering::SeqCst) == 429;
                 let scripted = if account == B {
                     body_script.lock().unwrap().pop_front()
                 } else {
                     None
                 };
+                #[cfg(feature = "test-clock")]
+                let (wall, scripted) = match response_script.lock().unwrap().pop_front() {
+                    Some(ScriptedAccountResponse::Disconnect) => continue,
+                    Some(ScriptedAccountResponse::Pending) => {
+                        // Keep this request unanswered until cancellation closes the socket.
+                        tokio::spawn(async move {
+                            let _ = socket.read(&mut [0]).await;
+                        });
+                        continue;
+                    }
+                    Some(ScriptedAccountResponse::QuotaWall) => (true, None),
+                    Some(ScriptedAccountResponse::Body(body)) => (false, Some(body.to_owned())),
+                    None => (wall, scripted),
+                };
+                let limit_body = json!({"error":{"type":"usage_limit_reached","message":"usage exhausted","resets_in_seconds":reset.load(Ordering::SeqCst)}}).to_string();
                 let (status, content_type, body) = if let Some(body) = &scripted {
                     ("200 OK", "text/event-stream", body.as_str())
-                } else if usage_wall {
+                } else if wall {
                     (
                         "429 Too Many Requests",
                         "application/json",
@@ -281,7 +310,7 @@ impl SignedOutRig {
                 } else {
                     ("200 OK", "text/event-stream", "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n")
                 };
-                let headers = if usage_wall {
+                let headers = if wall {
                     "x-codex-primary-used-percent: 100\r\nx-codex-primary-window-minutes: 10080\r\nx-codex-secondary-used-percent: 0\r\nx-codex-secondary-window-minutes: 0\r\n"
                 } else {
                     ""
@@ -346,6 +375,8 @@ impl SignedOutRig {
             status_b,
             reset_after_s,
             scripted_b,
+            #[cfg(feature = "test-clock")]
+            scripted_http,
             on_request,
         }
     }
@@ -449,7 +480,6 @@ async fn send_steps(
     run_id: &str,
     steps: u32,
 ) -> broca_module::actor::SendOutcome {
-    let (reply, answer) = tokio::sync::oneshot::channel();
     let mut request = json!({
         "model":{"provider_module_id":"openai","model_id":"gpt-5"},
         "input":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
@@ -458,6 +488,20 @@ async fn send_steps(
     if explicit_auth {
         request["auth"] = json!({"method":"chatgpt"});
     }
+    send_account_request(commands, run_id, request, None).await
+}
+
+async fn send_account_request(
+    commands: &Commands,
+    run_id: &str,
+    request: Value,
+    plan: Option<broca_module::session_cmd::SendPlan>,
+) -> broca_module::actor::SendOutcome {
+    let cache = request.get("cache").cloned();
+    let mut submission: broca_protocol::SubmissionRequest =
+        serde_json::from_value(request).unwrap();
+    submission.cache = cache.map(|cache| serde_json::from_value(cache).unwrap());
+    let (reply, answer) = tokio::sync::oneshot::channel();
     commands
         .send(LineageCmd::Send {
             send: broca_module::session_cmd::ActorSend {
@@ -469,12 +513,12 @@ async fn send_steps(
                 conversation_key: Some("broca-session:signed-out".into()),
                 title: None,
                 run_id: Some(broca_protocol::RunId(run_id.into())),
-                request: Box::new(serde_json::from_value(request).unwrap()),
+                request: Box::new(submission),
                 kind: broca_module::executor::RunKind::FreshOrResume,
                 key: SendKey::RunId,
                 skip_materialization: false,
                 delivery: broca_protocol::Delivery::Queue,
-                plan: None,
+                plan: plan.map(Box::new),
                 order: None,
             },
             reply,
