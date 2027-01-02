@@ -31,7 +31,7 @@ pub(super) async fn subscribe(
         .send(LineageCmd::Subscribe {
             from,
             live,
-            block_order: false,
+            mode: crate::fanout::SubscribeMode::Both,
             sink,
             reply,
         })
@@ -675,6 +675,7 @@ async fn an_actor_served_reads_head_is_the_head_a_fresh_view_computes() {
         entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
         class: None,
         store: None,
+        cache: None,
     };
     let answer = match crate::store_reads::execute(&at, &context, &page()).await {
         StoreReadReply::Page(Ok(answer)) => answer,

@@ -90,8 +90,7 @@ impl RunExecutor for Executor {
 
 #[tokio::test]
 async fn billing_owner_creating_send_checks_the_service_before_opening_the_actor() {
-    let enabled = cfg!(all(debug_assertions, feature = "test-hooks"))
-        && std::env::var("BROCA_TEST_HOOKS_BILLING_OWNER_V1").as_deref() == Ok("1");
+    let enabled = broca_module::billing_owner::bills_linked_chats();
     use broca_session_store::keys::Cipher;
     for (name, billed, pending, left_header) in [
         ("ordinary", false, false, None),

@@ -405,6 +405,7 @@ fn a_pause_is_reported_until_a_terminal_ends_the_run() {
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     });
     let paused = [start(), pause.clone()];
@@ -511,6 +512,7 @@ fn an_account_limit_pause_clears_when_the_run_continues() {
         error: None,
         account_limit: Some(serde_json::json!({"resume_not_before_ms": 5}).into()),
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     });
     let paused = fold(&[start(), pause.clone()]).unwrap().run.unwrap();
@@ -544,6 +546,7 @@ fn only_the_newest_pause_keeps_messages_waiting_through_a_start() {
             error: None,
             account_limit: account,
             spend_limit: spending,
+            unsettled: None,
             routing_admission: None,
         })
     };
@@ -909,6 +912,7 @@ fn a_runs_end_owes_its_billing_until_it_is_billed() {
             error: None,
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         }),
     ]);

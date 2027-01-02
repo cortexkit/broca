@@ -163,6 +163,7 @@ async fn ask(commands: &Harness, request: StoreReadRequest) -> StoreReadReply {
                 entry_speaks_for,
                 class: None,
                 store: None,
+                cache: None,
             };
             crate::store_reads::execute(&view, &context, &request).await
         }

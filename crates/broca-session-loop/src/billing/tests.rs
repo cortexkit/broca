@@ -733,6 +733,7 @@ fn marked_pause(admission: &serde_json::Value) -> Record {
             request_id: MARKED_ID.into(),
             question: SpendLimitQuestion::RoutingAdmission,
         })),
+        unsettled: None,
         routing_admission: Some(Box::new(
             RoutingAdmission::read(Raw::Len(admission.to_string().as_bytes())).unwrap(),
         )),
@@ -798,11 +799,20 @@ fn paid_attempt() -> Record {
 
 #[test]
 fn paid_facts_keep_the_queued_placement_through_refreezes_and_cold_export() {
-    use broca_core::billing::attempt::compute_attempt_facts;
+    paid_facts_live_and_reopened(false);
+}
+
+#[test]
+fn paid_facts_after_replacement_match_live_export_byte_for_byte_after_reopen() {
+    paid_facts_live_and_reopened(true);
+}
+
+fn paid_facts_live_and_reopened(replaces_placement: bool) {
+    use broca_core::billing::attempt::{compute_attempt_facts, StepAttemptBilling};
     use broca_protocol::RunId;
-    use broca_session_store::record::{PartKind, Resumed};
+    use broca_session_store::record::{AuthReplaced, PartKind, Resumed};
     use broca_session_store::setup::SetupStore;
-    use serde_json::{json, to_value};
+    use serde_json::{json, to_value, to_vec};
 
     block_on(async {
         for seal in [false, true] {
@@ -885,10 +895,29 @@ fn paid_facts_keep_the_queued_placement_through_refreezes_and_cold_export() {
                 )
                 .await
                 .unwrap();
-            session
-                .append(&[refreeze_for_billing("moved", 103, None)], true)
-                .await
-                .unwrap();
+            let replacement = broca_records::admission_id::second_admission_id(MARKED_RUN, 987);
+            let expected_admission = if replaces_placement {
+                &replacement
+            } else {
+                MARKED_ID
+            };
+            let mut moved = refreeze_for_billing(
+                "moved",
+                103,
+                replaces_placement.then_some(replacement.as_str()),
+            );
+            if replaces_placement {
+                let Record::AuthRefrozen(row) = &mut moved else {
+                    unreachable!()
+                };
+                row.replaces = Some(Box::new(AuthReplaced {
+                    admission_id: MARKED_ID.into(),
+                    hold_id: Some("first-hold".into()),
+                    issuer: Some("tracker".into()),
+                    used: true,
+                }));
+            }
+            session.append(&[moved], true).await.unwrap();
 
             let mut paid_step = Vec::new();
             for record in episode {
@@ -910,6 +939,22 @@ fn paid_facts_keep_the_queued_placement_through_refreezes_and_cold_export() {
                         .unwrap();
                 let facts =
                     compute_attempt_facts(&events, &RunId(MARKED_RUN.into()), &attempts, "source");
+                let mut live = StepAttemptBilling::new(&events[0], "source").unwrap();
+                let mut attempts = attempts.into_iter().peekable();
+                let mut published = Vec::new();
+                for event in &events[1..] {
+                    while attempts
+                        .peek()
+                        .is_some_and(|attempt| attempt.seq < event.seq)
+                    {
+                        live.attempt(attempts.next().unwrap());
+                    }
+                    published.extend(live.apply(event, true));
+                }
+                assert_eq!(
+                    to_vec(&published).unwrap(),
+                    to_vec(&facts.attempts).unwrap()
+                );
                 assert_eq!(facts.orphan_step, None);
                 let [attempt] = facts.attempts.as_slice() else {
                     panic!("expected one paid attempt")
@@ -925,11 +970,14 @@ fn paid_facts_keep_the_queued_placement_through_refreezes_and_cold_export() {
                     .unwrap();
                 for fact in [&attempt, &segment] {
                     assert_eq!(fact["run_id"], MARKED_RUN);
-                    assert_eq!(fact["admission_id"], MARKED_ID);
+                    assert_eq!(fact["admission_id"], expected_admission);
                     assert_eq!(fact["auth_selection"], "apikey:moved");
                 }
                 assert_eq!(segment["usage"]["input_tokens"], 3);
-                (attempt, segment)
+                (
+                    to_vec(&facts.attempts).unwrap(),
+                    to_vec(&facts.segments).unwrap(),
+                )
             };
             let before = read_facts(&session).await;
             session.close().await.unwrap();

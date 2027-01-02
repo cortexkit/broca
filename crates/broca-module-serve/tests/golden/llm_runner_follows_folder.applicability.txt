@@ -1,19 +1,19 @@
-N/A follows_folder_new_place: missing groups: follows_folder
-N/A follows_folder_missing_direct: missing groups: follows_folder
-N/A follows_folder_missing_queued: missing groups: follows_folder
-N/A follows_folder_file_in_its_place: missing groups: follows_folder
-N/A follows_folder_owner_silent: missing groups: follows_folder
-N/A follows_folder_head_waits: missing groups: follows_folder
-N/A follows_folder_unknown_waits: missing groups: follows_folder
-N/A follows_folder_previously_local_waits: missing groups: follows_folder
-N/A follows_folder_head_queued_waits: missing groups: follows_folder
-N/A follows_folder_unknown_queued_waits: missing groups: follows_folder
-N/A follows_folder_previously_local_queued_waits: missing groups: follows_folder
-N/A follows_folder_known_folderless_runs: missing groups: follows_folder
-N/A follows_folder_head_barrier_silent: missing groups: follows_folder
-N/A follows_folder_head_barrier_restart: missing groups: follows_folder
-N/A follows_folder_head_barrier_old_stamp: missing groups: follows_folder
-N/A follows_folder_head_barrier_direct_start: missing groups: follows_folder
-N/A follows_folder_head_barrier_queued_start: missing groups: follows_folder
-N/A follows_folder_foreign_waits: missing groups: follows_folder
-N/A follows_folder_foreign_queued_waits: missing groups: follows_folder
+PASS follows_folder_new_place
+PASS follows_folder_missing_direct
+TEST_HOOKS follows_folder_missing_queued: adapter cannot arrange the MissingBeforeQueuedStart workdir fixture
+PASS follows_folder_file_in_its_place
+TEST_HOOKS follows_folder_owner_silent: adapter cannot arrange the OwnerSilent workdir fixture
+TEST_HOOKS follows_folder_head_waits: adapter cannot arrange the Head empty scope
+TEST_HOOKS follows_folder_unknown_waits: adapter cannot arrange the Unknown empty scope
+PASS follows_folder_previously_local_waits
+TEST_HOOKS follows_folder_head_queued_waits: adapter cannot arrange the Head empty scope
+TEST_HOOKS follows_folder_unknown_queued_waits: adapter cannot arrange the Unknown empty scope
+PASS follows_folder_previously_local_queued_waits
+PASS follows_folder_known_folderless_runs
+TEST_HOOKS follows_folder_head_barrier_silent: adapter cannot open a route at a newer workdir epoch
+TEST_HOOKS follows_folder_head_barrier_restart: adapter cannot open a route at a newer epoch while the scope service is silent
+N/A follows_folder_head_barrier_old_stamp: The real daemon makes a superseded scope route stale before the request reaches the runner
+TEST_HOOKS follows_folder_head_barrier_direct_start: adapter cannot hold a start between its folder check and its first run record
+TEST_HOOKS follows_folder_head_barrier_queued_start: adapter cannot hold a start between its folder check and its first run record
+TEST_HOOKS follows_folder_foreign_waits: adapter cannot import a session with a foreign workdir and a silent owner
+TEST_HOOKS follows_folder_foreign_queued_waits: adapter cannot import a session with a foreign workdir and a silent owner

@@ -307,9 +307,7 @@ impl<B: SessionBackend> Session<B> {
             .or(root.map(|root| root.last_seq))
             .unwrap_or(found.from);
         let mut conversation = found.conversation;
-        conversation
-            .seal_window(keep_through + 1, None)
-            .map_err(|error| SessionError::Fold(format!("conversation: {error:?}")))?;
+        conversation.seal_window(keep_through + 1, None);
         conversation.session = self.conversation.session;
         Ok(Plan {
             from: found.from,

@@ -3,6 +3,17 @@ use super::{json, sibling_bin, sleep, Duration, HarnessError, Instant, Path, Val
 pub(super) const PARENT_MODULE: &str = "conformance-payer-parent";
 pub(super) const LATE_PARENT_MODULE: &str = "conformance-payer-late-parent";
 
+pub(super) fn clear_owner_control(root: &Path, owner: &str) -> Result<(), HarnessError> {
+    let path = root.join(format!("{owner}-control.json"));
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(HarnessError::new(format!(
+            "clearing {owner}'s explicit scope sync: {error}"
+        ))),
+    }
+}
+
 /// Send a single real scope sync through the owner module's registered connection. A fresh
 /// owner after daemon exec has no polling file that could publish the old payer first.
 pub(super) async fn sync_owner(
@@ -32,6 +43,9 @@ pub(super) async fn sync_owner(
                     && matches!(event["kind"].as_str(), Some("control_response" | "error"))
             });
         if let Some(response) = response {
+            // A cold stub reads any command already on disk. Acknowledged commands are not
+            // the owner's current table and must not be sent on the next connection.
+            clear_owner_control(root, owner)?;
             if response["kind"] == "control_response"
                 && response["body_json"]["op"] == "scope.sync"
                 && response["body_json"]["generation"] == generation
@@ -46,6 +60,7 @@ pub(super) async fn sync_owner(
             )));
         }
         if Instant::now() >= deadline {
+            clear_owner_control(root, owner)?;
             return Err(HarnessError::new(format!(
                 "{owner} did not answer scope.sync generation {generation}; request: {body}; events: {:?}",
                 std::fs::read_to_string(events),
@@ -145,4 +160,33 @@ impl subc_client_rs::ModuleHandler for ScopeReader {
     ) -> subc_client_rs::HandlerOutcome {
         unreachable!("scope reader does not provide any application methods")
     }
+}
+
+#[tokio::test]
+async fn completed_scope_sync_is_not_left_for_the_next_owner_connection() {
+    let root = broca_test_support::scratch_root()
+        .join(format!("explicit-scope-sync-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let request = root.join("owner-control.json");
+    let events = root.join("owner-scope-events.jsonl");
+    for generation in [2, 3] {
+        assert!(!request.exists());
+        let records = json!([]);
+        let sync = sync_owner(&root, "owner", &records, generation);
+        let acknowledge = async {
+            let request =
+                broca_test_support::wait_until("the explicit scope sync is written", || async {
+                    let bytes = std::fs::read(&request).map_err(|error| error.to_string())?;
+                    serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
+                })
+                .await;
+            assert_eq!(request["body"]["generation"], generation);
+            let reply = json!({"kind":"control_response","corr":request["corr"],"body_json":{"op":"scope.sync","generation":generation,"results":[]}});
+            std::fs::write(&events, reply.to_string()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(sync, acknowledge);
+        reply.unwrap();
+    }
+    assert!(!request.exists());
+    broca_test_support::remove_rig_dir(&root);
 }

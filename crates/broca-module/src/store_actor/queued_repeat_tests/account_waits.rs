@@ -25,7 +25,7 @@ fn hold(on: bool, rev: u64, at_ms: u64) -> Record {
 }
 
 fn waits(outcome: SendOutcome, run: &str) -> Value {
-    let reply = crate::serve::send_status_reply(outcome, &RunId(run.into()), || None).unwrap();
+    let reply = crate::serve::send_status_reply(outcome, &RunId(run.into()), || Ok(None)).unwrap();
     let value = serde_json::to_value(reply).unwrap();
     let contract: SendReply = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(contract).unwrap(), value);

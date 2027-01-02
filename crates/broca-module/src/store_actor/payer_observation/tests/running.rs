@@ -137,6 +137,12 @@ async fn a_running_claim_is_revoked_only_by_a_synced_lock_and_the_run_folds_it_i
 
 #[tokio::test]
 async fn a_lock_does_not_resume_a_paused_run() {
+    if !crate::billing_owner::switch_tests::both_billing_modes_in_children(concat!(
+        module_path!(),
+        "::a_lock_does_not_resume_a_paused_run"
+    )) {
+        return;
+    }
     let mut actor = unfinished().await;
     let executor = Arc::new(fixtures::executor(Vec::new(), None));
     actor.executor = executor.clone();
@@ -150,6 +156,7 @@ async fn a_lock_does_not_resume_a_paused_run() {
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })],
             true,
@@ -163,12 +170,19 @@ async fn a_lock_does_not_resume_a_paused_run() {
     drop(handle);
     let session = guarded(actor.serve_with_idle(commands, None)).await;
     assert_eq!(answer.await.unwrap(), OwnerPayerReply::Locked);
-    assert_eq!(session.next_seq(), before + 1);
     assert!(executor.provider.inner.calls().is_empty());
-    assert_eq!(
-        session.operations.run.as_ref().unwrap().paused,
-        Some(PauseReason::ToolHeld)
-    );
+    let records = session.records_from(before).await.unwrap();
+    let run = session.operations.run.as_ref().unwrap();
+    assert!(matches!(&records[0].1, Record::BillingBinding(binding) if binding.changed()));
+    if crate::billing_owner::bills_linked_chats() {
+        assert!(matches!(&records[1..], [(_, Record::RunEnd(end))]
+            if end.run_id == RUN && end.reason == broca_protocol::RunFinishReason::Error
+                && end.error.as_ref().is_some_and(|error| error.parse()["provider_code"] == "billing_owner_changed")));
+    } else {
+        assert_eq!(records.len(), 1);
+        assert_eq!(run.paused, Some(PauseReason::ToolHeld));
+        assert_eq!(run.finished, None);
+    }
 }
 
 #[tokio::test]

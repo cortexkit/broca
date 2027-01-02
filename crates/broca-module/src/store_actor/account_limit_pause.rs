@@ -1,4 +1,6 @@
 use super::*;
+
+mod model_return;
 use broca_protocol::{ErrorClass, PauseReason, ProviderError, RunFinishReason};
 use broca_session_store::fold::operations::Resolution;
 
@@ -74,7 +76,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
             run.finished.is_none()
                 && run.cancel.is_none()
-                && run.resolution() == Resolution::Paused(PauseReason::AccountLimit)
+                && (run.resolution() == Resolution::Paused(PauseReason::AccountLimit)
+                    || (run.resolution() == Resolution::Paused(PauseReason::AuthRequired)
+                        && run.pending_model_readmission().is_some()))
         }) else {
             return Ok(None);
         };
@@ -97,6 +101,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     },
                 ),
             );
+        }
+        if run.account_limit_pause.is_none() && run.pending_model_readmission().is_some() {
+            // Reading and waking a return written by a later build must work
+            // even when starting a model change is disabled in this build.
+            return self.current_model_return(run).await;
         }
         let pause: broca_records::record::AccountLimitPause = serde_json::from_value(
             run.account_limit_pause

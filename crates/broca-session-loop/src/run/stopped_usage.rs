@@ -194,6 +194,13 @@ pub(super) async fn crash_attempt<W: Writer>(
     now: u64,
 ) -> Result<Option<Record>, LoopError> {
     let run_id = &admission.run_id;
+    if super::spend_limit::key_search::dispatch_boundary(writer, run_id, step_id)
+        .await?
+        .owns(step_id)
+    {
+        // The earlier boundary chose the prompt; it did not yet authorize a model request.
+        return Ok(None);
+    }
     let records = writer.open_log_records().await?;
     let Some(start) = records.iter().rposition(|(_, record)| {
         matches!(record, Record::StepStart(start) if &start.run_id == run_id && start.step_id == step_id)

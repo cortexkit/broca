@@ -32,7 +32,15 @@ async fn resume_http_fixture_with_response(
 
 async fn resume_http_fixture_with_gate(
     script: impl Fn(&str) -> Option<(u16, String)> + Send + 'static,
-    mut first_reply: Option<tokio::sync::oneshot::Receiver<()>>,
+    first_reply: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> ResumeHttpFixture {
+    let gates = first_reply.into_iter().map(|gate| (0, gate)).collect();
+    resume_http_fixture_with_gates(script, gates).await
+}
+
+async fn resume_http_fixture_with_gates(
+    script: impl Fn(&str) -> Option<(u16, String)> + Send + 'static,
+    mut gates: std::collections::BTreeMap<usize, tokio::sync::oneshot::Receiver<()>>,
 ) -> ResumeHttpFixture {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -67,8 +75,16 @@ async fn resume_http_fixture_with_gate(
             }
             let anthropic = headers.lines().next().unwrap().contains("/messages ");
             let reply = script(&headers);
-            captured.lock().unwrap().push(CapturedResumeRequest { headers, body: bytes[split..split + length].to_vec() });
-            if let Some(release) = first_reply.take() {
+            let index = {
+                let mut captured = captured.lock().unwrap();
+                let index = captured.len();
+                captured.push(CapturedResumeRequest {
+                    headers,
+                    body: bytes[split..split + length].to_vec(),
+                });
+                index
+            };
+            if let Some(release) = gates.remove(&index) {
                 release.await.unwrap();
             }
             let (status, body) = reply.as_ref().map(|(status, body)| (*status, body.as_str())).unwrap_or_else(|| (200,
@@ -199,6 +215,8 @@ struct OpenAiPlatformRouting {
     tierless: std::sync::atomic::AtomicBool,
     /// Routing's description can't be read.
     tiers_unreadable: std::sync::atomic::AtomicBool,
+    #[cfg(all(debug_assertions, feature = "test-clock", feature = "test-hooks"))]
+    other_keys: std::sync::atomic::AtomicBool,
     /// How often a run read routing's description for service levels.
     tier_probes: std::sync::atomic::AtomicUsize,
     /// The level routing answers instead of the one asked for; null leaves it out.
@@ -211,6 +229,21 @@ struct OpenAiPlatformRouting {
 
 #[async_trait::async_trait]
 impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRouting {
+    #[cfg(all(debug_assertions, feature = "test-clock", feature = "test-hooks"))]
+    async fn capability(
+        &self,
+        name: &str,
+    ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
+        use broca_module_serve::routing_capabilities::CapabilitySupport;
+        if name == cortexkit_role_routing::capabilities::ACCOUNT_FOR_OTHER_KEY
+            && self.other_keys.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            CapabilitySupport::Declared
+        } else {
+            CapabilitySupport::Unknown
+        }
+    }
+
     async fn service_tier_supported(&self) -> Result<bool, String> {
         use std::sync::atomic::Ordering::Relaxed;
         self.tier_probes.fetch_add(1, Relaxed);
@@ -248,6 +281,10 @@ impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRou
             assert!(!admission.is_empty() && !decision.is_empty());
             result["admission"] = json!({"id":admission});
             result["reason"] = json!({"decision_id":decision});
+            // A grant says by when its run must have started.
+            let end = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            let end = end.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+            result["pin"] = json!({"admission_valid_until_ms":end});
         }
         if let Some(output) = *self.output_limit.lock().unwrap() {
             result["limits"] = json!({"output_tokens":output,"source":{"output_tokens":{"from":"rule"}}});

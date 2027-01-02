@@ -30,6 +30,7 @@ fn paused_for(reason: PauseReason) -> Record {
         error: None,
         account_limit: None,
         spend_limit: routing,
+        unsettled: None,
         routing_admission: None,
     })
 }

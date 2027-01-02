@@ -120,6 +120,7 @@ fn pause(reason: PauseReason) -> Record {
                 question: SpendLimitQuestion::BudgetOwner,
             })
         }),
+        unsettled: None,
         routing_admission: None,
     })
 }

@@ -47,7 +47,7 @@ mod step_spend;
 pub use account_wait::AccountWaitState;
 pub use harness_freeze::{HarnessExport, HarnessFreeze};
 use model_change::{ModelTransition, Placement as ModelPlacement};
-pub use model_change::{RecordedSettings, SettingsAt};
+pub use model_change::{ModelTrialFrom, RecordedSettings, SettingsAt};
 pub use model_wait::ModelWait;
 pub use service_waits::ServiceWaits;
 pub use session_hold::SessionHoldState;
@@ -1002,7 +1002,11 @@ impl Run {
         self.account_limit_pause.is_some()
             || (matches!(
                 self.paused,
-                Some(PauseReason::SpendLimit | PauseReason::SpendCheck)
+                Some(
+                    PauseReason::SpendLimit
+                        | PauseReason::SpendCheck
+                        | PauseReason::SpendingUnsettled
+                )
             ) && self.provider_call_started)
     }
 
@@ -3301,6 +3305,15 @@ impl Operations {
                     run.answer_check_step = Some(start.step_id);
                 }
                 let keeps_waiting = run.next_start_keeps_waiting();
+                // A repeated start can name the same message and list the steers it did not
+                // place. The next step, not this dispatch of the existing step, takes those steers.
+                let repeats_with_waiting_steers = start.run_id == run.run_id
+                    && run.provider_call_started
+                    && run.completed_steps.checked_add(1) == Some(start.step_id)
+                    && start.mid.is_some()
+                    && start.mid == run.step_mid
+                    && !start.steers.is_empty()
+                    && start.steers.iter().all(|steer| steer.mid.is_none());
                 let replaying_reminder = run.answer_check_step == Some(start.step_id)
                     && run.completed_steps.checked_add(1) == Some(start.step_id);
                 run.step_request = None;
@@ -3313,7 +3326,7 @@ impl Operations {
                 // step. Older readers clear that input on every start, even this replay's.
                 // A reminder goes out unchanged; a steer that arrived meanwhile waits for the
                 // next ordinary step so it is never placed with an optional request.
-                if !keeps_waiting && !replaying_reminder {
+                if !keeps_waiting && !replaying_reminder && !repeats_with_waiting_steers {
                     run.pending_steers.clear();
                 }
                 run.account_limit_pause = None;
@@ -3649,9 +3662,12 @@ impl Run {
                 return;
             }
             Record::AuthRefrozen(row) => &row.run_id,
-            // An unanswered question survives a spending outage or a process restart.
+            // An unanswered question survives a spending wait or a process restart.
             Record::Pause(row)
-                if !matches!(row.reason, PauseReason::SpendCheck | PauseReason::Restart) =>
+                if !matches!(
+                    row.reason,
+                    PauseReason::SpendCheck | PauseReason::SpendingUnsettled | PauseReason::Restart
+                ) =>
             {
                 &row.run_id
             }

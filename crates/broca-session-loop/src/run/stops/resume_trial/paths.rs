@@ -734,3 +734,44 @@ async fn writer_trial_publishes_the_feature_before_the_first_marked_append_only(
     assert_eq!(only_resume(&marked_again).terminal_batch, Some(false));
     assert_eq!(store.read_head(&addr()).await.unwrap(), published);
 }
+
+/// A transport hands over the attempt that a stop cut. It belongs into the chat only when it is of
+/// the step the run is in: one of an earlier step was answered and recorded with that step, so
+/// recording it again would bill it twice.
+#[tokio::test]
+async fn a_handed_over_attempt_counts_only_for_the_step_the_run_is_in() {
+    let store = MemoryBackend::default();
+    let mut session = empty(&store, Cipher::None).await;
+    let model = StubProvider::new(vec![]);
+    let admission = admission(&session, &model);
+    let mut runs = Runs::new(&Shape::production(4), 0);
+    for batch in runs.start(RUN).into_iter().chain(runs.tool_step(RUN, 1, 1)) {
+        session.append(&batch, true).await.unwrap();
+    }
+    assert_eq!(run_state(&session).completed_steps, 1);
+    let parts = MemoryParts::default();
+    for (step_id, counts) in [(1, false), (2, true)] {
+        let seal = broca_core::ShutdownSeal::default();
+        seal.hand_over(
+            StepId(step_id),
+            serde_json::from_value(json!({
+                "attempt": 0,
+                "request_body_len": 10,
+                "request_body_sha256": "0".repeat(64),
+                "http_status": 200,
+                "response_body_len": 0,
+                "response_body_sha256": "0".repeat(64),
+                "outcome": "sealed_in_flight",
+                "ts_ms": NOW,
+                "sent_at_ms": NOW,
+            }))
+            .unwrap(),
+        );
+        let mut seams = seams(&model);
+        seams.shutdown_seal = Some(seal);
+        let record = sealing::handed_over_attempt(&session, &parts, &seams, Some(&admission))
+            .await
+            .unwrap();
+        assert_eq!(record.is_some(), counts, "step {step_id}");
+    }
+}

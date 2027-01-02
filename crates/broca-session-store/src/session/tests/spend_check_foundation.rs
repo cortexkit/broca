@@ -45,6 +45,7 @@ fn spend_check_pause_alone_requires_the_reader_after_reopen_and_seal(cipher: Cip
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })
         };

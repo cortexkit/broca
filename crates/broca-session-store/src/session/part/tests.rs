@@ -18,6 +18,7 @@ mod history_identity;
 mod import_costs;
 mod media_bytes;
 mod numbering;
+mod reading_copies;
 mod refusals;
 
 cipher_tests!(

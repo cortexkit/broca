@@ -20,6 +20,7 @@ impl super::LiveLoopExecutor {
     pub(super) async fn auth_for_extra_request(
         &self,
         config: &broca_records::record::RunConfig,
+        granted_account: Option<&str>,
     ) -> Result<super::AuthResolution, broca_core::RunError> {
         let selection = config.auth_selection.as_ref();
         self.decide_auth_with_account(
@@ -32,6 +33,7 @@ impl super::LiveLoopExecutor {
             None,
             &super::AccountChoice::NotApplicable,
             selection.and_then(|selection| selection.account_decision.as_ref()),
+            granted_account,
             false,
             false,
         )
@@ -53,10 +55,10 @@ pub(super) async fn reserve(
     scope: Option<&SessionScope>,
     request_id: String,
     credential: &str,
-    estimate: Option<u64>,
+    (estimate, must_check): (Option<u64>, bool),
     refresh: bool,
 ) -> Result<Reservation, Blocked> {
-    if estimate == Some(0) {
+    if estimate == Some(0) && !must_check {
         return Ok(Reservation::without_hold(request_id));
     }
     if owner.writes_spend_checks() {

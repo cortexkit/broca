@@ -67,6 +67,7 @@ fn selection(key: &str) -> AuthSelection {
 #[derive(Clone, Copy)]
 enum Action {
     Offer,
+    ForeignOffer,
     Hold(u64),
     Spend(u64),
     Lost,
@@ -89,6 +90,7 @@ struct PaidRouting<'a> {
     enabled: bool,
     budget: Option<broca_session_loop::spend_limit::RunBudget>,
     refuse_at_limit: bool,
+    caller_decided: bool,
 }
 
 impl<'a> PaidRouting<'a> {
@@ -101,6 +103,7 @@ impl<'a> PaidRouting<'a> {
             enabled: true,
             budget: None,
             refuse_at_limit: false,
+            caller_decided: false,
         }
     }
 }
@@ -156,8 +159,12 @@ impl AccountContinue<Box<dyn Provider>> for PaidRouting<'_> {
                     })).unwrap())),
                 })
             }
-            Action::Offer => {
-                let selection = selection(NEW);
+            Action::Offer | Action::ForeignOffer => {
+                let mut selection = selection(NEW);
+                if matches!(action, Action::ForeignOffer) {
+                    selection.account_decision.as_mut().unwrap().admission_id =
+                        Some("another-run".into());
+                }
                 let mut provider = Account::new(
                     NEW,
                     vec![Reply::Answer],
@@ -214,6 +221,14 @@ async fn start(
     let selected = selection(OLD);
     let mut request = request();
     request.refuse_spend_limit = routing.refuse_at_limit;
+    if routing.caller_decided {
+        request.route_decision_id = selected
+            .account_decision
+            .as_ref()
+            .unwrap()
+            .decision_id
+            .clone();
+    }
     let control = broca_core::RunControl {
         auth_selection: Some(selected.clone()),
         ..Default::default()
@@ -240,6 +255,33 @@ async fn start(
     seams.account_continue = Some(routing);
     seams.cancel = cancel;
     broca_session_loop::run::run(writer, parts, admission, &seams).await
+}
+
+#[tokio::test]
+async fn decision_accounts_only_paid_continuation_does_not_dispatch_without_its_own_offer() {
+    for (action, sent) in [
+        (Action::Lost, 1),
+        (Action::ForeignOffer, 1),
+        (Action::Offer, 2),
+    ] {
+        let backend = MemoryBackend::default();
+        let mut store = session(&backend).await;
+        let mut parts = MemoryParts::default();
+        let exchange = Exchange::default();
+        let mut routing = PaidRouting::new(&exchange, &[action], Arc::default());
+        routing.caller_decided = true;
+        start(
+            &mut store,
+            &mut parts,
+            &routing,
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exchange.questions.lock().unwrap().len(), 1);
+        assert_eq!(exchange.sent.lock().unwrap().len(), sent);
+    }
 }
 
 async fn resume_paid(
@@ -625,7 +667,7 @@ fn spend_switch_child(test: &str, refuse: bool) -> bool {
         .env("BROCA_TEST_HOOKS_SPEND_WAIT_V1", "1")
         .env(
             "BROCA_TEST_HOOKS_SPEND_REFUSE_V1",
-            if refuse { "1" } else { "0" },
+            if refuse { "1" } else { "off" },
         )
         .output()
         .unwrap();

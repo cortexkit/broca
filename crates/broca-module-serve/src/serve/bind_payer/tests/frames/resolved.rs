@@ -28,9 +28,9 @@ struct CountedRun {
 impl CountedRun {
     fn new(evidence: ScopeStamp) -> Arc<Self> {
         Arc::new(Self {
+            spending: Arc::new(super::claims::Spending::with_stamp(evidence.clone())),
             evidence,
             observed: AtomicUsize::new(0),
-            spending: Arc::default(),
             provider: StubProvider::new(vec![vec![
                 NormalizedEvent::Control(ProviderControl::AssistantMessage {
                     message: AssistantMessage {
@@ -308,6 +308,41 @@ async fn closed_no_scope_bind_does_not_override_the_legacy_linked_payer_lock() {
     }
 }
 
+/// A chat that no parent pays for keeps the answers that it had before payers were compared: the
+/// route opens, and a send under another scope or an older epoch gets its own refusal.
+#[tokio::test]
+async fn an_ordinary_chat_binds_under_another_scope_an_older_epoch_or_an_unknown_parent() {
+    for open in [false, true] {
+        let rig = Rig::new(&format!("ordinary-other-scope-{open}")).await;
+        let stored = incumbent(false);
+        rig.seed(Some(&stored_scope()), std::slice::from_ref(&stored), &[])
+            .await;
+        if open {
+            rig.open().await;
+        }
+        let opens = rig.opens.load(Ordering::SeqCst);
+        let ordinary = || {
+            let mut stamp = stamp("incumbent");
+            stamp.billed_to_parent = false;
+            stamp
+        };
+        let mut older = ordinary();
+        older.scope_epoch -= 1;
+        let mut other = ordinary();
+        other.scope_ref = "fixture-other-scope".into();
+        let mut pending = ordinary();
+        pending.parent_state = Some(ParentState::Pending);
+        let mut peer = Peer::connect(&rig, long_window()).await;
+        for (corr, stamp) in [(BIND, older), (BIND + 1, other), (BIND + 2, pending)] {
+            peer.bind(&rig, corr, stamp).await;
+            acknowledged(&peer.recv().await, corr);
+        }
+        assert_eq!(rig.opens.load(Ordering::SeqCst), opens, "open: {open}");
+        rig.records(std::slice::from_ref(&stored)).await;
+        peer.finish().await;
+    }
+}
+
 async fn tear_log(rig: &Rig, cipher: Cipher) -> PathBuf {
     let mut stored = rig.create_with(&Rig::deployment().creating(cipher)).await;
     let mut records = vec![Record::BillingBinding(incumbent(true))];
@@ -451,7 +486,7 @@ async fn closed_unfinished_store_change_is_cleaned_by_the_opener() {
 }
 
 #[tokio::test]
-async fn closed_frozen_chat_refuses_until_the_move_is_called_off() {
+async fn a_closed_frozen_chat_binds_unchanged_and_compares_once_the_move_is_called_off() {
     for cipher in Cipher::ALL {
         let rig = Rig::new(&format!("frame-frozen-{}", cipher.label())).await;
         let original = incumbent(true);
@@ -467,9 +502,10 @@ async fn closed_frozen_chat_refuses_until_the_move_is_called_off() {
         .await;
         let before = rig.position().await;
         let mut peer = Peer::connect(&rig, long_window()).await;
+        // Without this route nobody could call the move off, and the chat would stay frozen.
         peer.bind(&rig, BIND, stamp("changed")).await;
-        refused(&peer.recv().await, BIND);
-        peer.route_probe(BIND, false).await;
+        acknowledged(&peer.recv().await, BIND);
+        peer.route_probe(BIND, true).await;
         assert_eq!(rig.position().await, before);
         assert_eq!(rig.opens.load(Ordering::SeqCst), 0);
 
@@ -560,6 +596,42 @@ fn request_error(reply: &Frame, code: &str) {
 
 #[tokio::test]
 async fn closed_terminal_routes_answer_old_requests_without_model_or_payer_work() {
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    {
+        const CHILD: &str = "BROCA_TERMINAL_PAYER_TEST_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            assert_eq!(
+                broca_module::billing_owner::bills_linked_chats(),
+                mode == "1"
+            );
+        } else {
+            let (_, test) = concat!(
+                module_path!(),
+                "::closed_terminal_routes_answer_old_requests_without_model_or_payer_work"
+            )
+            .split_once("::")
+            .unwrap();
+            for mode in ["off", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test, "--nocapture"])
+                    .env(CHILD, mode)
+                    .env("BROCA_TEST_HOOKS_BILLING_OWNER_V1", mode)
+                    .env("BROCA_TEST_HOOKS_SPEND_WAIT_V1", "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success()
+                        && stdout
+                            .lines()
+                            .any(|line| line.starts_with("test result: ok. 1 passed;")),
+                    "expected one passing child for {test} (billing {mode})\n{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+    }
     for cipher in Cipher::ALL {
         for fate in [Fate::Left, Fate::Expired, Fate::PolicyDeleted] {
             let incoming = stamp("new-incarnation-payer");
@@ -648,6 +720,7 @@ async fn closed_terminal_routes_answer_old_requests_without_model_or_payer_work(
             }
             assert_eq!(peer.scope_lookups, 0);
             assert_eq!(run.observed.load(Ordering::SeqCst), 0);
+            assert_eq!(run.spending.payer_observations(), 0);
             assert_eq!(run.spending.0.load(Ordering::SeqCst), 0);
             assert!(run.provider.calls().is_empty());
             if !matches!(fate, Fate::Left) {
@@ -663,6 +736,10 @@ async fn closed_terminal_routes_answer_old_requests_without_model_or_payer_work(
                 assert_ne!(stored.head().incarnation, old_incarnation);
                 assert_eq!(stored.head().cipher(), cipher);
                 assert_eq!(run.provider.calls().len(), 1);
+                assert_eq!(
+                    run.spending.payer_observations(),
+                    usize::from(broca_module::billing_owner::bills_linked_chats())
+                );
             }
             peer.finish().await;
         }

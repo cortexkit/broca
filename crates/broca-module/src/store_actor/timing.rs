@@ -93,6 +93,7 @@ impl Event {
             | Self::SignInsChanged
             | Self::RoutingChanged
             | Self::SpendLimit
+            | Self::SpendRepeat(_)
             | Self::SpendRosterChanged
             | Self::QueuedSend
             | Self::QueuedExpiry

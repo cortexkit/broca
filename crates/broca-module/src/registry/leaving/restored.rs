@@ -29,10 +29,13 @@ pub(crate) async fn unused_since_restore<B: broca_session_store::backend::Sessio
         return Ok(false);
     }
     // A restart can cut a thaw after the writer opens but before it writes HarnessThawed.
-    // The writer's generation alone changes nothing about the chat. A gap between ledger
-    // records matters, though: it can contain a newer transcript message.
+    // The writer's generation alone changes nothing about the chat, and neither does the payer
+    // that is noted when its owner binds again. A gap between ledger records matters, though:
+    // it can contain a newer transcript message.
+    let unused =
+        |record: &Record| matches!(record, Record::WriterOpened(_) | Record::BillingBinding(_));
     let tail = view
-        .ledger_tail_until(|record| !matches!(record, Record::WriterOpened(_)))
+        .ledger_tail_until(|record| !unused(record))
         .await
         .map_err(unavailable)?;
     let mut next = view.next_seq();
@@ -40,7 +43,7 @@ pub(crate) async fn unused_since_restore<B: broca_session_store::backend::Sessio
         if seq.checked_add(1) != Some(next) {
             return Ok(false);
         }
-        if !matches!(record, Record::WriterOpened(_)) {
+        if !unused(&record) {
             return Ok(matches!(record, Record::RestoreBoundary(_)));
         }
         next = seq;

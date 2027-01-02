@@ -35,6 +35,7 @@ fn send_wait_selection_depends_on_the_going_run_and_the_recorded_order() {
                 promoted_into,
                 services: ServiceWaits::default(),
                 account_wait: Some(&LIMIT),
+                unsettled: None,
             };
             for going in [true, false, true, false] {
                 let context = WaitContext {
@@ -82,6 +83,7 @@ fn send_wait_clock_only_filters_account_next_and_never_ends_or_unmasks_a_send() 
         promoted_into: None,
         services: ServiceWaits::default(),
         account_wait: None,
+        unsettled: None,
     };
     let wait = |facts: &PendingWaits<'_>, joins, now| {
         context

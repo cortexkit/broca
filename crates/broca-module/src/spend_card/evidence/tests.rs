@@ -157,6 +157,7 @@ fn pause(run: &str, request: &str, question: &serde_json::Value) -> Record {
         ts_ms: None,
         error: None,
         account_limit: None,
+        unsettled: None,
         routing_admission: None,
         spend_limit: Some(
             serde_json::from_value(json!({

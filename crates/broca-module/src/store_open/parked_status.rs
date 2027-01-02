@@ -222,7 +222,8 @@ impl StoreRuntime {
             if let (Some(facts), Some((addr, cached))) = (facts, &position) {
                 let source =
                     StatusSource::<broca_session_store::backend::LocalBackend>::memo(&facts)
-                        .with_deletion_generation(deletion_generation);
+                        .with_deletion_generation(deletion_generation)
+                        .with_cache(Some(&self.cache));
                 let reply = Box::pin(self.read_status_source(class, addr, &source, request)).await;
                 if send {
                     self.parked_status.lock().sends.count(reply.is_some());
@@ -315,7 +316,9 @@ impl StoreRuntime {
         {
             return None;
         }
-        let source = StatusSource::ledger(&ledger).with_deletion_generation(deletion_generation);
+        let source = StatusSource::ledger(&ledger)
+            .with_deletion_generation(deletion_generation)
+            .with_cache(Some(&self.cache));
         let reply = Box::pin(self.read_status_source(class, &addr.0, &source, request)).await?;
         // A queued send can come to need recovery just because time passed (it expires), with no
         // new record. Don't keep status facts read at a position where that can happen.
@@ -362,7 +365,9 @@ impl StoreRuntime {
         .await
         .ok()??;
         let ledger = ClosedProjection::new(ledger);
-        let source = StatusSource::ledger(&ledger).with_deletion_generation(deletion_generation);
+        let source = StatusSource::ledger(&ledger)
+            .with_deletion_generation(deletion_generation)
+            .with_cache(Some(&self.cache));
         Box::pin(self.read_status_source(class, &addr.0, &source, request)).await
     }
 

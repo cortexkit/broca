@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Leave linked-session billing off until every participant can enforce the same payer.
-pub const BILLS_LINKED_CHATS: bool = false;
+/// A side chat that the service links to a parent scope, such as a Fonso's summaries, is paid by that parent and
+/// stops at its spending limit. A build with this off treats it as an ordinary chat.
+pub const BILLS_LINKED_CHATS: bool = true;
 
-#[cfg(all(test, debug_assertions, feature = "test-hooks"))]
+#[cfg(test)]
 #[path = "billing_owner/switch_tests.rs"]
-mod switch_tests;
+pub(crate) mod switch_tests;
 
 const _: () = assert!(
     !BILLS_LINKED_CHATS || crate::spend_card::WAITS_FOR_SPENDING_CHECKS,
@@ -20,14 +21,16 @@ const _: () = assert!(
 
 pub fn bills_linked_chats() -> bool {
     #[cfg(all(debug_assertions, feature = "test-hooks"))]
-    if std::env::var_os("BROCA_TEST_HOOKS_BILLING_OWNER_V1").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-    {
-        assert!(
-            crate::spend_card::waits_for_spending_checks(),
-            "linked chats require the stored spending check wait"
-        );
-        return true;
+    match std::env::var("BROCA_TEST_HOOKS_BILLING_OWNER_V1").as_deref() {
+        Ok("1") => {
+            assert!(
+                crate::spend_card::waits_for_spending_checks(),
+                "linked chats require the stored spending check wait"
+            );
+            return true;
+        }
+        Ok("off") => return false,
+        _ => {}
     }
     BILLS_LINKED_CHATS
 }

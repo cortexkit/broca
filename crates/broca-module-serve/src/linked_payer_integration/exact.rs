@@ -7,6 +7,12 @@ use std::path::PathBuf;
 
 #[path = "exact/cut.rs"]
 mod cut;
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+#[path = "exact/expiry.rs"]
+mod expiry;
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+#[path = "exact/key_search.rs"]
+mod key_search;
 
 struct PaidRun {
     root: PathBuf,
@@ -242,6 +248,38 @@ async fn linked_two_steps_ask_the_payer_for_each_question_on_one_hold() {
     );
     serve.close().await;
     fixture.budget.finish().await;
+}
+
+/// A summary that was refused at a full limit goes out again with a sign-in that its plan covers.
+/// Such a step is never put to the Spending Tracker, so a full limit can't refuse it, but every
+/// request still needs the parent's confirmation.
+#[tokio::test]
+async fn linked_steps_on_a_covered_sign_in_ask_the_payer_and_not_the_tracker() {
+    if !run_catalog_drift_child("linked_payer_integration::exact::linked_steps_on_a_covered_sign_in_ask_the_payer_and_not_the_tracker")
+        || !broca_module::billing_owner::bills_linked_chats()
+        || !broca_session_loop::paid_extras::enabled() {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let fixture = PaidRun::new("linked-covered", Cipher::None, vec![]).await;
+    let mut row = openai_alias_row(OPENAI_ALIAS, &["openai"]);
+    row["charge_basis"] = json!("subscription_included");
+    row["charge_basis_source"] = json!("override");
+    list_rows(&fixture.budget.listing, vec![row], "linked-covered");
+    let (mut serve, _) = fixture.open().await;
+    let run = PaidRun::send(&mut serve).await;
+    let result = tier_reply(&ended(&mut serve, &run).await);
+    assert_eq!(result["result"]["state"], "completed", "{result}");
+    assert_eq!(fixture.model_calls(), 2);
+    assert!(fixture.budget.verdicts().is_empty());
+    assert!(fixture.budget.releases().is_empty());
+    assert_eq!(
+        fixture.service.seen.load(Ordering::SeqCst),
+        6,
+        "creation, start, and for each step its check and its send"
+    );
+    serve.close().await;
+    fixture.budget.finish_without_known_hold().await;
 }
 
 #[tokio::test]

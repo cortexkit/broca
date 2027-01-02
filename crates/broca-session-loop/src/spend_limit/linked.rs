@@ -144,7 +144,7 @@ impl<'a, W: Writer, O: PayerObservationSource> LinkedReservation<'a, W, O> {
         run_id: &str,
         step: u64,
         nth: u32,
-        price: u64,
+        price: impl Into<Option<u64>>,
     ) -> LinkedResult<bool> {
         self.checked_writer = false;
         let budget = self.budget;
@@ -162,7 +162,7 @@ impl<'a, W: Writer, O: PayerObservationSource> LinkedReservation<'a, W, O> {
                     step,
                     nth,
                     selection,
-                    estimate: price,
+                    estimate: price.into(),
                 },
                 &mut *self,
             )
@@ -247,5 +247,55 @@ impl<W: Writer, O: PayerObservationSource> Questions for &mut LinkedReservation<
             }
         }
         Ok(reply)
+    }
+
+    async fn unpriced(
+        &mut self,
+        budget: &RunBudget,
+        request: UnpricedVerdictRequest,
+        deadline: Instant,
+    ) -> LinkedResult<BudgetReply> {
+        require_id_length(&request.request_id)?;
+        let permit = self.permit(budget, deadline).await?;
+        budget.check_target(&permit)?;
+        let confirmation = self
+            .writer
+            .payer_confirmation()
+            .ok_or(CheckedNonpayment::NoConfirmation)?;
+        let issuer = OnceLock::new();
+        let note_issuer = |module: &str| {
+            let _ = issuer.set(module.to_owned());
+        };
+        match budget
+            .owner
+            .checked_unpriced_verdict(
+                permit,
+                confirmation,
+                request,
+                CheckedQuestion::LinkedFallback(&note_issuer),
+                deadline,
+            )
+            .await?
+        {
+            CheckedUnpricedReply::NeedsPriced(_) => Ok(BudgetReply::Unavailable),
+            CheckedUnpricedReply::Reply(reply) => {
+                if budget.writes_spend_checks() {
+                    if let (Some(issuer), BudgetReply::Answer(answer)) = (issuer.get(), &reply) {
+                        if let Verdict::Allow {
+                            hold_id: Some(hold),
+                            hold_expires_at_ms,
+                        } = answer.as_ref()
+                        {
+                            budget.exact_hold_answer(
+                                issuer,
+                                Some(hold.clone()),
+                                *hold_expires_at_ms,
+                            );
+                        }
+                    }
+                }
+                Ok(reply)
+            }
+        }
     }
 }

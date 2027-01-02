@@ -421,6 +421,20 @@ fn written_under(operations: &Operations) -> Option<ViewRef> {
 }
 
 impl<W: Writer> Writer for Placed<'_, W> {
+    async fn commit_model_sending(
+        &mut self,
+        sending: crate::model_change::Sending,
+    ) -> Result<Option<(u64, Record)>, SessionError> {
+        self.inner.commit_model_sending(sending).await
+    }
+
+    async fn adopt_model_budget(
+        &mut self,
+        budget: std::sync::Arc<crate::spend_limit::RunBudget>,
+    ) -> Result<(), SessionError> {
+        self.inner.adopt_model_budget(budget).await
+    }
+
     fn marks_spend_resumes(&self) -> bool {
         self.inner.marks_spend_resumes()
     }
@@ -495,6 +509,9 @@ impl<W: Writer> Writer for Placed<'_, W> {
 
     async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.inner.newest_answered_step().await
+    }
+    async fn key_search_rows(&self, run_id: &str) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.inner.key_search_rows(run_id).await
     }
     async fn responses_reasoning_removals(
         &self,
@@ -768,6 +785,14 @@ impl<W: Writer> Writer for Placed<'_, W> {
         ordinal: u64,
     ) -> Result<std::sync::Arc<broca_protocol::Message>, SessionError> {
         self.inner.window_message_whole(ordinal).await
+    }
+
+    async fn window_messages_whole(
+        &self,
+        ordinals: &[u64],
+    ) -> Result<std::collections::HashMap<u64, std::sync::Arc<broca_protocol::Message>>, SessionError>
+    {
+        self.inner.window_messages_whole(ordinals).await
     }
 
     async fn release(&mut self, blocks: &[(u64, Vec<usize>)]) -> Result<(), SessionError> {

@@ -20,7 +20,9 @@ use broca_provider::credential_refresh::{
 };
 use broca_subc::vault::{ScopedCredential, ScopedList};
 
-use super::{names_another, AuthResolution, LiveLoopExecutor, VaultAuth};
+use super::{
+    names_another, token_keeps_grant, AuthMethod, AuthResolution, LiveLoopExecutor, VaultAuth,
+};
 
 impl LiveLoopExecutor {
     /// How a run admitted with `resolution` renews its token, with the look at the vault's listing
@@ -48,6 +50,7 @@ impl LiveLoopExecutor {
             vault: Arc::clone(vault),
             credential_id,
             renews,
+            granted_account: refresh.granted_account.clone(),
             served_version: Arc::clone(&refresh.served_version),
             at_start,
             incarnation: Mutex::new(incarnation),
@@ -59,6 +62,7 @@ struct ListedSignIn {
     vault: Arc<VaultAuth>,
     credential_id: String,
     renews: SharedSecretRefresher,
+    granted_account: Option<(String, AuthMethod)>,
     served_version: Arc<AtomicU64>,
     /// The listing at hand when the run got its token. The vault's answer with the token is newer,
     /// so this listing can't show that the sign-in was taken away since.
@@ -132,6 +136,7 @@ impl ListedSignIn {
             };
         };
         if token.record_version != version
+            || !token_keeps_grant(&token, id, self.granted_account.as_ref())
             || token
                 .resolved_credential_id
                 .as_ref()

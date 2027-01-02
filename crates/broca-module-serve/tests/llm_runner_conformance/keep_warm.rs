@@ -330,6 +330,34 @@ impl BrocaSubject {
         self.set_clock(&root, end)
     }
 
+    /// Lets a wait of the daemon end although an earlier case fixed its clock. Three steps, so that
+    /// a wait that begins only after the first one ends, too. Real time needs no help.
+    pub(super) async fn pass_fixed_time(
+        &self,
+        root: &Path,
+        step: Duration,
+    ) -> Result<(), HarnessError> {
+        for _ in 0..3 {
+            let control: Value = std::fs::read(root.join("test-clock"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            let Some(now) = control["now_ms"].as_u64() else {
+                return Ok(());
+            };
+            let next = now + u64::try_from(step.as_millis()).unwrap();
+            {
+                let mut fixture = self.shared.keep_warm.lock().unwrap();
+                if fixture.now_ms == Some(now) {
+                    fixture.now_ms = Some(next);
+                }
+            }
+            write_clock(root, next).map_err(|error| HarnessError::new(error.to_string()))?;
+            sleep(Duration::from_millis(300)).await;
+        }
+        Ok(())
+    }
+
     fn set_clock(&self, root: &Path, now: u64) -> Result<(), HarnessError> {
         // Journaled requests take their time from here, so set it before broca can act on it.
         self.shared.keep_warm.lock().unwrap().now_ms = Some(now);

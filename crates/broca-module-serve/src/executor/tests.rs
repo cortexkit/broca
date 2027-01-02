@@ -1956,3 +1956,51 @@ fn only_an_answer_waiting_for_a_saved_reset_asks_again() {
         );
     }
 }
+
+#[test]
+fn continuation_spending_hold_ends_only_the_refusing_run_even_with_a_retry_time() {
+    use broca_protocol::error::AccountContinueAnswer;
+    use broca_protocol::spend_budget::{Period, Scope, SpendLimit, SPEND_LIMIT_REACHED};
+    use broca_protocol::SpendLimitReached;
+    use broca_session_loop::account_move::Answer;
+
+    let detail =
+        SpendLimitReached::new(SpendLimit::new(Scope::Overall, Period::Day, 10, 10, 90_000));
+    let expected_detail = serde_json::to_value(&detail).unwrap();
+    for ask_again in [None, Some(70_000)] {
+        let answer = AccountContinueAnswer {
+            routing_code: SPEND_LIMIT_REACHED.into(),
+            until_ms: ask_again,
+            reason: None,
+            spend_limit: Some(Box::new(detail.clone())),
+        };
+        let Answer::SpendDeclined(end) =
+            super::saved_reset::hold::<()>(answer.clone(), ask_again, true)
+        else {
+            panic!("the confirmed spending limit must end the run instead of waiting until {ask_again:?}");
+        };
+        assert_eq!(end.error()["provider_code"], SPEND_LIMIT_REACHED);
+        assert_eq!(end.error()["detail"], expected_detail);
+
+        match (
+            ask_again,
+            super::saved_reset::hold::<()>(answer, ask_again, false),
+        ) {
+            (None, Answer::Hold(answer)) => {
+                assert_eq!(answer.spend_limit.as_deref(), Some(&detail));
+            }
+            (
+                Some(expected),
+                Answer::AskAgain {
+                    at_ms,
+                    answer,
+                    refusal: false,
+                },
+            ) => {
+                assert_eq!(at_ms, expected);
+                assert_eq!(answer.spend_limit.as_deref(), Some(&detail));
+            }
+            _ => panic!("an ordinary run keeps the continuation hold"),
+        }
+    }
+}

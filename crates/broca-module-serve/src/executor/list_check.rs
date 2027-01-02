@@ -24,10 +24,11 @@ use super::{send_start::SendStart, LiveLoopExecutor};
 /// too ends a run whose list is gone before messages that wait for the step count as delivered.
 struct ListedRun {
     media: Option<Arc<dyn ModelCallReady>>,
-    list: Arc<dyn BeforeAttempt>,
+    list: Option<Arc<dyn BeforeAttempt>>,
     sender_retry: bool,
     /// The new or queued send whose run is about to start, with the trust id of the run's list.
     send: Option<(Arc<SendStart>, Option<String>)>,
+    admission_end: Option<u64>,
 }
 
 #[async_trait]
@@ -40,14 +41,27 @@ impl ModelCallReady for ListedRun {
     }
 
     async fn may_start_run(&self) -> Result<(), RunError> {
-        match &self.send {
-            Some((send, list)) => send.may_start(list.as_deref()).await,
-            None => Ok(()),
+        if let Some((send, list)) = &self.send {
+            send.may_start(list.as_deref()).await?;
         }
+        // The vault read, catalog recheck and preparation can outlast the reservation.
+        // A started run does not consult this deadline on its later steps.
+        if self
+            .admission_end
+            .is_some_and(|end| super::epoch_millis().max(0) as u64 >= end)
+        {
+            return Err(RunError::RoutingUnavailable(
+                broca_core::RoutingUnavailable::unreachable(),
+            ));
+        }
+        Ok(())
     }
 
     async fn may_start_step(&self) -> Result<(), ProviderError> {
-        self.list.check().await
+        match &self.list {
+            Some(list) => list.check().await,
+            None => Ok(()),
+        }
     }
 
     /// Looking whether a sign-in is back sends nothing, so only its sender's retry ends the run
@@ -55,7 +69,7 @@ impl ModelCallReady for ListedRun {
     /// before its next step when there are none to take.
     async fn may_resume_sign_in(&self) -> Result<(), ProviderError> {
         match self.sender_retry {
-            true => self.list.check().await,
+            true => self.may_start_step().await,
             false => Ok(()),
         }
     }
@@ -156,15 +170,20 @@ impl LiveLoopExecutor {
         list: Option<&str>,
         control: &RunControl,
         send: Option<Arc<SendStart>>,
+        admission_end: Option<u64>,
     ) -> Option<Arc<dyn ModelCallReady>> {
-        let Some(reader) = &self.catalog_trust else {
+        if self.catalog_trust.is_none() && admission_end.is_none() {
             return media;
-        };
+        }
+        let reader = self.catalog_trust.as_ref();
         Some(Arc::new(ListedRun {
             media,
-            list: reader.run_check(FrozenListId::known(list)),
+            list: reader.map(|reader| reader.run_check(FrozenListId::known(list))),
             sender_retry: control.sender_retry,
-            send: send.map(|send| (send, list.map(str::to_owned))),
+            send: send
+                .filter(|_| reader.is_some())
+                .map(|send| (send, list.map(str::to_owned))),
+            admission_end,
         }))
     }
 
@@ -193,5 +212,26 @@ impl LiveLoopExecutor {
         let reader = self.catalog_trust.as_ref()?;
         let list = FrozenListId::known(config.trust_id.as_deref());
         reader.run_check(list).check().await.err()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn decision_accounts_only_checks_reservation_at_start_not_at_each_step() {
+        let run = ListedRun {
+            media: None,
+            list: None,
+            sender_retry: false,
+            send: None,
+            admission_end: Some(1),
+        };
+        assert!(matches!(
+            run.may_start_run().await,
+            Err(RunError::RoutingUnavailable(_))
+        ));
+        assert!(run.may_start_step().await.is_ok());
     }
 }

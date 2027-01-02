@@ -575,14 +575,20 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     catalog_trust.attach_status(catalog_conn.clone(), catalog_identity.clone());
     // Overrides the catalog does not serve are named once, against a loaded catalog: now when
     // a last-known-good copy is loaded, otherwise after the first successful refresh.
+    let catalog_poller = CatalogPoller::new(
+        catalog_conn,
+        catalog_identity,
+        Arc::clone(&catalog_cache),
+        Some(catalog_trust.clone()),
+    );
+    let catalog_poller = if broca_session_loop::paid_extras::enabled() {
+        catalog_poller.with_credit_prices()
+    } else {
+        catalog_poller
+    };
     let catalog_poller = Arc::new(provider_overrides.report_unserved(
         &catalog_cache,
-        CatalogPoller::new(
-            catalog_conn,
-            catalog_identity,
-            Arc::clone(&catalog_cache),
-            Some(catalog_trust.clone()),
-        ),
+        catalog_poller,
         broca_module_serve::provider_overrides::warn_unserved_provider_override,
     ));
     let _catalog_poll = spawn_catalog_poll(catalog_poller.clone());
@@ -886,6 +892,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         broca_module::store_open::StoreSlot::awaiting_key(&state_root, None)
             .creating(session_storage.new_sessions()),
     );
+    if store_key_source.is_some() {
+        store_slot.expect_keys();
+    }
     let sweep_store = Arc::clone(&store_slot);
     retention.set_exchange_sweeper(move |now, stopping| {
         let runtime = sweep_store.runtime();

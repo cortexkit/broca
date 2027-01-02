@@ -123,6 +123,7 @@ pub(super) async fn fixture(
         error: None,
         account_limit: None,
         spend_limit: Some(Box::new(spend)),
+        unsettled: None,
         routing_admission: Some(Box::new(evidence)),
     };
     Fixture {

@@ -1,5 +1,6 @@
 use broca_core::billing::PaidCredits;
 use broca_core::system_one_fact::UsageExportSegment;
+use broca_protocol::spend_budget::{Verdict, VerdictRequest};
 use broca_module_serve::account_routing::{RoutingReply, RoutingTransport};
 use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, HoldRelease, Question};
 use broca_store::SqliteStore;
@@ -215,7 +216,11 @@ impl RoutingTransport for RecorderRouting {
     }
 }
 
-/// Observe ownership of a routing hold without pricing a send or issuing a spending verdict.
+/// The hold of a step that bought credit pays when routing placed none at the admission.
+const STEP_HOLD: &str = "recorder-step-hold";
+
+/// Keep the holds that are given back. A step that bought credit pays is asked about: the
+/// answer extends routing's hold, or places one.
 #[derive(Default)]
 struct HoldReleases(Mutex<Vec<(String, String)>>);
 
@@ -233,11 +238,30 @@ impl BudgetOwner for HoldReleases {
         &self,
         _: &BindIdentity,
         _: Option<&broca_protocol::SessionScope>,
-        _: broca_protocol::spend_budget::VerdictRequest,
+        request: VerdictRequest,
         _: Question,
         _: tokio::time::Instant,
     ) -> BudgetReply {
-        panic!("the recorder does not check or quote spend")
+        assert!(
+            broca_session_loop::paid_extras::enabled(),
+            "only a step that bought credit pays is asked about"
+        );
+        let hold = request.hold_id.as_deref().unwrap_or(STEP_HOLD);
+        BudgetReply::answer(Verdict::allow_with_hold(hold, 60_000))
+    }
+
+    /// This owner knows no prices, so a cache refresh that bought credit pays is asked about
+    /// without one.
+    async fn unpriced_verdict(
+        &self,
+        _: &BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        request: broca_protocol::spend_budget::UnpricedVerdictRequest,
+        _: Question,
+        _: tokio::time::Instant,
+    ) -> Option<BudgetReply> {
+        let hold = request.hold_id.as_deref().unwrap_or(STEP_HOLD);
+        Some(BudgetReply::answer(Verdict::allow_with_hold(hold, 60_000)))
     }
 
     async fn release(&self, release: HoldRelease<'_>) -> bool {
@@ -422,8 +446,10 @@ async fn record_admissions(
     let expected_releases: Vec<_> = admissions
         .iter()
         .filter_map(|admission| {
+            let asked = admission.estimate.is_some() && broca_session_loop::paid_extras::enabled();
             admission
                 .hold
+                .or(asked.then_some(STEP_HOLD))
                 .map(|hold| (admission.run.to_owned(), hold.to_owned()))
         })
         .collect();

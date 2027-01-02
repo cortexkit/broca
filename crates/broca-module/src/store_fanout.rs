@@ -54,7 +54,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::fanout::{
     deliver, deliver_from_ring, AttachFrom, ControlEvent, Delivery, DisplaySender, FromCursor,
-    OrderedItem, StepReplay,
+    OrderedItem, StepReplay, SubscribeMode,
 };
 use crate::store_control::{StoreControl, StoreUnit};
 
@@ -297,9 +297,9 @@ impl Publisher {
         self.publish_ordered(reset);
     }
 
-    /// Starts and ends the plain lane's display steps at the records that start and end model
-    /// steps, as they are appended. The ordered lane's messages end as the records that finish
-    /// them are published (see [`DisplaySender::ordered_published`]).
+    /// Tracks the plain lane's step lifetime as its records are appended, including any tool
+    /// batch. The ordered lane ends messages when their finish records are published
+    /// (see [`DisplaySender::ordered_published`]).
     fn display_context(&self, first: u64, records: &[Record]) {
         for (offset, record) in records.iter().enumerate() {
             match record {
@@ -317,7 +317,10 @@ impl Publisher {
                     }
                     *self.display_mid.lock().unwrap() = start.mid.clone();
                 }
-                Record::StepEnd(_) | Record::Pause(_) => self.display.finish_step(),
+                // StepEnd stores the model's answer before its calls run. A subscriber
+                // attaching while those calls are outstanding still needs the step's words.
+                Record::StepEnd(end) if end.call_count == 0 => self.display.finish_step(),
+                Record::BatchEnd(_) | Record::Pause(_) => self.display.finish_step(),
                 Record::RunEnd(_) => {
                     self.display.finish_step();
                     *self.display_mid.lock().unwrap() = None;
@@ -656,18 +659,32 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
         from: AttachFrom,
         sink: mpsc::Sender<Delivery>,
     ) {
-        self.attach_ordered(session, from, sink, false);
+        self.attach_mode(session, from, sink, SubscribeMode::Both);
     }
 
-    /// [`Self::attach`], for a subscriber that opted in to block order when `block_order` is
-    /// set: its stream reads the ordered display lane, merged with the control lane in the order
-    /// both were published (see [`ordered_stream`]).
-    pub(crate) fn attach_ordered(
+    #[cfg(test)]
+    fn attach_ordered(
         &mut self,
         session: &Session<B>,
         from: AttachFrom,
         sink: mpsc::Sender<Delivery>,
         block_order: bool,
+    ) {
+        self.attach_mode(
+            session,
+            from,
+            sink,
+            SubscribeMode::with_block_order(block_order),
+        );
+    }
+
+    /// Attach to the durable stream at its current barrier, with display only when requested.
+    pub(crate) fn attach_mode(
+        &mut self,
+        session: &Session<B>,
+        from: AttachFrom,
+        sink: mpsc::Sender<Delivery>,
+        mode: SubscribeMode,
     ) {
         self.has_live_subscribers();
         // The live projection a subscriber's stream continues from.
@@ -680,7 +697,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
             // the other. While the session's projection is being seeded, its live state may
             // still hold messages whose end the seeding publishes: the subscriber registers once
             // the seeding is done instead.
-            let ordered = block_order.then(|| match publisher.live {
+            let ordered = (mode == SubscribeMode::BlockOrder).then(|| match publisher.live {
                 Live::Seeded(_) => {
                     let epoch = self.display.ordered_epoch();
                     let (rx, replay) = self.display.subscribe_ordered_snapshot();
@@ -729,11 +746,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
                 progress: Arc::clone(&progress),
                 reader: session.stored_records((self.readers)()),
                 identity,
-                display: self.display.clone(),
+                display: (mode != SubscribeMode::Control).then(|| self.display.clone()),
                 publisher: Arc::clone(&self.publisher),
                 cancel: cancel.clone(),
                 live_replay,
-                block_order,
+                mode,
                 ordered,
             },
             sink,
@@ -902,12 +919,11 @@ struct Attach<R> {
     progress: Arc<Progress>,
     reader: StoredRecords<R>,
     identity: CursorIdentity,
-    display: DisplaySender,
+    display: Option<DisplaySender>,
     publisher: Arc<Mutex<Publisher>>,
     cancel: CancellationToken,
     live_replay: Option<oneshot::Receiver<LiveReplay>>,
-    /// The subscriber opted in to block order: see [`StoreFanout::attach_ordered`].
-    block_order: bool,
+    mode: SubscribeMode,
     /// For a subscriber that opted in: its ordered display receiver and the ordered replay, both
     /// taken at the attach point.
     ordered: Option<OrderedAttach>,
@@ -1277,12 +1293,12 @@ async fn subscriber<R: SessionBackend + Send + Sync + 'static>(
 ) -> Option<ParkedSubscription> {
     let mut resume = attach.from;
     let progress = Arc::clone(&attach.progress);
-    let block_order = attach.block_order;
+    let mode = attach.mode;
     subscriber_stream(attach, &sink, &mut resume).await;
     (progress.parking() && !sink.is_closed()).then_some(ParkedSubscription {
         sink,
         from: resume,
-        block_order,
+        mode,
     })
 }
 
@@ -1304,7 +1320,7 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
         publisher,
         cancel,
         live_replay,
-        block_order: _,
+        mode,
         ordered,
     } = attach;
     if let Some(replay) = live_replay {
@@ -1404,31 +1420,36 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
         head,
         from,
     };
-    if let Some(ordered) = ordered {
-        ordered_stream(
-            tail, ordered, &display, &publisher, sink, &cancel, resume, &progress,
-        )
-        .await;
-        return;
-    }
-    let (mut display_rx, snapshot) = display.subscribe_snapshot();
-    for event in snapshot {
-        if event.delta().is_some()
-            && tail
-                .before_display(&publisher, sink, &cancel, resume)
+    // Control-only attaches never subscribe to the display ring or build its snapshot.
+    let mut display_rx = if let Some(display) = display {
+        if let Some(ordered) = ordered {
+            ordered_stream(
+                tail, ordered, &display, &publisher, sink, &cancel, resume, &progress,
+            )
+            .await;
+            return;
+        }
+        let (rx, snapshot) = display.subscribe_snapshot();
+        for event in snapshot {
+            if event.delta().is_some()
+                && tail
+                    .before_display(&publisher, sink, &cancel, resume)
+                    .await
+                    .is_break()
+            {
+                return;
+            }
+            if deliver(sink, &cancel, Delivery::Display(Arc::new(event)))
                 .await
                 .is_break()
-        {
-            return;
+            {
+                return;
+            }
         }
-        if deliver(sink, &cancel, Delivery::Display(Arc::new(event)))
-            .await
-            .is_break()
-        {
-            return;
-        }
-    }
-    let mut display_open = true;
+        Some(rx)
+    } else {
+        None
+    };
     progress.reached(tail.position);
     loop {
         tokio::select! {
@@ -1437,12 +1458,18 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
             _ = cancel.cancelled() => return,
             _ = sink.closed() => return,
             item = tail.recv() => {
+                if mode == SubscribeMode::Control && matches!(item, Ok(LiveItem::Detach)) {
+                    // This is a loss of history continuity, not display ring lag.
+                    let gap = broca_protocol::DisplayEvent::DisplayGap { dropped: 0 };
+                    let _ = deliver(sink, &cancel, Delivery::Display(Arc::new(gap))).await;
+                    return;
+                }
                 if tail.handle(item, sink, &cancel, resume).await.is_break() {
                     return;
                 }
                 progress.reached(tail.position);
             },
-            event = display_rx.recv(), if display_open => match event {
+            event = async { display_rx.as_mut().unwrap().recv().await }, if display_rx.is_some() => match event {
                 Ok(event) => {
                     if event.delta().is_some()
                         && tail.before_display(&publisher, sink, &cancel, resume).await.is_break()
@@ -1461,7 +1488,7 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
                         return;
                     }
                 }
-                Err(broadcast::error::RecvError::Closed) => display_open = false,
+                Err(broadcast::error::RecvError::Closed) => display_rx = None,
             }
         }
     }

@@ -337,9 +337,13 @@ impl StepAttemptBilling {
             BillingEvent::AuthRefrozen {
                 auth_selection,
                 ts_ms,
+                replacement_admission_id,
             } => {
                 self.open.close_segment(false);
                 self.open.config.auth_selection = Some(auth_selection.clone());
+                if replacement_admission_id.is_some() {
+                    self.open.admission_id.clone_from(replacement_admission_id);
+                }
                 self.open.freeze_ts_ms = *ts_ms;
                 self.open.segment_open = true;
             }
@@ -472,7 +476,7 @@ fn share_owners<'s>(
 #[derive(Default)]
 struct RunContext {
     configs: broca_records::settings_timeline::SettingsTimeline<BillingSettings>,
-    model_settings_seen: bool,
+    placement_changes_seen: bool,
     session: Option<BindIdentity>,
     scope: Option<broca_protocol::SessionScope>,
     /// The seq of each refused step's refusal.
@@ -544,9 +548,17 @@ impl RunContext {
                     self.configs.push(framed.seq, settings);
                 }
             }
-            BillingEvent::AuthRefrozen { auth_selection, .. } => {
+            BillingEvent::AuthRefrozen {
+                auth_selection,
+                replacement_admission_id,
+                ..
+            } => {
+                self.placement_changes_seen |= replacement_admission_id.is_some();
                 if let Some(mut settings) = self.configs.latest().cloned() {
                     settings.config.auth_selection = Some(auth_selection.clone());
+                    if replacement_admission_id.is_some() {
+                        settings.admission_id.clone_from(replacement_admission_id);
+                    }
                     self.configs.push(framed.seq, settings);
                 }
             }
@@ -555,7 +567,7 @@ impl RunContext {
                 admission_id,
                 ..
             } => {
-                self.model_settings_seen = true;
+                self.placement_changes_seen = true;
                 self.configs.push(
                     framed.seq,
                     BillingSettings {
@@ -664,9 +676,9 @@ fn attempt_fact(
         fact_id: attempt_fact_id(source_instance_id, session, run_id, attempt.seq),
         run_id: run_id.clone(),
         // Converted legacy histories can have several starts with one id. Their
-        // exports have always named the last start's placement; only an explicit
-        // model change makes the admission part of the attempt's position.
-        admission_id: if context.model_settings_seen {
+        // exports have always named the last start's placement. A model change or explicit
+        // admission replacement instead makes the placement part of the attempt's position.
+        admission_id: if context.placement_changes_seen {
             settings.admission_id.clone()
         } else {
             context

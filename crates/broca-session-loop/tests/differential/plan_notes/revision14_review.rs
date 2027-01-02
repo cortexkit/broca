@@ -23,6 +23,7 @@ fn cut_before_first_attempt(source: Source, run: &str, paused: bool) -> Start {
             error: None,
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         }));
     }

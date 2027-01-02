@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "key_search/rollback_reader.rs"]
+mod rollback_reader;
 use broca_session_store::codec::{Digest, Raw, Value as _};
 use broca_session_store::record::{
     Attempt, KeySearch, KeySearchGrant, KeySearchLimit, KeySearchOutcome, KeySearchStage,
@@ -233,6 +236,7 @@ async fn key_search_reader_recovers_both_wait_pauses_without_a_saved_spend_quest
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             });
             f.actor

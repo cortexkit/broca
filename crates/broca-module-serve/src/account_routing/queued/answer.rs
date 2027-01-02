@@ -267,10 +267,13 @@ impl<'a> PendingAnswer<'a> {
                                 credential_id: pick.credential_id,
                                 method: saved.auth_method,
                                 decision,
+                                admission_valid_until_ms: None,
                                 view_digest: params.candidates.view_digest.clone(),
                                 service_tier_chosen: pick.service_tier_chosen,
                                 budget_hold: pick.budget_hold.map(|hold| {
-                                    super::super::RoutedBudgetHold::from_saved(hold, params)
+                                    Box::new(super::super::RoutedBudgetHold::from_saved(
+                                        hold, params,
+                                    ))
                                 }),
                                 limits: pick.limits,
                             },

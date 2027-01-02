@@ -13,20 +13,20 @@ pub fn ends_at_spend_limit() -> bool {
 
 fn enabled() -> bool {
     #[cfg(all(debug_assertions, feature = "test-hooks"))]
-    if std::env::var_os("BROCA_TEST_HOOKS_SPEND_REFUSE_V1").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-    {
-        return true;
+    match std::env::var("BROCA_TEST_HOOKS_SPEND_REFUSE_V1").as_deref() {
+        Ok("1") => return true,
+        Ok("off") => return false,
+        _ => {}
     }
     ENDS_AT_SPEND_LIMIT
 }
 
 pub fn waits_for_spending_checks() -> bool {
     #[cfg(all(debug_assertions, feature = "test-hooks"))]
-    if std::env::var_os("BROCA_TEST_HOOKS_SPEND_WAIT_V1").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-    {
-        return true;
+    match std::env::var("BROCA_TEST_HOOKS_SPEND_WAIT_V1").as_deref() {
+        Ok("1") => return true,
+        Ok("off") => return false,
+        _ => {}
     }
     WAITS_FOR_SPENDING_CHECKS
 }

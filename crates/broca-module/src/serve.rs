@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use broca_protocol::SendScope;
 use serde::{Deserialize, Serialize};
 
-use crate::fanout::{Delivery, FromCursor};
+use crate::fanout::{Delivery, FromCursor, SubscribeMode};
 use crate::registry::{LineageKey, OpenError};
 
 pub use cortexkit_role_llm_runner::errors::ReplyTooLargeDetail;
@@ -785,7 +785,7 @@ pub fn session_read_response(
 pub(crate) fn send_status_reply(
     outcome: crate::actor::SendOutcome,
     own_run: &broca_protocol::RunId,
-    baseline: impl FnOnce() -> Option<broca_wire::BaselineWire>,
+    baseline: impl FnOnce() -> Result<Option<broca_wire::BaselineWire>, ServeError>,
 ) -> Result<broca_wire::SendReplyWire, ServeError> {
     let (result, delivered, send_awaits) = match outcome {
         crate::actor::SendOutcome::Finished {
@@ -861,9 +861,12 @@ pub(crate) fn send_status_reply(
     let baseline = match &result {
         broca_wire::SendResult::Active { run_id }
         | broca_wire::SendResult::Finished { run_id, .. }
-            if run_id == &own_run.0 =>
+            if run_id == &own_run.0
+                && delivered.as_ref().is_none_or(|receipt| {
+                    receipt.r#as == cortexkit_role_llm_runner::send::delivered_as::TURN
+                }) =>
         {
-            baseline()
+            baseline()?
         }
         _ => None,
     };
@@ -894,6 +897,23 @@ pub(crate) fn planned_baseline(
     manifest: &broca_records::record::PlanManifest,
 ) -> broca_wire::BaselineWire {
     planned_baseline_wire(broca_fetch_plan::baseline_facts(manifest))
+}
+
+/// The first send's frozen baseline, with the declarations this runner can make now.
+pub(crate) fn first_send_baseline(
+    first: broca_core::FirstEpisodeV1,
+    cache: Option<crate::cache::CacheDeclaration>,
+) -> broca_wire::BaselineWire {
+    let mut baseline = match first.plan {
+        Some(plan) => planned_baseline_wire(broca_fetch_plan::baseline_facts_from_plan(
+            &plan,
+            first.tool_names,
+        )),
+        None => broca_wire::BaselineWire::plan_less(first.tool_names, supported_rungs()),
+    };
+    baseline.cache = cache.map(|declaration| declaration.to_wire());
+    crate::plan_notes::declare_baseline(&mut baseline, first.mid_run_apply);
+    baseline
 }
 
 fn planned_baseline_wire(facts: broca_fetch_plan::BaselineFacts) -> broca_wire::BaselineWire {
@@ -1128,6 +1148,7 @@ pub(crate) fn run_status_response_with_reader_policy(
                             | broca_protocol::PauseReason::ToolHeld
                             | broca_protocol::PauseReason::SpendLimit
                             | broca_protocol::PauseReason::SpendCheck
+                            | broca_protocol::PauseReason::SpendingUnsettled
                     )
                 })
                 .map(Into::into),
@@ -1978,12 +1999,22 @@ pub trait ServeHandler: Send + Sync {
         self.send(req).await
     }
 
+    /// Waits for the deployment keys right after the module's start, if `session` needs one
+    /// (see [`crate::store_open::StoreSlot::first_keys_for`]).
+    async fn first_keys_for(&self, _session: &LineageKey) {}
+
     /// Whether guarded replacement intake and draining are enabled on this runner.
     fn selected_turn_enabled(&self) -> bool {
         false
     }
 
     fn follows_folder_enabled(&self) -> bool {
+        false
+    }
+
+    /// Whether the owner is asked for a chat's folder before it starts. The program always asks.
+    /// A rig does only with a run index, where the answers are kept.
+    fn asks_for_folder(&self) -> bool {
         false
     }
 
@@ -2197,6 +2228,25 @@ pub trait ServeHandler: Send + Sync {
     ) -> Result<(), ServeError> {
         let _ = block_order;
         self.subscribe(session, from, sink).await
+    }
+
+    /// Attach with the selected display mode. Implementations must not attach a display receiver
+    /// for a control-only stream.
+    async fn subscribe_mode(
+        &self,
+        session: &LineageKey,
+        from: SubscribeFrom,
+        mode: SubscribeMode,
+        sink: tokio::sync::mpsc::Sender<Delivery>,
+    ) -> Result<(), ServeError> {
+        if mode == SubscribeMode::Control {
+            return Err(ServeError::InvalidParams {
+                field: "lanes".into(),
+                message: "control-only subscriptions are not supported by this handler".into(),
+            });
+        }
+        self.subscribe_ordered(session, from, mode == SubscribeMode::BlockOrder, sink)
+            .await
     }
 
     /// `session.read` — read a durable transcript page without opening a lineage actor or
@@ -3053,8 +3103,20 @@ fn replaced_chat_outcome_unknown_is_a_delivery_unknown_error() {
 
 #[async_trait]
 impl ServeHandler for crate::LineageRegistry {
+    async fn first_keys_for(&self, session: &LineageKey) {
+        crate::LineageRegistry::first_keys_for(self, session).await;
+    }
+
     fn follows_folder_enabled(&self) -> bool {
         crate::store_head::folder_observation::enabled()
+    }
+
+    fn asks_for_folder(&self) -> bool {
+        self.follows_folder_enabled()
+            && (!crate::store_head::folder_observation::RIG
+                || self
+                    .store_runtime()
+                    .is_none_or(|store| store.folder_kernel().is_some()))
     }
 
     async fn head_for_folder(
@@ -3064,7 +3126,7 @@ impl ServeHandler for crate::LineageRegistry {
         scope: &broca_protocol::SendScope,
         workdir: Option<&std::path::Path>,
     ) -> Result<broca_wire::HeadResponse, ServeError> {
-        if self.follows_folder_enabled()
+        if self.asks_for_folder()
             && crate::store_head::owner_folder::owner_route(principal, scope).is_some()
         {
             if let Some(store) = self.store_runtime() {
@@ -3560,17 +3622,22 @@ impl ServeHandler for crate::LineageRegistry {
             }
             absent_send::check_first_send_tools(self, &req).await?;
             crate::send_list::check_before_creating(self, &req.session, &req.list_wait).await?;
-            let first_payer = if billed_to_parent && self.needs_first_payer(&req.session).await? {
-                self.check_first_send_scope(
-                    &req.session,
-                    req.request.principal.as_ref(),
-                    &req.request.scope,
-                )
-                .await?;
-                Some(self.first_payer(&req.request).await?)
-            } else {
-                None
-            };
+            // A notice cannot create a chat. Let ordinary notice admission report the missing
+            // session without asking for the payer of a new one.
+            let notice =
+                req.request.message_marks.get("notice") == Some(&serde_json::Value::Bool(true));
+            let first_payer =
+                if billed_to_parent && !notice && self.needs_first_payer(&req.session).await? {
+                    self.check_first_send_scope(
+                        &req.session,
+                        req.request.principal.as_ref(),
+                        &req.request.scope,
+                    )
+                    .await?;
+                    Some(self.first_payer(&req.request).await?)
+                } else {
+                    None
+                };
             let uploads = crate::uploads::NamedUploads::of(self, &req);
             let outcome = self
                 .route_waiting_submission(
@@ -3997,7 +4064,8 @@ impl ServeHandler for crate::LineageRegistry {
         from: SubscribeFrom,
         sink: tokio::sync::mpsc::Sender<Delivery>,
     ) -> Result<(), ServeError> {
-        self.subscribe_ordered(session, from, false, sink).await
+        self.subscribe_mode(session, from, SubscribeMode::Both, sink)
+            .await
     }
 
     async fn subscribe_ordered(
@@ -4007,22 +4075,38 @@ impl ServeHandler for crate::LineageRegistry {
         block_order: bool,
         sink: tokio::sync::mpsc::Sender<Delivery>,
     ) -> Result<(), ServeError> {
+        self.subscribe_mode(
+            session,
+            from,
+            SubscribeMode::with_block_order(block_order),
+            sink,
+        )
+        .await
+    }
+
+    async fn subscribe_mode(
+        &self,
+        session: &LineageKey,
+        from: SubscribeFrom,
+        mode: SubscribeMode,
+        sink: tokio::sync::mpsc::Sender<Delivery>,
+    ) -> Result<(), ServeError> {
         use crate::actor::SubscribeOutcome;
         let outcome = match from {
             SubscribeFrom::Start => {
-                self.route_subscribe_ordered(session, FromCursor::Start, false, block_order, sink)
+                self.route_subscribe_mode(session, FromCursor::Start, false, mode, sink)
                     .await
             }
             SubscribeFrom::Live => {
-                self.route_subscribe_ordered(session, FromCursor::Start, true, block_order, sink)
+                self.route_subscribe_mode(session, FromCursor::Start, true, mode, sink)
                     .await
             }
             SubscribeFrom::After { wal_seq, sub_index } => {
-                self.route_subscribe_ordered(
+                self.route_subscribe_mode(
                     session,
                     FromCursor::After(broca_core::Cursor::new(wal_seq, sub_index)),
                     false,
-                    block_order,
+                    mode,
                     sink,
                 )
                 .await
@@ -4039,14 +4123,14 @@ impl ServeHandler for crate::LineageRegistry {
                         message: "subscribe cursor has malformed identity".into(),
                     },
                 )?;
-                self.route_subscribe_ordered(
+                self.route_subscribe_mode(
                     session,
                     FromCursor::Resume {
                         cursor: broca_core::Cursor::new(cursor.wal_seq, cursor.sub_index),
                         proof,
                     },
                     false,
-                    block_order,
+                    mode,
                     sink,
                 )
                 .await
@@ -4246,22 +4330,7 @@ impl ServeHandler for crate::LineageRegistry {
     ) -> Option<broca_wire::BaselineWire> {
         self.first_episode(session)
             .filter(|first| &first.episode.run_id == run_id && first.send_id.as_deref() == send_id)
-            .map(|first| {
-                let first = first.episode;
-                let mut baseline = match first.plan {
-                    Some(plan) => planned_baseline_wire(
-                        broca_fetch_plan::baseline_facts_from_plan(&plan, first.tool_names),
-                    ),
-                    None => {
-                        broca_wire::BaselineWire::plan_less(first.tool_names, supported_rungs())
-                    }
-                };
-                baseline.cache = self
-                    .admitted_cache(session, run_id)
-                    .map(|declaration| declaration.to_wire());
-                crate::plan_notes::declare_baseline(&mut baseline, first.mid_run_apply);
-                baseline
-            })
+            .map(|first| first_send_baseline(first.episode, self.admitted_cache(session, run_id)))
     }
 
     async fn session_change_identities(
@@ -4444,8 +4513,23 @@ impl ServeHandler for crate::LineageRegistry {
                 broca_fetch_plan::Refusal::invalid("plan.tool_items"),
             ));
         }
+        // The accepted plan first: it can lack an answer that the one in force still has.
+        let plans: Vec<_> = read
+            .facts
+            .latest_manifest()
+            .into_iter()
+            .chain(read.facts.current_manifest.as_deref())
+            .collect();
         let admitted = admitter
-            .admit(&parsed, session, scope_for_admit)
+            .admit_over(
+                &parsed,
+                broca_fetch_plan::Earlier {
+                    plans: &plans,
+                    refetch: &refetch,
+                },
+                session,
+                scope_for_admit,
+            )
             .await
             .map_err(SessionChangeError::FetchRefused)?;
         if let Some(surface) = broca_fetch_plan::session_change::unsupported_surface(

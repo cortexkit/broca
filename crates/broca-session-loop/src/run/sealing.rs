@@ -188,7 +188,12 @@ where
     }
     let continues = continues_after_cut(run);
     let recover_submit = resolution == Resolution::Resume && run.cancel.is_none();
-    let step_could_be_in_flight = run.open_batch.is_none();
+    let saved_unsent_question = writer.records_model_request_facts()
+        && run.model_change().is_some_and(|change| {
+            change.phase == broca_session_store::record::ModelChangePhase::Asked
+                && change.step_id == run.completed_steps + 1
+        });
+    let step_could_be_in_flight = run.open_batch.is_none() && !saved_unsent_question;
     let admission = frozen_admission(run, parts)?;
     let runner = runner_of_start(writer, parts, &run_id).await?;
     // The closing results message is placed with the facts its run's frozen rules give it, as a

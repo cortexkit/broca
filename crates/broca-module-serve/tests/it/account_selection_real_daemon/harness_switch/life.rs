@@ -8,10 +8,6 @@ use std::collections::BTreeMap;
 /// Where the recorder puts the recording: an absolute path of a folder that doesn't exist yet.
 const RECORD: &str = "BROCA_RECORD_MOVED_CHAT";
 
-/// The project of the recorded chat. Nothing is there; the rig's own folder has another name in
-/// every run.
-const PROJECT: &str = "/example/project";
-
 /// The time in the recorded module, which stands still there.
 const NOW_MS: u64 = 1_767_225_600_000;
 
@@ -241,8 +237,7 @@ fn next_is_none(mut steps: impl Iterator<Item = &'static str>) -> bool {
 
 /// Lives the chat's life once in a module whose clock and ids are the same in every run.
 async fn one_life() -> Option<Files> {
-    let mut switch = Switch::start_repeatable(NOW_MS).await?;
-    switch.rig.project_root = PROJECT.into();
+    let switch = Switch::start_repeatable(NOW_MS).await?;
     let files = switch.live().await;
     switch.finish();
     Some(files)

@@ -107,6 +107,9 @@ pub trait QueuedStartCheck: Send + Sync {
     }
 }
 
+/// Window messages with all their content, by ordinal.
+pub type WholeMessages = std::collections::HashMap<u64, Arc<broca_protocol::Message>>;
+
 /// One call a run's writer makes to the actor that owns the session.
 pub enum Request {
     RequireCycleGuidance {
@@ -143,6 +146,14 @@ pub enum Request {
     CaughtUp {
         reply: Reply<(Missed, bool, bool)>,
     },
+    ModelSending {
+        sending: Box<crate::model_change::Sending>,
+        reply: Reply<(Missed, Option<(u64, Record)>)>,
+    },
+    ModelBudget {
+        budget: Arc<crate::spend_limit::RunBudget>,
+        reply: Reply<()>,
+    },
     SendRecords {
         submission_id: String,
         reply: Reply<(Missed, SendRecords)>,
@@ -165,6 +176,10 @@ pub enum Request {
         reply: Reply<Vec<Record>>,
     },
     NewestAnsweredStep {
+        reply: Reply<Vec<(u64, Record)>>,
+    },
+    KeySearchRows {
+        run_id: String,
         reply: Reply<Vec<(u64, Record)>>,
     },
     ApplyMayEraseNotes {
@@ -263,6 +278,10 @@ pub enum Request {
     WindowMessageWhole {
         ordinal: u64,
         reply: Reply<Arc<broca_protocol::Message>>,
+    },
+    WindowMessagesWhole {
+        ordinals: Vec<u64>,
+        reply: Reply<WholeMessages>,
     },
     Release {
         blocks: Vec<(u64, Vec<usize>)>,
@@ -652,6 +671,14 @@ impl Writer for ActorWriter {
             .await
     }
 
+    async fn key_search_rows(&self, run_id: &str) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.ask(|reply| Request::KeySearchRows {
+            run_id: run_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
     async fn apply_may_erase_notes(&self, generation: u64) -> Result<bool, SessionError> {
         self.ask(|reply| Request::ApplyMayEraseNotes { generation, reply })
             .await
@@ -733,6 +760,32 @@ impl Writer for ActorWriter {
             self.ask(|reply| Request::CaughtUp { reply }).await?;
         self.observe_reader_floor(names_selected_turn, names_refusal_mode);
         self.catch_up(missed)
+    }
+
+    async fn commit_model_sending(
+        &mut self,
+        sending: crate::model_change::Sending,
+    ) -> Result<Option<(u64, Record)>, SessionError> {
+        let (missed, saved) = self
+            .ask(|reply| Request::ModelSending {
+                sending: Box::new(sending),
+                reply,
+            })
+            .await?;
+        self.catch_up(missed)?;
+        if let Some((seq, record)) = &saved {
+            self.fold_own(*seq, std::slice::from_ref(record))?;
+            self.durable_through(*seq);
+        }
+        Ok(saved)
+    }
+
+    async fn adopt_model_budget(
+        &mut self,
+        budget: Arc<crate::spend_limit::RunBudget>,
+    ) -> Result<(), SessionError> {
+        self.ask(|reply| Request::ModelBudget { budget, reply })
+            .await
     }
 
     async fn writer_snapshot(&self) -> Result<WriterSnapshot, SessionError> {
@@ -975,6 +1028,29 @@ impl Writer for ActorWriter {
             .await
     }
 
+    async fn window_messages_whole(&self, ordinals: &[u64]) -> Result<WholeMessages, SessionError> {
+        /// How many messages the session's owner reads for one request, so that a long window
+        /// doesn't keep it from its other work.
+        const TOGETHER: usize = 64;
+        let mut whole = WholeMessages::with_capacity(ordinals.len());
+        let mut released = Vec::new();
+        for &ordinal in ordinals {
+            let message = self.conversation.window_message(ordinal);
+            match message.and_then(|message| message.held()) {
+                Some(held) => {
+                    whole.insert(ordinal, Arc::clone(held));
+                }
+                None => released.push(ordinal),
+            }
+        }
+        for ordinals in released.chunks(TOGETHER) {
+            let ordinals = ordinals.to_vec();
+            let read = self.ask(|reply| Request::WindowMessagesWhole { ordinals, reply });
+            whole.extend(read.await?);
+        }
+        Ok(whole)
+    }
+
     /// Releases the blocks in the run's copy of the window and in the session's, which share
     /// their content: either alone frees nothing.
     async fn release(&mut self, blocks: &[(u64, Vec<usize>)]) -> Result<(), SessionError> {
@@ -1117,6 +1193,7 @@ impl RunLink {
     /// end a message or the run: the message's words then reach subscribers before its end does.
     /// The run sends its display events before it asks for the append, so all of them are in
     /// the channel ahead of the flush request.
+    /// The publisher acknowledges the flush; no control event waits for a subscriber's words.
     pub async fn flush_display(&self, records: &[Record]) {
         if records.iter().any(ends_message) {
             self.flush_all_display().await;
@@ -1244,6 +1321,13 @@ impl RunLink {
                     session.names_refusal_mode(),
                 )));
             }
+            Request::ModelSending { sending, reply } => {
+                let result = session.commit_model_sending(*sending).await;
+                let _ = reply.send(result.map(|saved| (std::mem::take(&mut self.missed), saved)));
+            }
+            Request::ModelBudget { reply, .. } => {
+                let _ = reply.send(Ok(()));
+            }
             Request::SendRecords {
                 submission_id,
                 reply,
@@ -1297,6 +1381,9 @@ impl RunLink {
             Request::NewestAnsweredStep { reply } => {
                 let _ = reply.send(session.newest_answered_step().await);
             }
+            Request::KeySearchRows { run_id, reply } => {
+                let _ = reply.send(session.key_search_rows(&run_id).await);
+            }
             Request::ApplyMayEraseNotes { generation, reply } => {
                 let _ = reply
                     .send(crate::writer::Writer::apply_may_erase_notes(session, generation).await);
@@ -1343,6 +1430,9 @@ impl RunLink {
             }
             Request::WindowMessageWhole { ordinal, reply } => {
                 let _ = reply.send(session.window_message_whole(ordinal).await);
+            }
+            Request::WindowMessagesWhole { ordinals, reply } => {
+                let _ = reply.send(session.window_messages_whole(&ordinals).await);
             }
             Request::Release { blocks, reply } => {
                 let _ = reply.send(session.release(&blocks).await);
@@ -1550,6 +1640,43 @@ mod tests {
         assert_eq!(writer.operations().encode(), session.operations().encode());
     }
 
+    /// The session's owner reads a long window back in portions, and takes other requests between
+    /// them. The messages that the run still holds are not asked for.
+    #[tokio::test]
+    async fn released_messages_are_read_back_in_portions() {
+        let backend = MemoryBackend::default();
+        let mut session = session(&backend).await;
+        let records: Vec<_> = (0..151)
+            .map(|nth| input(&format!("message {nth}")))
+            .collect();
+        session.append(&records, true).await.unwrap();
+        let held = session.conversation().held_messages().unwrap();
+        // The newest message stays in memory.
+        let blocks: Vec<_> = (1..=150).map(|ordinal| (ordinal, vec![0])).collect();
+        session.release(&blocks);
+        let (writer, mut link) = ActorWriter::new(&session, None);
+        let mut portions = Vec::new();
+        let owner = async {
+            while let Some(request) = link.next().await {
+                if let Request::WindowMessagesWhole { ordinals, .. } = &request {
+                    portions.push(ordinals.len());
+                }
+                link.serve(&mut session, request).await;
+            }
+        };
+        let all: Vec<u64> = (1..=151).collect();
+        let whole = tokio::select! {
+            biased;
+            whole = writer.window_messages_whole(&all) => whole.unwrap(),
+            () = owner => unreachable!(),
+        };
+        assert_eq!(whole.len(), held.len());
+        for (ordinal, message) in all.iter().zip(&held) {
+            assert_eq!(&whole[ordinal], message);
+        }
+        assert_eq!(portions, [64, 64, 22]);
+    }
+
     /// A batch that pauses or ends the run is a barrier even when its caller didn't ask for one,
     /// so the actor syncs it before the run reports it durable.
     #[tokio::test]
@@ -1564,6 +1691,7 @@ mod tests {
             error: None,
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         });
         let records = [pause];

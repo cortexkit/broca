@@ -79,6 +79,7 @@ impl Opened {
             error: None,
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         });
         session.append(&[paused], true).await.unwrap();

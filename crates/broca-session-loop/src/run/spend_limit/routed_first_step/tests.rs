@@ -127,7 +127,7 @@ async fn first_step_grant_is_not_confirmed_by_another_hold() {
     let tracker = Arc::new(Tracker::default());
     let budget = tracker.budget();
     budget.exact_hold_answer(ISSUER, Some("another-hold".into()), None);
-    assert!(!confirm_hold(&rig.seams(), &budget, &rig.admission, &grant()).await);
+    assert!(!confirm_hold(&rig.seams(), &budget, &rig.admission, &grant(), false).await);
     assert!(tracker.asks.lock().unwrap().is_empty());
 }
 
@@ -137,7 +137,7 @@ async fn first_step_grant_is_not_confirmed_by_the_same_id_from_another_issuer() 
     let tracker = Arc::new(Tracker::default());
     let budget = tracker.budget();
     budget.exact_hold_answer("another-tracker", Some(HOLD.into()), None);
-    assert!(!confirm_hold(&rig.seams(), &budget, &rig.admission, &grant()).await);
+    assert!(!confirm_hold(&rig.seams(), &budget, &rig.admission, &grant(), false).await);
     assert!(tracker.asks.lock().unwrap().is_empty());
 }
 
@@ -149,7 +149,7 @@ async fn first_step_grant_never_asks_another_running_issuer_to_confirm_it() {
         ..Tracker::default()
     });
     let budget = tracker.budget();
-    assert!(!confirm_hold(&rig.seams(), &budget, &rig.admission, &grant()).await);
+    assert!(!confirm_hold(&rig.seams(), &budget, &rig.admission, &grant(), false).await);
     assert!(tracker.asks.lock().unwrap().is_empty());
 }
 

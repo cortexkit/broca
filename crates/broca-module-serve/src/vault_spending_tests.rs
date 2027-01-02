@@ -698,13 +698,13 @@ async fn spend_limit_timer_waits_for_the_price_after_restart() {
 }
 
 /// A metered key's turn pauses because the Tracker refused its step. After a full restart the
-/// vault says the key is now covered by a plan. That answer does not clear the pause: the
-/// reopened runtime's timer asks the Tracker again under the same step id and amount, and only
-/// the Tracker's approval sends the one model call.
+/// vault says the key is now covered by a plan, so the step costs nothing extra. The reopened
+/// runtime's timer then sends the one model call without another question, and the hold that the
+/// paused turn had placed goes back at its end.
 #[tokio::test]
-async fn spend_limit_cold_wake_asks_the_tracker_even_after_the_key_became_covered() {
+async fn spend_limit_cold_wake_asks_nothing_once_the_key_is_covered() {
     if !run_catalog_drift_child(
-        "vault_spending::spend_limit_cold_wake_asks_the_tracker_even_after_the_key_became_covered",
+        "vault_spending::spend_limit_cold_wake_asks_nothing_once_the_key_is_covered",
     ) {
         return;
     }
@@ -766,9 +766,15 @@ async fn spend_limit_cold_wake_asks_the_tracker_even_after_the_key_became_covere
         refused_estimate, expected,
         "the refused quote priced the bytes later sent"
     );
-    assert_checked(&second.budget.verdicts(), &run, expected);
+    assert_eq!(
+        second.budget.verdicts(),
+        [],
+        "the step costs nothing extra any more, so the limit doesn't hold it up"
+    );
     let budget = second.close().await;
-    budget.finish().await;
+    // This Tracker can't look a placement up again, so nothing names the paused turn's hold any
+    // more, and its expiry ends it. One that can gets it back (see `spend_check_exact`).
+    budget.finish_without_known_hold().await;
     assert_eq!(http.requests.lock().unwrap().len(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }

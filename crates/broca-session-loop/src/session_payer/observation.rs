@@ -33,6 +33,10 @@ pub enum PayerObservationStatus {
     Matched,
     /// The session has a new or existing lock on spending.
     Locked,
+    /// Neither the session nor the bind has a parent that pays, and the two can't be compared:
+    /// the bind names another scope or an older epoch, or its parent isn't known. No payer can
+    /// change by it. Nothing is stored.
+    NothingToCompare,
     ParentPending,
     ParentEnded,
     ScopeEnded,

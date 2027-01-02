@@ -23,6 +23,51 @@ fn applied_refresh() -> Record {
     })
 }
 
+fn model_change(phase: broca_session_store::record::ModelChangePhase) -> Record {
+    Record::ModelChange(Box::new(broca_session_store::record::ModelChange {
+        run_id: "run".into(),
+        generation: 1,
+        phase,
+        step_id: 2,
+        attempt: 0,
+        at_ms: 4,
+        question: None,
+        settings: None,
+        causes: Vec::new(),
+    }))
+}
+
+#[test]
+fn mid_run_model_done_does_not_repeat_the_ride_after_a_crash_without_a_view() {
+    use broca_session_store::record::ModelChangePhase::{Done, Sending};
+    let records = [
+        (1, model_change(Sending)),
+        (2, applied_refresh()),
+        (3, model_change(Done)),
+        (4, restart_pause("run", 9)),
+    ];
+    assert!(staged_model::ride_already_taken(&records, "run", 2));
+    assert_eq!(recovery_ride_in(&records, "run", 2), AfterApply::None);
+}
+
+#[test]
+fn mid_run_model_recovery_done_preserves_the_ride_until_a_view_proves_it_happened() {
+    use broca_session_store::record::ModelChangePhase::{Done, Sending};
+    let sending = (1, model_change(Sending));
+    let pause = (3, restart_pause("run", 9));
+    let done = (4, model_change(Done));
+    assert!(!staged_model::ride_already_taken(
+        &[sending.clone(), pause.clone(), done.clone()],
+        "run",
+        2
+    ));
+    assert!(staged_model::ride_already_taken(
+        &[sending, (2, applied_view(2)), pause, done],
+        "run",
+        2
+    ));
+}
+
 fn attempt(sent_at_ms: Option<u64>) -> Record {
     use broca_session_store::codec::Digest;
     Record::Attempt(Box::new(Attempt {

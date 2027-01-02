@@ -306,6 +306,7 @@ async fn asked<B: broca_session_store::backend::SessionBackend>(
         entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
         class: None,
         store: None,
+        cache: None,
     };
     serde_json::from_slice(&bytes(execute(session, &context, request).await)).unwrap()
 }

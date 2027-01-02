@@ -59,6 +59,7 @@ async fn restart_choice_cut(rig: &SignedOutRig, run_id: &str) -> StoreSession {
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })],
             true,

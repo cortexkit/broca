@@ -53,13 +53,16 @@ pub(crate) mod media_read_pause {
         BeforeLookup,
         LoadingSaved,
         BeforeKeep,
+        /// A read holds the copy that an actor handed out and hasn't read from it yet, and again
+        /// when reading from it has failed.
+        Copy,
     }
 
     tokio::task_local! {
         pub(crate) static PAUSE: (Phase, Arc<Notify>, Arc<Notify>);
     }
 
-    pub(super) async fn at(phase: Phase) {
+    pub(crate) async fn at(phase: Phase) {
         let resume = PAUSE.try_with(|(at, reached, resume)| {
             (*at == phase).then(|| {
                 reached.notify_one();
@@ -216,6 +219,22 @@ impl StoreReadRequest {
                     | Self::RunStatusReply(_)
                     | Self::RunResult(_)
             )
+    }
+
+    /// Whether an actor that can't answer it from memory hands out a copy of its session for it.
+    /// These are the reads that ask for older history, and whose reply says when it failed (see
+    /// [`StoreReadReply::failed`]).
+    pub(crate) fn takes_copy(&self) -> bool {
+        matches!(
+            self,
+            Self::Page(_)
+                | Self::RunStatus(_)
+                | Self::RunStatusReply(_)
+                | Self::RunResult(_)
+                | Self::SendStatus { .. }
+                | Self::Media { .. }
+                | Self::TagLocation(..)
+        )
     }
 
     /// Whether broca reads it for itself: it needs durable records like a caller's read, but
@@ -405,11 +424,31 @@ pub enum StoreReadOutcome {
         /// The compaction state whose token counts the actor's own reads count with, which a
         /// read of the session as stored counts with too, so they aren't counted afresh per read.
         compaction: Option<Arc<broca_core::compaction_v2::session::Session>>,
+        /// What the actor holds at `position`, when it could hand out a copy: loading the same
+        /// from the disk folds the whole open log.
+        copy: Option<Box<SessionView<LocalBackend>>>,
     },
     /// The read can't be answered now. Transient.
     Refused(ServeError),
     /// The actor is closing: read the session as no actor holds it.
     Reopen,
+}
+
+impl StoreReadReply {
+    /// Whether the read gave an error, which a session that moved on under the read can cause.
+    /// `None` for a read whose answer doesn't say.
+    pub(crate) fn failed(&self) -> Option<bool> {
+        Some(match self {
+            Self::Page(answer) => answer.is_err(),
+            Self::RunStatus(answer) => answer.is_err(),
+            Self::RunStatusReply(answer) => answer.is_err(),
+            Self::RunResult(answer) => answer.is_err(),
+            Self::SendStatus(answer) => answer.is_err(),
+            Self::Media(answer) => answer.is_err(),
+            Self::TagLocation(answer) => answer.is_err(),
+            _ => return None,
+        })
+    }
 }
 
 /// The in-flight model step of the run `run_id`, as known by the actor running it; the `step`
@@ -453,6 +492,7 @@ pub struct ReadContext<'a> {
     /// What finds the chat's earlier parts. `None` where nothing can: the read then answers for
     /// the session's own messages alone.
     pub store: Option<&'a crate::store_open::StoreRuntime>,
+    pub(crate) cache: Option<&'a crate::cache::CacheTable>,
 }
 
 impl ReadContext<'_> {
@@ -619,7 +659,8 @@ async fn execute_with_actor<B: SessionBackend>(
                 }
             }
             let source = crate::store_status::StatusSource::session(session)
-                .with_deletion_generation(ctx.deletion_generation);
+                .with_deletion_generation(ctx.deletion_generation)
+                .with_cache(ctx.cache);
             reader
                 .read_send_status_from(
                     &source,
@@ -1042,6 +1083,7 @@ pub async fn answer_in_memory<B: SessionBackend>(
                 entry_speaks_for: ctx.entry_speaks_for.clone(),
                 stream_head: ctx.stream_head,
                 compaction: None,
+                copy: None,
             }
         }
     }

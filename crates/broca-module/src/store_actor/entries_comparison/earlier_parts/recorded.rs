@@ -210,3 +210,59 @@ fn a_recorded_part_reads_as_its_own_module_reads_it() {
         },
     );
 }
+
+/// A part that Third-Party Harnesses 0.1.11 wrote around a picture that nobody has any more. The
+/// import takes it, the message keeps naming the picture, and only its bytes are missing.
+#[test]
+fn a_recorded_part_with_a_lost_picture_keeps_its_message() {
+    on_a_large_stack(
+        "a_recorded_part_with_a_lost_picture_keeps_its_message",
+        || async {
+            use crate::move_in::PartStores;
+
+            let packed = include_str!("../../../../tests/fixtures/sealed-lost-picture.json");
+            let packed: Value = serde_json::from_str(packed).unwrap();
+            let secret = bytes_of_hex(packed["key"]["key"].as_str().unwrap());
+            let id = packed["key"]["id"].as_u64().unwrap() as u16;
+            let deployment = || DeploymentKey::new(id, secret.as_slice().try_into().unwrap());
+            let mut side = side_in(vec![], false, true, IDLE, deployment()).await;
+            for (path, bytes) in packed["files"].as_object().unwrap() {
+                use base64::Engine as _;
+                let bytes = bytes.as_str().unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD.decode(bytes);
+                let path = side.dir.join("closed-history").join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes.unwrap()).unwrap();
+            }
+            let parts = [part(&packed["gone"])];
+            let stores = side.registry.store_runtime().unwrap();
+            let open = PartStores::open(&*stores, &parts[0]).await.unwrap();
+            assert_eq!(open.newest().await.unwrap().ordinal, 1);
+            assert!(open.holds("letter-1").await.unwrap());
+
+            side.key = chat::continuing_locked(&side, &parts, "lost", &deployment()).await;
+            let sha256 = "ab".repeat(32);
+            let asked = json!({"media": "media_refs", "tool_media": "refs"});
+            let read = side.registry.read(read_of(&side.key, 500, &asked)).await;
+            let read = serde_json::to_value(read.unwrap()).unwrap();
+            let picture = &read["messages"][0]["message"]["content"][0];
+            assert_eq!(picture["type"], "media_ref", "{read}");
+            assert_eq!(picture["sha256"], *sha256, "{read}");
+            assert_eq!(picture["byte_size"], 43, "{read}");
+            assert_eq!(picture["mime"], "image/gif", "{read}");
+
+            let request = json!({"form": "display", "limit": 500, "include_sealed": true});
+            let display = history(&side, &side.key, request).await;
+            let row = display["messages"][0]["row"].to_string();
+            assert!(row.contains(&sha256), "{display}");
+
+            let params = json!({"sha256": sha256, "offset": 0, "length": 43});
+            let bytes = side.registry.media_read(&side.key, params).await;
+            let refused = bytes.expect_err("there are no bytes");
+            assert!(
+                matches!(&refused, ServeError::Upload(error) if error.code == "unknown_media"),
+                "{refused:?}"
+            );
+        },
+    );
+}

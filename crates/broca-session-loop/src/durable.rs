@@ -97,6 +97,22 @@ pub struct Durable<'a, W, S> {
 }
 
 impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
+    async fn commit_model_sending(
+        &mut self,
+        sending: crate::model_change::Sending,
+    ) -> Result<Option<(u64, Record)>, SessionError> {
+        if !sending.still_current(self.operations())
+            || sending
+                .valid_until_ms
+                .is_some_and(|end| sending.now_ms >= end)
+        {
+            return Ok(None);
+        }
+        let record = sending.prepare_record(self.parts)?;
+        let first = self.append(std::slice::from_ref(&record), true).await?;
+        Ok(Some((first, record)))
+    }
+
     fn marks_spend_resumes(&self) -> bool {
         self.writer.marks_spend_resumes()
     }
@@ -163,6 +179,9 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
 
     async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.writer.newest_answered_step().await
+    }
+    async fn key_search_rows(&self, run_id: &str) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.writer.key_search_rows(run_id).await
     }
 
     async fn mid_run_applies(
@@ -413,6 +432,14 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         ordinal: u64,
     ) -> Result<std::sync::Arc<broca_protocol::Message>, SessionError> {
         self.writer.window_message_whole(ordinal).await
+    }
+
+    async fn window_messages_whole(
+        &self,
+        ordinals: &[u64],
+    ) -> Result<std::collections::HashMap<u64, std::sync::Arc<broca_protocol::Message>>, SessionError>
+    {
+        self.writer.window_messages_whole(ordinals).await
     }
 
     async fn release(&mut self, blocks: &[(u64, Vec<usize>)]) -> Result<(), SessionError> {

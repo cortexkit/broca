@@ -3,13 +3,15 @@
 use broca_core::model_change::{ModelTiming, RunningSelection, TurnOrigin};
 use broca_session_store::{
     fold::operations::Run,
-    record::{ModelMoment, RunStart},
+    record::{ModelChangePhase, ModelMoment, RunStart},
 };
-use cortexkit_role_llm_runner::head_selection::PlanModel;
+use cortexkit_role_llm_runner::head_selection::{ModelChangeFailure, PlanModel};
 use serde_json::Value;
 
 mod costs;
+mod outcome;
 pub(crate) use costs::read_costs;
+pub(crate) use outcome::{control_event, decode_causes};
 
 pub const COSTS_METHOD: &str = "session.model_change_costs";
 
@@ -99,18 +101,52 @@ pub(crate) fn selection(start: &RunStart) -> PlanModel {
     model
 }
 
-pub(crate) fn visible_wait(run: &Run) -> Option<broca_wire::WaitingModelChange> {
+pub(crate) fn committed_selection(run: &Run) -> Option<PlanModel> {
+    if let Some(previous) = run.model_trial_from() {
+        let mut model =
+            PlanModel::new(&previous.model.provider_module_id, &previous.model.model_id);
+        model.variant = previous.variant.map(str::to_owned);
+        model.service_tier = previous
+            .service_tier
+            .and_then(cortexkit_role_llm_runner::service_tier::ServiceTier::parse);
+        Some(model)
+    } else {
+        run.start.as_ref().map(selection)
+    }
+}
+
+pub(crate) fn visible_wait(
+    run: &Run,
+    accepted_generation: u64,
+) -> Option<broca_wire::WaitingModelChange> {
     if !changes_model_in_a_run() || run.finished.is_some() {
         return None;
     }
     let wait = run.model_wait.as_ref()?;
+    if run.model_change().is_some_and(|change| {
+        change.phase == ModelChangePhase::Done && change.generation == accepted_generation
+    }) {
+        return None;
+    }
+    let failed = run
+        .model_change()
+        .filter(|change| {
+            change.phase == ModelChangePhase::Failed && change.generation == accepted_generation
+        })
+        .and_then(|change| {
+            Some(ModelChangeFailure::new(
+                change.at_ms,
+                decode_causes(&change.causes)?,
+            ))
+        });
     Some(broca_wire::WaitingModelChange {
-        running: selection(run.start.as_ref()?),
-        from: match wait.from {
-            ModelMoment::NextStep => broca_wire::ModelChangeMoment::NextStep,
-            ModelMoment::NextRun => broca_wire::ModelChangeMoment::NextRun,
+        running: committed_selection(run)?,
+        from: match (failed.is_some(), wait.from) {
+            (false, ModelMoment::NextStep) => broca_wire::ModelChangeMoment::NextStep,
+            _ => broca_wire::ModelChangeMoment::NextRun,
         },
         since_ms: wait.since_ms,
+        failed,
     })
 }
 
@@ -122,9 +158,14 @@ pub(crate) fn running<'a>(
     RunningSelection {
         lineage_id: lineage,
         run_id: &run.run_id,
-        // The run identity commits its initial selection. The request boundary must supply a
-        // new revision here once it can commit another selection inside the same run.
-        committed_selection_revision: 0,
+        committed_selection_revision: match run.model_trial_from() {
+            Some(previous) => previous.placement,
+            None => run.model_placement(),
+        }
+        .and_then(|placement| placement.admission_id())
+        .and_then(|id| id.rsplit_once(':'))
+        .and_then(|(_, suffix)| u64::from_str_radix(suffix, 16).ok())
+        .unwrap_or(0),
         origin: if run
             .start
             .as_ref()
@@ -155,13 +196,13 @@ mod tests {
         };
         let run = operations.run.as_mut().unwrap();
         run.model_wait = Some(wait.clone());
-        assert_eq!(visible_wait(run).is_some(), changes_model_in_a_run());
+        assert_eq!(visible_wait(run, 0).is_some(), changes_model_in_a_run());
 
         operations.apply(&end("r1")).unwrap();
         let run = operations.run.as_mut().unwrap();
         assert!(run.model_wait.is_none(), "the fold also clears the choice");
         // Check the reader's finished-run guard independently of the fold's cleanup.
         run.model_wait = Some(wait);
-        assert!(visible_wait(run).is_none());
+        assert!(visible_wait(run, 0).is_none());
     }
 }

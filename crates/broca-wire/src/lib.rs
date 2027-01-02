@@ -1032,6 +1032,52 @@ pub struct SubscribeParams {
     /// (llm-runner's `block_order`). Absent means false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block_order: bool,
+    /// Omit to receive both lanes, or select `Control` to skip live display.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_subscribe_lanes"
+    )]
+    pub lanes: Option<SubscribeLanes>,
+}
+
+/// A checked `session.subscribe` lane selection. Durable control is always included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscribeLanes {
+    Control,
+    Both,
+}
+
+impl Serialize for SubscribeLanes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let names: &[&str] = match self {
+            Self::Control => &["control"],
+            Self::Both => &["control", "display"],
+        };
+        names.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SubscribeLanes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let names = Vec::<String>::deserialize(deserializer)?;
+        let mut names = names.iter().map(String::as_str);
+        match (names.next(), names.next(), names.next()) {
+            (Some("control"), None, None) => Ok(Self::Control),
+            (Some("control"), Some("display"), None) | (Some("display"), Some("control"), None) => {
+                Ok(Self::Both)
+            }
+            _ => Err(serde::de::Error::custom(
+                "subscribe lanes must contain control, with display optional",
+            )),
+        }
+    }
+}
+
+fn deserialize_subscribe_lanes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SubscribeLanes>, D::Error> {
+    SubscribeLanes::deserialize(deserializer).map(Some)
 }
 
 /// `session.read` params. The session comes from the bound route identity.
@@ -2090,6 +2136,8 @@ pub struct WaitingModelChange {
     pub running: cortexkit_role_llm_runner::head_selection::PlanModel,
     pub from: ModelChangeMoment,
     pub since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<cortexkit_role_llm_runner::head_selection::ModelChangeFailure>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3839,20 +3887,19 @@ impl AccountSelectionRefused {
     }
 }
 
-/// The error code refusing a send because broca got no usable account decision from the
-/// routing module: routing could not be reached, did not decide within the admission budget,
-/// or chose an account broca had not offered it. Distinct from [`ACCOUNT_SELECTION_REFUSED`],
-/// whose `detail.routing_code` is always routing's own word: this is broca's statement that
-/// routing did not answer usefully, so it never claims routing said anything.
-pub const ROUTING_UNAVAILABLE: &str = "routing_unavailable";
+/// How soon to ask again after the routing module gave no usable answer. It restarts within
+/// seconds, and without a time a caller takes its own wait for a free account, which is minutes.
+const ROUTING_RETRY_SECS: u64 = 5;
 
-/// The error body for [`ROUTING_UNAVAILABLE`]. Nothing was written: the run never started,
-/// and broca did not pick an account on routing's behalf. Always transient, so a caller's
-/// ordinary retry of the same send applies. Callers branch on `detail.reason`, never on the
-/// message. Its exact bytes are pinned by golden files under `tests/golden/`.
+/// The error body of a send that is refused because broca got no usable account decision from the
+/// routing module: it could not be reached, did not decide within the admission budget, or chose
+/// an account broca had not offered it. Its code is [`ACCOUNT_SELECTION_REFUSED`], as when
+/// routing itself can't choose for the moment, and `detail.reason` tells the two apart. Nothing
+/// was written: the run never started, and broca did not pick an account on routing's behalf.
+/// Its exact bytes are pinned by golden files under `tests/golden/`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutingUnavailable {
-    /// Always [`ROUTING_UNAVAILABLE`].
+    /// Always [`ACCOUNT_SELECTION_REFUSED`].
     pub code: String,
     /// Human-readable; derived from `detail`, never parsed.
     pub message: String,
@@ -3862,6 +3909,8 @@ pub struct RoutingUnavailable {
 /// Why routing's answer was unusable, with broca's classification of the refusal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutingUnavailableDetail {
+    /// Always `account_selection_unavailable`, the runner contract's word for silence.
+    pub routing_code: String,
     /// `unreachable` (the route failed, the connection was lost, the reply could not be
     /// decoded), `no_decision_within_budget`
     /// (the admission budget ran out), or `invalid_pick` (routing chose an account broca had
@@ -3869,6 +3918,9 @@ pub struct RoutingUnavailableDetail {
     pub reason: String,
     /// Always `transient`.
     pub class: broca_protocol::OpenErrorClass,
+    /// The wait before asking again, in the two spellings of [`AccountSelectionRefusedDetail`].
+    pub retry_after_s: u64,
+    pub retry_after_secs: f64,
     /// The admission budget that ran out, in milliseconds; present only with
     /// `no_decision_within_budget`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3877,24 +3929,25 @@ pub struct RoutingUnavailableDetail {
 
 impl RoutingUnavailable {
     pub fn new(reason: &str, budget_ms: Option<u64>) -> Self {
-        let message = match (reason, budget_ms) {
-            ("no_decision_within_budget", Some(budget_ms)) => format!(
-                "the routing module gave no account decision for this send within the \
-                 {budget_ms} ms admission budget; nothing was written, retry the send"
-            ),
-            ("invalid_pick", _) => "the routing module chose an account broca did not offer \
-                                    for this send; nothing was written, retry the send"
-                .to_owned(),
-            _ => "the routing module could not be reached for this send's account decision; \
-                  nothing was written, retry the send"
-                .to_owned(),
+        let message = match reason {
+            "invalid_pick" => {
+                "AI Model Routing chose an account that wasn't offered for this message. \
+                 It wasn't sent and can be sent again."
+            }
+            _ => {
+                "AI Model Routing didn't answer in time to choose an account for this message. \
+                 It wasn't sent and can be sent again."
+            }
         };
         Self {
-            code: ROUTING_UNAVAILABLE.to_owned(),
-            message,
+            code: ACCOUNT_SELECTION_REFUSED.to_owned(),
+            message: message.to_owned(),
             detail: RoutingUnavailableDetail {
+                routing_code: "account_selection_unavailable".to_owned(),
                 reason: reason.to_owned(),
                 class: broca_protocol::ErrorClass::Transient.into(),
+                retry_after_s: ROUTING_RETRY_SECS,
+                retry_after_secs: ROUTING_RETRY_SECS as f64,
                 budget_ms,
             },
         }

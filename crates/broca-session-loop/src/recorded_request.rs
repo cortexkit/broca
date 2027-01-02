@@ -345,11 +345,9 @@ fn conversation_as_of(
                     Record::Input(input) => Some(input.run_id.as_str()),
                     _ => None,
                 };
-                conversation
-                    .seal_window(first_kept, starts_run)
-                    .map_err(fold)?;
+                conversation.seal_window(first_kept, starts_run);
             } else if conversation.messages.len() >= AS_OF_SEAL_EVERY {
-                conversation.seal_window(next, None).map_err(fold)?;
+                conversation.seal_window(next, None);
             }
         }
         conversation.apply_at(Some(*seq), record).map_err(fold)?;
@@ -573,6 +571,26 @@ impl<W: Writer> Writer for Before<'_, W> {
             }
         }
         self.writer.window_message_whole(ordinal).await
+    }
+
+    async fn window_messages_whole(
+        &self,
+        ordinals: &[u64],
+    ) -> Result<std::collections::HashMap<u64, std::sync::Arc<broca_protocol::Message>>, SessionError>
+    {
+        let mut whole = std::collections::HashMap::with_capacity(ordinals.len());
+        let mut rest = Vec::new();
+        for &ordinal in ordinals {
+            let message = self.conversation.window_message(ordinal);
+            match message.and_then(|message| message.held()) {
+                Some(held) if self.attempt.is_none() => {
+                    whole.insert(ordinal, std::sync::Arc::clone(held));
+                }
+                _ => rest.push(ordinal),
+            }
+        }
+        whole.extend(self.writer.window_messages_whole(&rest).await?);
+        Ok(whole)
     }
 
     /// A rebuild only reads the session as it stood, so it releases nothing.

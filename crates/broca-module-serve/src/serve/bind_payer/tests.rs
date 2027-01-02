@@ -82,6 +82,13 @@ fn stamp(project: &str) -> ScopeStamp {
     stamp
 }
 
+/// The stamp of a scope that pays for itself.
+fn ordinary(project: &str) -> ScopeStamp {
+    let mut stamp = stamp(project);
+    stamp.billed_to_parent = false;
+    stamp
+}
+
 fn different_owner(mut stamp: ScopeStamp) -> ScopeStamp {
     stamp.owner = principal("fixture-different-caller");
     stamp.scope_ref = "fixture-different-scope".into();
@@ -811,7 +818,7 @@ async fn excluded_openers_roles_targets_and_scopes_keep_the_ordinary_reply() {
 }
 
 #[tokio::test]
-async fn an_app_scope_excludes_an_opening_slot_but_the_stored_owner_cannot_bind_it() {
+async fn an_opening_chat_refuses_only_the_owner_that_spends_on_its_parents_account() {
     let pause = Arc::new(TestPause::default());
     let rig = Rig::with_pauses("opening", Some(pause.clone()), None).await;
     let original = incumbent(true);
@@ -832,6 +839,10 @@ async fn an_app_scope_excludes_an_opening_slot_but_the_stored_owner_cannot_bind_
     ingress.check(1, true, 0, Reply::Ack).await;
     ingress.bind(2, Input::owner(&rig, stamp("changed"))).await;
     ingress.check(2, true, 0, Reply::Transient).await;
+    ingress
+        .bind(3, Input::owner(&rig, ordinary("incumbent")))
+        .await;
+    ingress.check(3, true, 0, Reply::Ack).await;
     pause.release.notify_one();
     guarded(opening).await.unwrap().unwrap();
     rig.records(&[original]).await;

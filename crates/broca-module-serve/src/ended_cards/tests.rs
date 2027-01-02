@@ -242,6 +242,7 @@ async fn pause_chat(chat: &mut Session<LocalBackend>, request: &str) {
     let pause = Pause {
         run_id: request.into(), reason: broca_protocol::PauseReason::SpendLimit,
         ts_ms: Some(11), error: None, account_limit: None, routing_admission: None,
+        unsettled: None,
         spend_limit: Some(serde_json::from_value(json!({
             "detail": {"limit": {"scope": "project", "id": "fixture", "period": "day",
                 "limit_nanos": 20, "spent_nanos": 19, "resets_at_ms": 80}, "card_id": "fixture-card"},

@@ -35,6 +35,7 @@ use run_approval::release_request;
 static OUTAGE: Mutex<bool> = Mutex::new(false);
 
 mod exact;
+pub(crate) mod paid_extras;
 mod recheck;
 
 pub(crate) struct Client {
@@ -835,6 +836,9 @@ impl BudgetOwner for Client {
     }
 
     fn needs_check(&self, selection: &AuthSelection) -> bool {
+        if broca_session_loop::paid_extras::marked(selection) {
+            return true;
+        }
         // Without a frozen method the old routing key is not a vault id. Do not infer
         // plan coverage from a coincidentally identical spelling in the listing.
         let id = selection.resolved_credential_id.as_deref().or_else(|| {
@@ -867,6 +871,13 @@ impl BudgetOwner for Client {
         broca_catalog::runtime::catalog()
             .ok()?
             .warm_cost_schedule(provider, model)
+    }
+
+    fn credit_price(
+        &self,
+        request: broca_session_loop::paid_extras::CreditRequest<'_>,
+    ) -> Option<u64> {
+        paid_extras::quote(&broca_catalog::runtime::catalog().ok()?, request)
     }
 
     fn step_rates(&self, provider: &str, model: &str, context: u64) -> Option<CostSchedule> {
@@ -1029,6 +1040,10 @@ impl BudgetOwner for Client {
 
     fn verdict_timed_out(&self) {
         outage(&OUTAGE, false, "no budget answer within 300 ms");
+    }
+
+    async fn release_unused_at(&self, _run_id: &str, hold_id: &str, issuer: &str) -> bool {
+        Box::pin(self.release_unused_reservation(hold_id, issuer)).await
     }
 
     async fn release(&self, release: HoldRelease<'_>) -> bool {

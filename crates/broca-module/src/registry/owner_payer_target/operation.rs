@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use broca_core::LeaseHandle;
 use broca_protocol::BindPrincipal;
+use broca_session_loop::note_owner_bind;
 use broca_session_loop::session_payer::{ClosedPayerObservation, PayerObservationDecision};
 use broca_session_store::record::BillingBinding;
 use tokio::sync::{oneshot, OwnedMutexGuard};
@@ -209,6 +210,14 @@ impl LineageRegistry {
                 .as_ref()
                 .is_some_and(|scope| scope.owner == request.principal)
         {
+            note_owner_bind!(
+                "closed eligibility",
+                (
+                    stored.owner_lost(),
+                    stored.frozen(),
+                    stored.awaiting_admission(),
+                ),
+            );
             return Err(OwnerPayerReply::Refused);
         }
 
@@ -366,7 +375,7 @@ impl Work {
             return Err(OwnerPayerReply::NotAccepted);
         }
         closed_payer::blocking(|| self.runtime.refuse_left(&addr))
-            .map_err(|_| OwnerPayerReply::Refused)?;
+            .map_err(|_| closed_refusal("left check"))?;
         if !self.wait.is_live() || !observation.is_live() {
             return Err(OwnerPayerReply::NotAccepted);
         }
@@ -380,8 +389,22 @@ impl Work {
             stored.episodes(),
         ) {
             Ok(PayerObservationDecision::Planned { status, binding }) => (status.into(), binding),
-            Ok(PayerObservationDecision::Immediate(status)) => return Err(status.into()),
-            Err(_) => return Err(OwnerPayerReply::Refused),
+            Ok(PayerObservationDecision::Immediate(status)) => {
+                note_owner_bind!(
+                    "closed comparison",
+                    (
+                        presented.scope.scope_epoch,
+                        stored
+                            .ownership()
+                            .scope
+                            .as_ref()
+                            .map(|scope| scope.scope_epoch),
+                        stored.binding().is_some_and(BillingBinding::changed),
+                    ),
+                );
+                return Err(status.into());
+            }
+            Err(_) => return Err(closed_refusal("comparison plan")),
         };
         let load = if binding.is_some() {
             let slot = tokio::select! {
@@ -395,7 +418,7 @@ impl Work {
         } else if stored.complete_tail() {
             None
         } else {
-            return Err(OwnerPayerReply::Refused);
+            return Err(closed_refusal("complete history tail"));
         };
 
         #[cfg(all(test, feature = "test-clock"))]
@@ -435,10 +458,10 @@ impl Work {
             // name held for a restore. Any head it reads is separate from the guarded proof.
             self.registry
                 .check_move(self.key(), true)
-                .map_err(|_| OwnerPayerReply::Refused)?;
+                .map_err(|_| closed_refusal("move check"))?;
             closed_payer::HeadProof::read(&self.runtime, self.key(), addr, stored)
                 .await
-                .ok_or(OwnerPayerReply::Refused)
+                .ok_or_else(|| closed_refusal("head proof"))
         })
         .await?;
         // Acceptance transfers all the inputs and guards into work that ignores the waiter.
@@ -451,9 +474,7 @@ impl Work {
             {
                 return Err(OwnerPayerReply::NotAccepted);
             }
-            if !self.retention_allows() {
-                return Err(OwnerPayerReply::Refused);
-            }
+            self.retention_allows()?;
             Accepted {
                 guards,
                 head,
@@ -463,7 +484,7 @@ impl Work {
         accepted.finish(self, status).await
     }
 
-    fn retention_allows(&self) -> bool {
+    fn retention_check(&self) -> Result<(), RetentionVeto> {
         let stored = self.stored();
         let now = || {
             self.registry
@@ -472,7 +493,17 @@ impl Work {
                 .get()
                 .map(|retention| retention.clock.now_ms())
         };
-        retention_allows(stored.deadline(), stored.retention_clock_believed(), now)
+        retention_check(stored.deadline(), stored.retention_clock_believed(), now)
+    }
+
+    fn retention_allows(&self) -> Result<(), OwnerPayerReply> {
+        self.retention_check().map_err(|veto| {
+            note_owner_bind!("retention deadline", veto.label());
+            match veto {
+                RetentionVeto::Unknown | RetentionVeto::Clock => OwnerPayerReply::Refused,
+                RetentionVeto::Expired(at_ms) => self.stored().retention_expiry_reply(at_ms),
+            }
+        })
     }
 
     fn register(&self) -> Result<Attempt, OwnerPayerReply> {
@@ -490,16 +521,43 @@ impl Work {
     }
 }
 
-fn retention_allows(
+fn closed_refusal(check: &'static str) -> OwnerPayerReply {
+    note_owner_bind!("closed local check", check);
+    OwnerPayerReply::Refused
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetentionVeto {
+    Unknown,
+    Clock,
+    Expired(u64),
+}
+
+impl RetentionVeto {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Clock => "Clock",
+            Self::Expired(_) => "Expired",
+        }
+    }
+}
+
+fn retention_check(
     deadline: RetentionDeadline,
     believed: Option<bool>,
     now: impl FnOnce() -> Option<u64>,
-) -> bool {
+) -> Result<(), RetentionVeto> {
     match deadline {
-        RetentionDeadline::None => true,
-        RetentionDeadline::Unknown => false,
+        RetentionDeadline::None => Ok(()),
+        RetentionDeadline::Unknown => Err(RetentionVeto::Unknown),
         RetentionDeadline::At { at_ms, released } => {
-            now().is_some_and(|now| now < at_ms || (!released && believed == Some(false)))
+            let now = now().ok_or(RetentionVeto::Clock)?;
+            if now < at_ms || (!released && believed == Some(false)) {
+                Ok(())
+            } else {
+                Err(RetentionVeto::Expired(at_ms))
+            }
         }
     }
 }

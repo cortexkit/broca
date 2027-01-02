@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::Operations;
+use super::{Operations, Run};
 use crate::record::{ModelChangePhase, ModelMoment, Record, RunStart};
 
 crate::message! {
@@ -34,7 +34,7 @@ impl Operations {
             return false;
         };
         selection.map_or(run.model_wait.is_some(), |selection| {
-            !matches_start(selection, start)
+            !matches_selection(selection, run, start)
         })
     }
 
@@ -44,12 +44,12 @@ impl Operations {
         let Some(run) = &mut self.run else { return };
         match record {
             Record::RunEnd(end) if end.run_id == run.run_id => run.model_wait = None,
-            // The run now answers with the chosen model. While a change is still on its way it can
-            // fail, and the choice then waits on.
+            // A completed change can settle the choice. A dropped preparation can also settle
+            // it when a newer refresh chose the model the run already had before preparation.
             Record::ModelChange(_) | Record::StepEnd(_)
                 if run.model_wait.is_some()
                     && !matches!(record, Record::ModelChange(change)
-                        if change.phase != ModelChangePhase::Done) =>
+                        if !matches!(change.phase, ModelChangePhase::Done | ModelChangePhase::Dropped)) =>
             {
                 let chosen = self.plan.as_ref().and_then(|plan| plan.selection.as_ref());
                 if chosen
@@ -72,7 +72,7 @@ impl Operations {
                 let Some(selection) = refresh.selection.as_ref() else {
                     return;
                 };
-                if matches_start(selection, start) {
+                if matches_selection(selection, run, start) {
                     run.model_wait = None;
                 } else if refresh.model_timing.is_some()
                     || run.model_wait.is_none()
@@ -93,22 +93,46 @@ impl Operations {
     }
 }
 
+fn matches_selection(selection: &Value, run: &Run, start: &RunStart) -> bool {
+    match run.model_trial_from() {
+        Some(previous) => matches_model(
+            selection,
+            previous.model,
+            previous.variant,
+            previous.service_tier,
+        ),
+        None => matches_start(selection, start),
+    }
+}
+
 fn matches_start(selection: &Value, start: &RunStart) -> bool {
+    let variant = start
+        .run_choices
+        .as_ref()
+        .and_then(|choices| choices.pointer("/config/variant"))
+        .and_then(Value::as_str);
+    matches_model(
+        selection,
+        &start.model,
+        variant,
+        start.service_tier.as_deref(),
+    )
+}
+
+fn matches_model(
+    selection: &Value,
+    model: &broca_protocol::request::ModelHandle,
+    variant: Option<&str>,
+    applied_tier: Option<&str>,
+) -> bool {
     fn tier(tier: Option<&str>) -> &str {
         match tier {
             None | Some("default") => "standard",
             Some(tier) => tier,
         }
     }
-    let variant = start
-        .run_choices
-        .as_ref()
-        .and_then(|choices| choices.pointer("/config/variant"))
-        .and_then(Value::as_str);
-    selection.get("provider").and_then(Value::as_str)
-        == Some(start.model.provider_module_id.as_str())
-        && selection.get("model").and_then(Value::as_str) == Some(start.model.model_id.as_str())
+    selection.get("provider").and_then(Value::as_str) == Some(model.provider_module_id.as_str())
+        && selection.get("model").and_then(Value::as_str) == Some(model.model_id.as_str())
         && selection.get("variant").and_then(Value::as_str) == variant
-        && tier(selection.get("service_tier").and_then(Value::as_str))
-            == tier(start.service_tier.as_deref())
+        && tier(selection.get("service_tier").and_then(Value::as_str)) == tier(applied_tier)
 }

@@ -21,7 +21,7 @@ fn retry(id: &str, next: u64) -> Record {
 }
 
 #[tokio::test]
-async fn spend_retry_durably_clears_the_wait_in_the_notification_index() {
+async fn unsettled_queued_retry_replaces_the_prior_service_wait_in_the_notification_index() {
     const ID: &str = "sub-fixture-run";
     for reason in [
         SendWaitReason::CredentialVaultUnavailable,
@@ -70,6 +70,18 @@ async fn spend_retry_durably_clears_the_wait_in_the_notification_index() {
             let entry = session.operations.bound_send(ID).unwrap();
             assert_eq!(entry.vault_wait(), None);
             assert_eq!(entry.spend_check_wait(), None);
+            let facts = crate::store_send_waits::PendingWaits::from(entry);
+            let awaits = crate::store_send_waits::WaitContext::from(session.operations.as_ref())
+                .active_wait(&facts, false, None)
+                .unwrap()
+                .into_awaits(FUTURE + 10_000);
+            assert_eq!(
+                serde_json::to_value(awaits).unwrap(),
+                json!({
+                    "party": "runner", "reason": "spending_unsettled",
+                    "since_ms": FUTURE, "deadline_ms": FUTURE + 10_000,
+                })
+            );
             assert_eq!(
                 entry.first_refused_ms.or(entry.first_spend_check_ms),
                 Some(FUTURE)

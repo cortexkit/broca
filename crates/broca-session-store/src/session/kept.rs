@@ -38,7 +38,7 @@ struct CheckpointFrame {
 /// the whole log, and leaves a writer's buffer no larger than the records it kept; a new run
 /// start drops the buffer that held the run before with its records, rather than clearing it and
 /// keeping its capacity.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct KeptRecords {
     /// Every record of the open log with a seq at or past this one is in `records`.
     from: u64,

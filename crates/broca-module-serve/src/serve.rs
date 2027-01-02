@@ -38,13 +38,14 @@ use crate::bus_events_nats::NatsConnector;
 use crate::serves::trace_describe;
 use crate::stall::{self, Phase};
 use broca_diagnostics::{Receiver as EgressReceiver, Sender as EgressSender};
+use broca_module::fanout::SubscribeMode;
 use broca_module::serve::{
     ServeError, ServeHandler, SessionImportRequest, SessionReadRequest, SubscribeFrom,
 };
 use broca_module::store_import::log_refused_import;
 use broca_module::{Delivery, LineageRegistry};
 use broca_protocol::BindIdentity as BrocaBindIdentity;
-use broca_wire::encode_live_subscribe_display;
+use broca_wire::{encode_live_subscribe_display, SubscribeLanes};
 use subc_protocol::session::{
     ModuleControlCommand, ModuleControlRequest, ModuleControlResponse,
     MODULE_CONTROL_OP_HEALTH_CHECK,
@@ -467,6 +468,7 @@ mod serve_adopt;
 mod serve_promote;
 #[path = "serve_stop_all.rs"]
 mod serve_stop_all;
+mod spend_wire;
 #[cfg(test)]
 pub(crate) use health_reasons::{note_catalog_absence, Faults};
 use route_request::execute_route_request_inner;
@@ -545,6 +547,7 @@ struct BindObservation {
     /// What the consumer declared about reading tool replies, under either version's name for
     /// the reply format.
     consumer_format: crate::llm_tools::ConsumerFormat,
+    keys_exhausted_detail: bool,
     /// Whether the model, a program or a flow makes the calls on this route, as the daemon
     /// derived it from the scope. `None` only before a bind.
     call_mode: Option<subc_protocol::call_mode::CallMode>,
@@ -1774,6 +1777,11 @@ async fn handle_control_request(
                 consumer_format: crate::llm_tools::ConsumerFormat::from_capabilities(
                     consumer_capabilities.as_deref(),
                 ),
+                keys_exhausted_detail: consumer_capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities.iter().any(|name| {
+                        name == broca_protocol::spend_budget::SPEND_KEYS_EXHAUSTED_CONSUMER
+                    })
+                }),
                 // A daemon that predates call modes sends none; the scope gives the same answer.
                 call_mode: Some(
                     call_mode.unwrap_or_else(|| {
@@ -2424,11 +2432,11 @@ fn prepare_route_request(
 }
 
 /// What a `session.subscribe` asks for: where it attaches from, the limits on its live
-/// arguments, and whether it opted in to block order.
+/// arguments, and which display mode to use.
 type SubscribeAsk = (
     SubscribeFrom,
     Option<cortexkit_role_llm_runner::display::Limits>,
-    bool,
+    SubscribeMode,
 );
 
 fn subscribe_from(params: &serde_json::Value) -> Result<SubscribeAsk, (Option<String>, String)> {
@@ -2449,14 +2457,42 @@ fn subscribe_from(params: &serde_json::Value) -> Result<SubscribeAsk, (Option<St
             "subscribe cursor has an unknown member".into(),
         ));
     }
-    let params: SubscribeParams = decode_params(params)?;
+    let lanes = params
+        .get("lanes")
+        .map(|value| serde_json::from_value::<SubscribeLanes>(value.clone()))
+        .transpose()
+        .map_err(|error| (Some("lanes".into()), error.to_string()))?;
+    // Broca does not advertise live IDs. Accept the flag only where it has no effect, without
+    // changing strict request validation for both-lane subscriptions.
+    let without_live_ids = if let Some(flag) = params
+        .get("live_ids")
+        .filter(|_| lanes == Some(SubscribeLanes::Control))
+    {
+        if !flag.is_boolean() {
+            return Err((Some("live_ids".into()), "expected a boolean".into()));
+        }
+        let mut fields = params
+            .as_object()
+            .expect("a named field came from an object")
+            .clone();
+        fields.remove("live_ids");
+        Some(serde_json::Value::Object(fields))
+    } else {
+        None
+    };
+    let params: SubscribeParams = decode_params(without_live_ids.as_ref().unwrap_or(params))?;
     let from = match params.from {
         None => SubscribeFrom::Live,
         Some(w) => w
             .to_subscribe_from()
             .map_err(|e| (Some("from".into()), e))?,
     };
-    Ok((from, params.limits, params.block_order))
+    let mode = if params.lanes == Some(SubscribeLanes::Control) {
+        SubscribeMode::Control
+    } else {
+        SubscribeMode::with_block_order(params.block_order)
+    };
+    Ok((from, params.limits, mode))
 }
 
 /// Dispatch `memory.report` without acquiring an actor lease or touching the bound session: the
@@ -2728,12 +2764,13 @@ async fn start_subscribe_stream<H>(
     session: BrocaBindIdentity,
     from: SubscribeFrom,
     limits: Option<cortexkit_role_llm_runner::display::Limits>,
-    block_order: bool,
+    mode: SubscribeMode,
     handler: Arc<H>,
     cancel: CancellationToken,
     route_closed: CancellationToken,
     caller_module_id: Option<String>,
     read_access: broca_module::reader_admission::ReadAccess,
+    keys_exhausted_detail: bool,
 ) -> Result<(), ServeIoError>
 where
     H: ServeHandler + 'static,
@@ -2745,7 +2782,7 @@ where
     let attached = tokio::select! {
         biased;
         _ = cancel.cancelled() => None,
-        result = handler.subscribe_ordered(&session, from, block_order, sink) => Some(result),
+        result = handler.subscribe_mode(&session, from, mode, sink) => Some(result),
     };
     if let Some(Err(e)) = attached {
         return send_serve_error(&writer, ver, channel, epoch, corr, &e).await;
@@ -2787,7 +2824,7 @@ where
             "close",
             async {
                 let mut next_seq = cortexkit_role_llm_runner::live::FIRST_SEQ;
-                let mut block_orders = block_order::BlockOrders::new(block_order);
+                let mut block_orders = block_order::BlockOrders::new(mode == SubscribeMode::BlockOrder);
                 let mut message_identity: Option<(bool, Option<String>)> = None;
                 let mut first_delivery = true;
                 loop {
@@ -2903,7 +2940,7 @@ where
                         block_order::Admit::Send { order } => order,
                     };
                     let (priority, body) = match encode_delivery(&delivery, order, next_seq) {
-                        EncodedDelivery::Data(priority, body) => (priority, body),
+                        EncodedDelivery::Data(priority, body) => (priority, spend_wire::for_route(body, keys_exhausted_detail)),
                         // A Detached marker: end the stream cleanly; the client resubscribes.
                         EncodedDelivery::Detached => break,
                         EncodedDelivery::Unencodable(error) => {
@@ -3282,6 +3319,17 @@ async fn send_json_response<T: serde::Serialize>(
 ) -> Result<(), ServeIoError> {
     let envelope = ResultEnvelope { result };
     let body = serde_json::to_vec(&envelope).map_err(|e| ServeIoError(e.to_string()))?;
+    send_encoded_response(writer, ver, channel, epoch, corr, body).await
+}
+
+async fn send_encoded_response(
+    writer: &EgressSender<Frame>,
+    ver: u8,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    body: Vec<u8>,
+) -> Result<(), ServeIoError> {
     let frame_bytes = body.len().saturating_add(subc_protocol::HEADER_LEN);
     if frame_bytes > broca_wire::SUBC_MAX_FRAME_BYTES as usize {
         // No bytes from this reply have reached the wire, so a small correlated Error
@@ -3435,7 +3483,7 @@ fn refused_send_code(error: &ServeError) -> String {
             .unwrap_or_else(|| "scope_refused".into()),
         ServeError::PlanRefused(refusal) => refusal.code().into(),
         ServeError::AccountSelectionRefused(refusal) => refusal.routing_code.clone(),
-        ServeError::RoutingUnavailable(_) => broca_wire::ROUTING_UNAVAILABLE.into(),
+        ServeError::RoutingUnavailable(_) => "routing_unavailable".into(),
         ServeError::WarmRefused(refusal) => refusal.code.clone(),
         ServeError::RunPaused(_) => "run_paused".into(),
         ServeError::PreUserUnavailable { .. } => broca_module::serve::PRE_USER_UNAVAILABLE.into(),

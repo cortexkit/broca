@@ -22,6 +22,8 @@ mod pause_handoff;
 mod spend_check_exact;
 #[path = "spend_limit_writer_tests/spend_check_replay.rs"]
 mod spend_check_replay;
+#[path = "spend_limit_writer_tests/spending_unsettled.rs"]
+mod spending_unsettled;
 #[path = "spend_limit_writer_tests/terminal_close.rs"]
 mod terminal_close;
 #[path = "spend_limit_writer_tests/withdrawal.rs"]
@@ -225,6 +227,9 @@ struct Executor {
     admission_id: String,
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
     rechecks: AtomicUsize,
+    routing_repeats: Mutex<VecDeque<crate::executor::AdmissionRepeat>>,
+    routing_questions: Mutex<Vec<Value>>,
+    routing_granted: std::sync::atomic::AtomicBool,
     /// Routing keeps refusing the continuation at its spending limit on every check.
     hold_continuation: std::sync::atomic::AtomicBool,
     decline_continuation: std::sync::atomic::AtomicBool,
@@ -419,6 +424,29 @@ impl RunExecutor for Executor {
         Some(self.budget.clone())
     }
 
+    async fn repeat_waiting_admission(
+        &self,
+        _session: &BindIdentity,
+        question: &crate::executor::WaitingAdmission,
+        _stop: &CancellationToken,
+    ) -> crate::executor::AdmissionRepeat {
+        use crate::executor::AdmissionRepeat;
+        self.routing_questions
+            .lock()
+            .unwrap()
+            .push(question.saved.params_json());
+        let reply = self
+            .routing_repeats
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted Routing reply");
+        if matches!(reply, AdmissionRepeat::Granted) {
+            self.routing_granted.store(true, Ordering::SeqCst);
+        }
+        reply
+    }
+
     async fn withdraw_spend_limit(&self, pause: &SpendLimitPause) {
         self.budget.withdrawals.lock().unwrap().push(pause.clone());
         self.budget.withdrawal_seen.notify_one();
@@ -470,18 +498,35 @@ impl RunExecutor for Executor {
         } else {
             0
         };
-        let declined = self
-            .decline_admission
-            .lock()
-            .unwrap()
-            .take_if(|wanted| *wanted == mode)
-            .and_then(|_| broca_protocol::SpendDeclined::from_answer(&declined::detail()));
-        let waiting_at_admission =
-            declined.is_none() && matches!(self.lane, Lane::Admission) && (fresh || checks == 1);
+        let budget = spend_budget.unwrap();
+        let repeated_decline = if recheck && matches!(self.lane, Lane::Admission) {
+            let asked = self.routing_questions.lock().unwrap().last().cloned();
+            match (writer.newest_pause(&req.run_id.0).await.unwrap(), asked) {
+                (Some((seq, pause)), Some(asked)) if pause.routing_admission.is_some() => {
+                    budget.take_routing_decline(seq, &asked).and_then(|reply| {
+                        let error: Value = serde_json::from_slice(&reply).unwrap();
+                        let detail = serde_json::from_value(error["detail"].clone()).unwrap();
+                        broca_protocol::SpendDeclined::from_answer(&detail)
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let declined = repeated_decline.or_else(|| {
+            self.decline_admission
+                .lock()
+                .unwrap()
+                .take_if(|wanted| *wanted == mode)
+                .and_then(|_| broca_protocol::SpendDeclined::from_answer(&declined::detail()))
+        });
+        let waiting_at_admission = declined.is_none()
+            && matches!(self.lane, Lane::Admission)
+            && (fresh || (checks == 1 && !self.routing_granted.load(Ordering::SeqCst)));
         let auth =
             (!waiting_at_admission && declined.is_none()).then(|| self.selection("first-sign-in"));
         control.auth_selection = auth.clone();
-        let budget = spend_budget.unwrap();
         if let Some(hold) = self.refused_with_hold.lock().unwrap().take() {
             budget.learn_hold(hold);
             let error = broca_core::RunError::CredentialsUnavailable;
@@ -686,6 +731,9 @@ impl Fixture {
             admission_id: admission_id.into(),
             requests: Default::default(),
             rechecks: AtomicUsize::new(0),
+            routing_repeats: Default::default(),
+            routing_questions: Default::default(),
+            routing_granted: Default::default(),
             hold_continuation: Default::default(),
             decline_continuation: Default::default(),
             decline_admission: Default::default(),

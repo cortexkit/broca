@@ -224,6 +224,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
                 .await);
         }
+        if cancel.is_cancelled() {
+            self.stop_waiting_repeat();
+        }
         let folder_permit = if mode == StoreRunMode::Fresh {
             match self.checked_start_folder(&mut start).await {
                 Ok(permit) => permit,
@@ -663,8 +666,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         );
         let started = timing.start();
         self.terminal_spending.begin_dispatch();
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        let folder_hold = folder_permit.is_some().then(|| self.key.session.clone());
         let done = tokio::spawn(broca_session_store::metrics::accounted(async move {
             let _progress = progress;
+            #[cfg(all(debug_assertions, feature = "test-hooks"))]
+            if let Some(session) = folder_hold {
+                // Keep the actor free to authorize a new owner route while its
+                // start permit exists but the executor has not written a RunStart.
+                super::folder_test_hooks::hold(
+                    &session,
+                    super::folder_test_hooks::Hold::AfterCheck,
+                )
+                .await;
+            }
             timing.finish("executor_dispatch", started);
             executor.execute_on_store(job, out).await
         }));

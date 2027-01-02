@@ -187,6 +187,7 @@ async fn paused(cipher: Cipher, reason: PauseReason) -> (Rig, Actor) {
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             }),
             marked,

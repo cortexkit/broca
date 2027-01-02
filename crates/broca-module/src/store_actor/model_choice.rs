@@ -301,9 +301,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .run
             .as_ref()
             .filter(|run| run.finished.is_none());
-        let effective = run
-            .and_then(|run| run.start.as_ref())
-            .map(model_change::selection);
+        let effective = run.and_then(model_change::committed_selection);
         let context = SelectionContext::new(
             true,
             run.zip(effective.as_ref()).map(|(run, effective)| {

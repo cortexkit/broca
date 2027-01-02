@@ -93,6 +93,7 @@ pub(super) fn resumed_choice(
     chosen: Result<AccountChoice, RunError>,
     resume_asks: &mut bool,
     run_id: &broca_protocol::RunId,
+    caller_decided: bool,
 ) -> Result<AccountChoice, RunError> {
     match chosen {
         Err(RunError::AccountSelectionRefused(refusal))
@@ -101,6 +102,12 @@ pub(super) fn resumed_choice(
         {
             Err(RunError::AccountSelectionRefused(refusal))
         }
+        // A refusal is not an outage. When routing has refused a caller-owned admission,
+        // a previously granted account cannot override that answer.
+        Err(refusal @ RunError::AccountSelectionRefused(_)) if caller_decided => Err(refusal),
+        Ok(AccountChoice::AuthRequired(_)) if caller_decided && *resume_asks => Err(
+            RunError::RoutingUnavailable(broca_core::RoutingUnavailable::unreachable()),
+        ),
         Err(withdrawn @ RunError::CatalogWithdrawn(_)) => Err(withdrawn),
         Ok(routed @ AccountChoice::Routed { .. }) => Ok(routed),
         unusable if *resume_asks => {
@@ -121,6 +128,29 @@ pub(super) fn resumed_choice(
         }
         chosen => chosen,
     }
+}
+
+/// A resume can use a prior grant of this run, not a local pick that happened to be recorded.
+/// Once a move is recorded, the serving decision can differ from the caller's original decision.
+pub(super) fn recorded_grant(
+    selection: &broca_core::AuthSelection,
+    run_id: &str,
+    caller_decision: &str,
+    moved: bool,
+) -> bool {
+    selection.auth_method.is_some()
+        && selection.resolved_credential_id.as_deref() == Some(selection.credential_id.as_str())
+        && selection.account_decision.as_ref().is_some_and(|grant| {
+            grant.path == broca_records::record::ACCOUNT_DECISION_ROUTED
+                && grant
+                    .admission_id
+                    .as_deref()
+                    .is_some_and(|id| broca_records::admission_id::is_of_run(id, run_id))
+                && grant
+                    .decision_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty() && (moved || id == caller_decision))
+        })
 }
 
 pub(super) struct EpisodeAccountPreference<'a> {

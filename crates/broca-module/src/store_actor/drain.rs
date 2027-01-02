@@ -232,6 +232,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             .map(|(_, reply)| reply);
                         // The run's input points at the media the queued record stored.
                         self.held = std::mem::take(&mut drained.media);
+                        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+                        if self.folder_kernel.is_some() && start.scope.is_some() {
+                            super::folder_test_hooks::hold(
+                                &self.key.session,
+                                super::folder_test_hooks::Hold::BeforeDequeue,
+                            )
+                            .await;
+                        }
                         self.start_run_with_preview(
                             start,
                             Some(drained),

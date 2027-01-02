@@ -401,12 +401,32 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
     }
 
     async fn observe_folder(&self, scope: &SessionScope) -> broca_fetch_plan::FolderObservation {
-        crate::subc_plane::observe_folder(self.describer.as_deref(), scope).await
+        crate::subc_plane::observe_folder(self.describer.as_deref(), scope, None).await
+    }
+
+    async fn observe_folder_within(
+        &self,
+        scope: &SessionScope,
+        budget: std::time::Duration,
+    ) -> broca_fetch_plan::FolderObservation {
+        let deadline = tokio::time::Instant::now() + budget;
+        crate::subc_plane::observe_folder(self.describer.as_deref(), scope, Some(deadline)).await
     }
 
     async fn admit(
         &self,
         plan: &broca_fetch_plan::Plan,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+    ) -> Result<broca_fetch_plan::Admitted, broca_fetch_plan::Refusal> {
+        self.admit_over(plan, Default::default(), session, scope)
+            .await
+    }
+
+    async fn admit_over(
+        &self,
+        plan: &broca_fetch_plan::Plan,
+        earlier: broca_fetch_plan::Earlier<'_>,
         session: &BindIdentity,
         scope: Option<&SessionScope>,
     ) -> Result<broca_fetch_plan::Admitted, broca_fetch_plan::Refusal> {
@@ -425,8 +445,9 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
             fetcher = fetcher.with_scope_describer(describer.clone());
         }
         let read_at = broca_core::clock::SleepAwareInstant::now();
-        let admitted = broca_fetch_plan::admit(
+        let admitted = broca_fetch_plan::admit_over(
             plan,
+            earlier,
             &fetcher,
             session,
             broca_fetch_plan::ADMISSION_DEADLINE,

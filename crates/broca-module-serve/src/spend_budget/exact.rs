@@ -1,4 +1,6 @@
 use super::*;
+
+mod key_search;
 use broca_core::payer_observation::PayerFailure;
 use broca_session_loop::payer_confirmation::ConfirmationRefusal;
 use broca_session_loop::spend_limit::{
@@ -84,6 +86,35 @@ impl Client {
         })
     }
 
+    pub(super) async fn release_unused_reservation(&self, hold_id: &str, issuer: &str) -> bool {
+        let release = async {
+            let roster = self
+                .conn
+                .catalog_installation_with_instances(wire::CONTRACT)
+                .await
+                .ok()?;
+            let entry = roster.entries.iter().find(|entry| {
+                entry.module_id == issuer
+                    && entry.configured_enabled != Some(false)
+                    && entry.is_running()
+                    && broca_subc::catalog_entry_provides(entry, wire::CONTRACT)
+            })?;
+            let route = self
+                .budget_route(issuer, roster.instances.get(issuer).map(String::as_str))
+                .await
+                .ok()?;
+            let mut request = ReleaseRequest::new(hold_id);
+            if broca_subc::catalog_entry_provides(entry, wire::BUDGET_RELEASE_UNUSED_CAPABILITY) {
+                request = request.with_nothing_sent();
+            }
+            let body = encode_call(wire::RELEASE, request).ok()?;
+            decode_call(self.send(&route, body).await, decode_release_reply).ok()
+        };
+        tokio::time::timeout(self.bound, release)
+            .await
+            .is_ok_and(|reply| reply.is_some())
+    }
+
     pub(super) async fn exact_stamp(
         &self,
         session: &BindIdentity,
@@ -109,35 +140,45 @@ impl Client {
         call: Option<(LateCallHolds, bool)>,
         payer: Option<ExactPayer<'_>>,
     ) -> SpendCheckReply {
+        let quiet = call
+            .as_ref()
+            .is_some_and(|(late, _)| late.is_waiting_repeat());
+        let missing = |reason: &str| {
+            if quiet {
+                SpendCheckReply::Unanswered
+            } else {
+                self.exact_missing(reason)
+            }
+        };
         if !owner.running {
-            return self.exact_missing("no budget provider is present");
+            return missing("no budget provider is present");
         }
         if let Some(damage) = self.known_damage(owner) {
             return SpendCheckReply::Damaged(damage);
         }
         if call.as_ref().is_some_and(|(_, unpriced)| *unpriced) && !owner.accepts_unpriced {
-            return self.exact_missing("the spending service does not check unpriced calls");
+            return missing("the spending service does not check unpriced calls");
         }
         let opened = tokio::select! {
             biased;
             () = guard.cancel.cancelled() => return SpendCheckReply::Unanswered,
-            () = tokio::time::sleep_until(deadline) => return self.exact_missing("no budget answer within 300 ms"),
+            () = tokio::time::sleep_until(deadline) => return missing("no budget answer within 300 ms"),
             result = self.budget_route(&owner.issuer, owner.instance.as_deref()) => result,
         };
         let route = match opened {
             Ok(route) => route,
             Err(ConnError::Rejected(error)) if error.code() == "store_damaged" => {
-                return self.note_damage(owner, error.message(), error.provider_detail());
+                return self.note_damage(owner, error.message(), error.provider_detail(), quiet);
             }
-            Err(error) => return self.exact_missing(&error.to_string()),
+            Err(error) => return missing(&error.to_string()),
         };
         let body = match encode_call(wire::VERDICT, params) {
             Ok(body) => body,
-            Err(error) => return self.exact_missing(&error.to_string()),
+            Err(error) => return missing(&error.to_string()),
         };
         let ticket = match self.learned.as_ref().and_then(learned::Learned::begin) {
             Some(ticket) => ticket,
-            None => return self.exact_missing("the runner is stopping"),
+            None => return missing("the runner is stopping"),
         };
         let conn = Arc::clone(&self.conn);
         let (sent, enqueued) = tokio::sync::oneshot::channel();
@@ -224,7 +265,7 @@ impl Client {
                     }
                     return SpendCheckReply::Unanswered;
                 }
-                () = tokio::time::sleep_until(deadline) => return self.exact_missing("no budget answer within 300 ms"),
+                () = tokio::time::sleep_until(deadline) => return missing("no budget answer within 300 ms"),
                 response = pending.reply.as_mut().expect("reply is pending") => response,
             }
         };
@@ -234,18 +275,24 @@ impl Client {
                 let ticket = owner.reports_limits.then_some(ticket);
                 match decode_model_verdict(&bytes, ticket) {
                     Ok(verdict) => {
-                        outage(&OUTAGE, true, "");
-                        SpendCheckReply::Answer(Box::new(verdict))
+                        if !quiet {
+                            outage(&OUTAGE, true, "");
+                        }
+                        if pending.call.is_none() {
+                            key_search::keep_refusal(verdict, &bytes)
+                        } else {
+                            SpendCheckReply::Answer(Box::new(verdict))
+                        }
                     }
-                    Err(Unanswered::Unavailable(reason)) => self.exact_missing(&reason),
-                    Err(Unanswered::Removed) => self.exact_missing("no budget provider is present"),
+                    Err(Unanswered::Unavailable(reason)) => missing(&reason),
+                    Err(Unanswered::Removed) => missing("no budget provider is present"),
                 }
             }
             Ok(Err(error)) if error.code == "store_damaged" => {
-                self.note_damage(owner, &error.message, error.detail.as_ref())
+                self.note_damage(owner, &error.message, error.detail.as_ref(), quiet)
             }
-            Ok(Err(error)) => self.exact_missing(&error.code),
-            Err(error) => self.exact_missing(&error.to_string()),
+            Ok(Err(error)) => missing(&error.code),
+            Err(error) => missing(&error.to_string()),
         }
     }
 
@@ -268,6 +315,7 @@ impl Client {
         owner: &SpendCheckOwner,
         message: &str,
         detail: Option<&Value>,
+        quiet: bool,
     ) -> SpendCheckReply {
         let damage = TrackerDamage {
             message: message.to_owned(),
@@ -279,7 +327,9 @@ impl Client {
                 .unwrap()
                 .insert((owner.issuer.clone(), instance.clone()), damage.clone());
         }
-        outage(&OUTAGE, false, "store_damaged");
+        if !quiet {
+            outage(&OUTAGE, false, "store_damaged");
+        }
         SpendCheckReply::Damaged(damage)
     }
 }

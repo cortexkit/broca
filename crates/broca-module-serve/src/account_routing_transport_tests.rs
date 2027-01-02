@@ -359,6 +359,37 @@ async fn routing_capabilities_undecodable_or_refused_describe_is_unknown() {
 }
 
 #[tokio::test]
+async fn routing_failed_description_is_retried_immediately_only_for_spending_card_groups() {
+    use crate::routing_capabilities::{CapabilitySupport, ACCOUNT_CONTINUE_BILLING};
+    use cortexkit_role_routing::capabilities::{ACCOUNT_FOR_CARD, SERVICE_TIER};
+
+    for (capability, retries_immediately) in [
+        (ACCOUNT_FOR_CARD, true),
+        (ACCOUNT_CONTINUE_BILLING, true),
+        (SERVICE_TIER, false),
+    ] {
+        let daemon = RoutingDaemon::start(Err(br#"{"code":"unavailable"}"#.to_vec()), false).await;
+        let client = daemon.client();
+        assert_eq!(
+            client.capability(capability).await,
+            CapabilitySupport::Unknown
+        );
+        assert_eq!(daemon.request_bodies().len(), 1, "{capability}");
+
+        assert_eq!(
+            client.capability(capability).await,
+            CapabilitySupport::Unknown,
+            "{capability}"
+        );
+        assert_eq!(
+            daemon.request_bodies().len(),
+            if retries_immediately { 2 } else { 1 },
+            "{capability}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn routing_capabilities_reregistration_goodbye_drops_cached_description() {
     use crate::routing_capabilities::CapabilitySupport::*;
     let daemon = RoutingDaemon::start(capability_reply(true), false).await;

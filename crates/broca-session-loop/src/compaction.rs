@@ -388,21 +388,29 @@ impl<W: Writer> v2::request::ReadBack for StoredReadBack<'_, '_, W> {
         stored: &[broca_protocol::Message],
         positions: &[usize],
     ) -> Result<Vec<broca_protocol::Message>, String> {
+        let ordinals: Vec<u64> = positions
+            .iter()
+            .map(|&position| {
+                stored[position]
+                    .ordinal
+                    .map(|position| position + 1)
+                    .filter(|ordinal| *ordinal >= self.window_start)
+                    .ok_or("a sealed message in front of the window holds released content")
+            })
+            .collect::<Result<_, _>>()?;
+        let mut sorted = ordinals.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let read = {
+            let journal = self.journal.writer.lock().await;
+            journal.window_messages_whole(&sorted).await
+        };
+        let read = read.map_err(|error| format!("reading back window messages: {error:?}"))?;
         let mut out = Vec::with_capacity(positions.len());
-        for &position in positions {
-            let ordinal = stored[position]
-                .ordinal
-                .map(|position| position + 1)
-                .filter(|ordinal| *ordinal >= self.window_start)
-                .ok_or("a sealed message in front of the window holds released content")?;
-            let whole = self
-                .journal
-                .writer
-                .lock()
-                .await
-                .window_message_whole(ordinal)
-                .await
-                .map_err(|error| format!("reading back window message {ordinal}: {error:?}"))?;
+        for (&position, ordinal) in positions.iter().zip(ordinals) {
+            let whole = read
+                .get(&ordinal)
+                .ok_or_else(|| format!("window message {ordinal} wasn't read back"))?;
             let mut message = stored[position].clone();
             for (index, block) in message.content.iter_mut().enumerate() {
                 if block.holds_released() {
@@ -646,12 +654,9 @@ pub async fn transcript<W: Writer>(writer: &W, ctx: &Ctx) -> Result<Transcript, 
     let enrollment = writer.enrollment().await?;
     // Projecting a message reads its content, so the released ones it projects are read back.
     let from = ctx.window.projects_from(conversation);
-    let mut whole = std::collections::HashMap::new();
-    for ordinal in conversation.released_ordinals() {
-        if ordinal >= from {
-            whole.insert(ordinal, writer.window_message_whole(ordinal).await?);
-        }
-    }
+    let mut released = conversation.released_ordinals();
+    released.retain(|ordinal| *ordinal >= from);
+    let whole = writer.window_messages_whole(&released).await?;
     ctx.window
         .update(conversation, enrollment.as_ref(), |ordinal| {
             whole.get(&ordinal).cloned()
@@ -2237,6 +2242,7 @@ pub(crate) fn not_held(not: broca_session_store::fold::conversation::NotHeld) ->
 mod released_below_cut_tests {
     use broca_session_store::backend::{MemoryBackend, SessionAddr};
     use broca_session_store::head::SessionTriple;
+    use broca_session_store::idindex::open_record_reads;
     use broca_session_store::keys::DeploymentKey;
     use broca_session_store::session::Session;
     use broca_session_store::synthetic::{write, Shape};
@@ -2244,7 +2250,7 @@ mod released_below_cut_tests {
     /// The window holds four runs, all but its newest message released from memory. The counters
     /// of a cut at any turn are those of the same window held whole. Getting them reads nothing
     /// when the cut falls between two runs, and otherwise only the records of the split run's
-    /// messages below the cut.
+    /// messages below the cut: each once, and all with one read.
     #[test]
     fn a_cut_reads_back_only_the_released_messages_of_the_run_it_splits() {
         futures::executor::block_on(async {
@@ -2285,21 +2291,26 @@ mod released_below_cut_tests {
                 if super::turn_start(&held, cut) != cut {
                     continue;
                 }
-                let before = backend.log_reads();
+                let before = (open_record_reads(), backend.log_reads());
                 let counters = super::spanning_repetition_whole(&session, cut, Some("s1"))
                     .await
                     .unwrap();
-                let reads = backend.log_reads() - before;
+                let records = open_record_reads() - before.0;
+                let reads = backend.log_reads() - before.1;
                 assert_eq!(
                     counters,
                     super::spanning_repetition(&held, cut, Some("s1")).unwrap(),
                     "the counters of a cut before message {cut}"
                 );
                 let run = held.episodes.iter().rfind(|run| run.start <= cut).unwrap();
-                let expected: usize = (run.start..cut)
-                    .map(|ordinal| held.window_message(ordinal).unwrap().sources().len())
-                    .sum();
-                assert_eq!(reads, expected, "what a cut before message {cut} reads");
+                let sources: std::collections::BTreeSet<u64> = (run.start..cut)
+                    .flat_map(|ordinal| held.window_message(ordinal).unwrap().sources().to_vec())
+                    .collect();
+                assert_eq!(
+                    (records, reads),
+                    (sources.len() as u64, usize::from(!sources.is_empty())),
+                    "what a cut before message {cut} reads"
+                );
                 if run.start == cut {
                     between += 1;
                 } else {

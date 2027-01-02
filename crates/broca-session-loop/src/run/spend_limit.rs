@@ -1,4 +1,6 @@
 use super::*;
+
+pub(super) mod key_search;
 use crate::account_move::{AtWall, Move, QuotaWall};
 use crate::spend_limit::{
     asked_unpriced, estimate_step, request, stored_spend_limit_detail, DispatchBlocked, Quote,
@@ -12,8 +14,11 @@ const HOUR_MS: u64 = 3_600_000;
 
 pub(in crate::run) mod linked;
 mod optional;
+mod paid_extras;
 #[cfg(test)]
 pub(super) use optional::tests::Rig as ApprovalTestRig;
+pub(super) use paid_extras::covered as covered_choice;
+pub(super) use paid_extras::prior_credit_hold;
 mod routed_first_step;
 pub(super) use optional::check_optional;
 pub(super) use routed_first_step::{record_selection, refreeze_selection};
@@ -74,6 +79,7 @@ fn spend_pause<P, T>(
         error: error.map(Into::into),
         account_limit: None,
         spend_limit: Some(evidence),
+        unsettled: None,
         routing_admission,
     }
 }
@@ -283,11 +289,13 @@ impl<'a> Priced<'a> {
 
     /// The step's own request, or the fallback it is routed to. A fallback frozen before runs
     /// stored their service level keeps being priced as the run's own model.
-    fn step(admission: &'a Admission, routed: Option<&'a ModelHandle>) -> Self {
+    fn step(admission: &'a Admission, routed: Option<&'a ModelHandle>, credits: bool) -> Self {
         let fallback = routed.and_then(|model| {
             crate::refusal::frozen_fallbacks(&admission.render_config)
                 .find_map(|(fallback, render)| (fallback == *model).then_some(render))
-                .filter(|render| broca_protocol::frozen_applied_service_tier(render).is_some())
+                .filter(|render| {
+                    credits || broca_protocol::frozen_applied_service_tier(render).is_some()
+                })
                 .map(|render| Self::fallback(admission, model, render))
         });
         fallback.unwrap_or_else(|| Self::own(admission))
@@ -448,6 +456,7 @@ fn dispatch_blocked(
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })));
         }
@@ -504,6 +513,10 @@ pub(super) enum CheckError {
     ExactEnded(Box<ProviderError>, Option<Value>),
     Declined(broca_protocol::SpendDeclined),
     PayerWaitInterrupted,
+    KeySearch(
+        Box<broca_session_store::record::StepSpendQuestion>,
+        broca_protocol::json::Json,
+    ),
 }
 
 pub(super) async fn check<W: Writer, P: Provider, T>(
@@ -539,8 +552,21 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         .unwrap_or(&selection.credential_id);
     budget.forget_check_on_changed_target(step, credential);
     let gate = || linked.as_ref().map(|scope| Gate::new(scope, seams, budget));
+    if paid_extras::covered(budget, selection) {
+        paid_extras::recover_saved_hold(writer, budget);
+        budget.on_paid_move(step);
+        if let Some(scope) = &linked {
+            linked::wait_for_step(writer, seams, scope, budget).await?;
+        }
+        return Ok(None);
+    }
+    let credits = crate::paid_extras::marked(selection);
+    let routed = route.fallback_target();
+    // Keep linked billing on its existing check: the search doesn't yet confirm the payer before asking.
+    let may_search = !credits && linked.is_none() && routed.is_none();
     if let Some(question) = spend_check::saved(writer, seams, admission) {
         if !budget.is_checked(step) {
+            let precheck = key_search::precheck(writer, seams, admission, budget, may_search).await;
             let result = spend_check::repeat(
                 writer,
                 budget,
@@ -548,6 +574,7 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
                 &seams.cancel,
                 seams.now_ms,
                 gate(),
+                precheck,
             )
             .await
             .map_err(CheckError::Read)?;
@@ -560,13 +587,13 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         }
         return Ok(None);
     }
-    let routed = route.fallback_target();
-    let priced = Priced::step(admission, routed.as_ref());
+    let priced = Priced::step(admission, routed.as_ref(), credits);
     let tier = priced.tier();
     if budget.is_checked(step) {
         // Keep the existing reservation, but check whether the catalog still prices this mode.
         // Zero context checks the primary pair without rendering or estimating the step again.
-        if tier.is_some()
+        if !credits
+            && tier.is_some()
             && priced.accelerated_rates(budget, 0).is_none()
             && !budget.owner_removed().await
         {
@@ -574,16 +601,29 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         }
         return Ok(None);
     }
-    let granted =
-        if step == 1 && linked.is_none() && routed.is_none() && budget.writes_spend_checks() {
-            routed_first_step::price(writer, seams, admission, budget, selection, opts).await?
-        } else {
-            routed_first_step::Price::Full
-        };
+    let first_for_placement = writer.records_model_request_facts()
+        && run_state(writer).model_change().is_some_and(|change| {
+            change.step_id == step
+                && matches!(
+                    change.phase,
+                    broca_session_store::record::ModelChangePhase::Sending
+                        | broca_session_store::record::ModelChangePhase::Failed
+                )
+        })
+        && run_state(writer).model_placement().is_some();
+    let granted = if (step == 1 || first_for_placement)
+        && linked.is_none()
+        && routed.is_none()
+        && budget.writes_spend_checks()
+    {
+        routed_first_step::price(writer, seams, admission, budget, selection, opts).await?
+    } else {
+        routed_first_step::Price::Full
+    };
     if matches!(granted, routed_first_step::Price::Covered) {
         #[cfg(all(debug_assertions, feature = "test-hooks"))]
         if let Some(placement) = budget.exact_placement(&admission.run_id) {
-            crate::billing_evidence::grant(&admission.run_id, step, placement);
+            crate::billing_evidence::grant(&admission.run_id, step, &placement);
         }
         return exact_check_result(seams, admission, super::spend_check::ResultOfCheck::Ready);
     }
@@ -604,7 +644,15 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
             round_fallback(writer).map_err(CheckError::Read)?,
             Some((_, true))
         );
-    let cost = priced.quote(budget, usage, unseen);
+    let credit_at = credits.then(seams.now_ms);
+    let cost = priced.quote_for(
+        budget,
+        selection,
+        credit_at.unwrap_or_default(),
+        usage,
+        unseen,
+        run_state(writer).last_step_usage,
+    );
     // A restart can cover an earlier spending pause even after approval, but
     // before dispatch. It is still a repeat, not a fresh step. Restore the
     // original pause if we cannot price or confirm that question now.
@@ -678,11 +726,11 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         _ => cost.nanos,
     };
     let unpriced = nanos == 0 && !cost.complete;
-    let asked_at = (seams.now_ms)();
+    let asked_at = credit_at.unwrap_or_else(seams.now_ms);
     if budget.writes_spend_checks() && !run_state(writer).seeded {
         // A running fallback can end before this step is dispatched. Reserve enough for either
         // frozen target now; the wake repeats this amount rather than pricing the route again.
-        let estimate = if priced.is_fallback {
+        let estimate = if priced.is_fallback && !credits {
             Priced::own(admission)
                 .quote(budget, usage, false)
                 .filter(|own| cost.complete && own.complete)
@@ -690,6 +738,7 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         } else {
             cost.complete.then_some(nanos)
         };
+        let precheck = key_search::precheck(writer, seams, admission, budget, may_search).await;
         let result = spend_check::first(
             writer,
             budget,
@@ -699,6 +748,8 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
                 credential,
                 estimate,
                 ordinary_model: routed.is_none(),
+                credits,
+                precheck,
                 started: asked_at,
                 scope: admission.send.scope.as_ref(),
                 cancel: &seams.cancel,
@@ -754,6 +805,7 @@ fn exact_check_result<P, T>(
         ResultOfCheck::PayerRefused(error) => Err(CheckError::Request(error)),
         ResultOfCheck::PayerWaitInterrupted => Err(CheckError::PayerWaitInterrupted),
         ResultOfCheck::Declined(declined) => Err(CheckError::Declined(declined)),
+        ResultOfCheck::Search(question, limit) => Err(CheckError::KeySearch(question, limit)),
     }
 }
 
@@ -877,12 +929,21 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
         Err(error) => return Ok(Wake::Ended(error)),
     };
     let run = run_state(writer);
+    if key_search::owns_wake(writer, seams) {
+        // The adopted key already has a durable grant. The old spending pause can outlive
+        // AuthRefrozen if the runner was cut before it wrote Resumed.
+        return Ok(Wake::Ready(None));
+    }
     if run.paused == Some(PauseReason::SpendCheck)
         && run.key_search().is_some()
-        && run.step_spend_question().is_none()
+        && (run.step_spend_question().is_none()
+            || crate::key_search::searches_another_key_at_a_limit())
     {
         // A reader without key search support checks the step on the present sign-in as usual.
         return Ok(Wake::Ready(None));
+    }
+    if let Some(wake) = paid_extras::wake_covered(writer, seams, admission).await? {
+        return Ok(wake);
     }
     if let Some(wake) = wake_exact(writer, seams, admission, linked.as_ref()).await? {
         return Ok(wake);
@@ -987,6 +1048,15 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 budget.set_latest(limit.detail.clone());
                 Wake::Waiting
             } else if seams.auth_selection.is_some() {
+                // This pause may precede the run's first grant. Don't take an approval
+                // that expired while the runner prepared to resume on its account.
+                if admission.route_decision_id.is_some() {
+                    if let Some(ready) = &seams.model_call_ready {
+                        if ready.may_start_run().await.is_err() {
+                            return Ok(Wake::Waiting);
+                        }
+                    }
+                }
                 Wake::RoutingAdmitted
             } else {
                 Wake::Waiting
@@ -1005,9 +1075,10 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             // The route is decided only once the step runs again, so reserve for the dearer of
             // the two models it can still go to.
             let round = round_fallback(writer)?;
+            let credits = crate::paid_extras::marked(selection);
             let priced = [
                 Priced::own(admission),
-                Priced::step(admission, round.as_ref().map(|(model, _)| model)),
+                Priced::step(admission, round.as_ref().map(|(model, _)| model), credits),
             ];
             let unseen = matches!(round, Some((_, true)));
             let request_id = evidence.map_or(admission.run_id.as_str(), |e| e.request_id.as_str());
@@ -1033,8 +1104,17 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             // with. After a restart a lookup alone can't establish that.
             let needs_price = !asked.unwrap_or_else(|| held.as_ref().is_some_and(|q| q.unpriced));
             let estimate_usage = |usage| {
-                let cost =
-                    |priced: &Priced<'_>| priced.quote(budget, usage, unseen && priced.is_fallback);
+                let at = credits.then(seams.now_ms).unwrap_or_default();
+                let cost = |priced: &Priced<'_>| {
+                    priced.quote_for(
+                        budget,
+                        selection,
+                        at,
+                        usage,
+                        unseen && priced.is_fallback,
+                        run.last_step_usage,
+                    )
+                };
                 let own = cost(&priced[0])?;
                 let fallback = if priced[1].is_fallback {
                     cost(&priced[1])?
@@ -1219,13 +1299,25 @@ async fn wake_exact<W: Writer, P, T>(
         budget.started_with(start);
     }
     let paused = run.paused;
+    if crate::key_search::searches_another_key_at_a_limit()
+        && linked.is_none()
+        && !key_search::linked_bill(writer.operations())
+        && paused == Some(PauseReason::SpendCheck)
+        && run.step_spend_question().is_some_and(|question| {
+            question.terms().card() == Some(broca_protocol::spend_budget::CardPolicy::Never)
+                && crate::account_move::paid::has_admission_permission(run)
+        })
+    {
+        // The dispatch path repeats the original precheck before starting a search.
+        return Ok(Some(Wake::Ready(None)));
+    }
     let saved = spend_check::saved(writer, seams, admission);
     if paused == Some(PauseReason::SpendLimit) {
         let is_saved = saved.is_some();
         let Some(question) = saved.or_else(|| budget.exact_limit_question()) else {
             return Ok(None);
         };
-        let Some((_, pause)) = writer.newest_pause(&admission.run_id).await? else {
+        let Some((pause_seq, pause)) = writer.newest_pause(&admission.run_id).await? else {
             return Ok(Some(Wake::Waiting));
         };
         let Some(limit) = pause.spend_limit.as_deref().filter(|limit| {
@@ -1241,6 +1333,20 @@ async fn wake_exact<W: Writer, P, T>(
         {
             return Ok(Some(Wake::Waiting));
         }
+        if linked.is_none() && !seams.cancel.is_cancelled() {
+            if let Some(decline) = budget.take_tracker_decline(pause_seq, &question) {
+                return Ok(Some(Wake::Declined(decline)));
+            }
+        }
+        let search = if linked.is_none()
+            && limit.detail.card_id.is_none()
+            && question.terms().card().is_none()
+            && key_search::eligible(writer, seams, admission, budget).await
+        {
+            spend_check::Precheck::RepeatWithoutCard
+        } else {
+            spend_check::Precheck::Ordinary
+        };
         let result = spend_check::repeat_limit(
             writer,
             budget,
@@ -1249,6 +1355,7 @@ async fn wake_exact<W: Writer, P, T>(
             limit,
             &seams.cancel,
             gate(),
+            search,
         )
         .await?;
         return Ok(Some(match result {
@@ -1270,6 +1377,10 @@ async fn wake_exact<W: Writer, P, T>(
                 Wake::Waiting
             }
             ResultOfCheck::Waiting(_) => Wake::Waiting,
+            ResultOfCheck::Search(question, refusal) => {
+                budget.defer_key_search(question, refusal);
+                Wake::Ready(None)
+            }
         }));
     }
     let Some(question) = saved else {
@@ -1314,6 +1425,7 @@ async fn wake_exact<W: Writer, P, T>(
             &seams.cancel,
             seams.now_ms,
             gate(),
+            spend_check::Precheck::Ordinary,
         )
         .await?
     };
@@ -1331,5 +1443,6 @@ async fn wake_exact<W: Writer, P, T>(
         ResultOfCheck::PayerRefused(error) => Wake::Ended(error),
         ResultOfCheck::PayerWaitInterrupted => Wake::PayerWaitInterrupted,
         ResultOfCheck::Declined(declined) => Wake::Declined(declined),
+        ResultOfCheck::Search(_, _) => unreachable!("the dispatch path resumes a key search"),
     }))
 }

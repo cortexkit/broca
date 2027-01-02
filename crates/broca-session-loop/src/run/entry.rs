@@ -291,6 +291,7 @@ pub(super) struct StartFacts<'a> {
     pub(super) checkpoint: u64,
     pub(super) abandoned_routing_admission: Option<&'a str>,
     pub(super) spend_budget: Option<&'a crate::spend_limit::RunBudget>,
+    /// The run may go on with another key.
     pub(super) prepaid_continue: bool,
 }
 
@@ -516,13 +517,21 @@ where
                 .and_then(|accounts| accounts.spend_budget()),
             prepaid_continue: starts_at.is_none()
                 && seams.account_continue.is_some_and(|accounts| {
-                    accounts.paid_key_enabled()
-                        && attempt::prepaid::initial_permission(
-                            accounts.initial_auth(),
-                            run_selection(seams, &admission),
-                            &admission.run_id,
-                            admission.route_decision_id.as_deref(),
-                        )
+                    let auth = accounts.initial_auth();
+                    let selection = run_selection(seams, &admission);
+                    crate::key_search::may_use_another_key(
+                        accounts.paid_key_enabled()
+                            && attempt::prepaid::initial_permission(
+                                auth,
+                                selection,
+                                &admission.run_id,
+                                admission.route_decision_id.as_deref(),
+                            ),
+                        crate::key_search::searches_another_key_at_a_limit()
+                            && crate::key_search::can_start(auth, selection, &admission.run_id)
+                            && selection
+                                .is_some_and(|selection| accounts.is_metered_key(selection)),
+                    )
                 }),
         },
         enrolled,

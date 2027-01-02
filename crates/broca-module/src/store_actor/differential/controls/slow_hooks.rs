@@ -121,6 +121,7 @@ async fn a_message_to_a_paused_turn_runs_on_its_own_when_the_turn_is_stopped_mea
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     });
     session.append(&[paused], true).await.unwrap();

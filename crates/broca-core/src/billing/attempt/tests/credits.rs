@@ -47,6 +47,7 @@ fn a_paid_choice_is_not_a_property_of_the_sign_in_or_the_run() {
         frame(
             seq,
             BillingEvent::AuthRefrozen {
+                replacement_admission_id: None,
                 ts_ms: Some(AT + seq),
                 auth_selection,
             },

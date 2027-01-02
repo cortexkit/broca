@@ -308,6 +308,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             });
             if let Err(error) = self.append_own(record).await {

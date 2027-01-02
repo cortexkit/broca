@@ -35,6 +35,11 @@ impl SpendDeclined {
             .then(|| Self(Box::new(stored_spend_limit_detail(detail.clone()))))
     }
 
+    pub fn with_keys_exhausted(mut self, keys_exhausted: bool) -> Self {
+        self.0.keys_exhausted = keys_exhausted;
+        self
+    }
+
     pub fn error(&self) -> Value {
         json!({
             "class": "permanent",

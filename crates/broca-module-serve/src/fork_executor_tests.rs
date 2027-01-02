@@ -950,6 +950,12 @@ async fn fork_static_account_skips_routing() {
     assert_eq!(steps[0].paid_credits, None);
 }
 
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+mod paid_extras {
+    use super::*;
+    include!("paid_extras_sends_tests.rs");
+}
+
 #[tokio::test]
 async fn fork_credential_failure_is_zero_usage_and_releases() {
     let router = fork_routing(fork_chosen("head-account", "apikey:anthropic", None));

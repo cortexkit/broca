@@ -219,6 +219,7 @@ async fn an_answer_from_a_kept_walk_is_the_whole_walks_answer() {
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    unsettled: None,
                     routing_admission: None,
                 })]),
                 9 => events.push(vec![Record::AuthRefrozen(AuthRefrozen {

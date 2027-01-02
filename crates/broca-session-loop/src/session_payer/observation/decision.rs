@@ -2,6 +2,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use broca_protocol::{BindScope, ScopeKind, SessionScope};
 
+use broca_core::payer_observation::ObservedPayer;
+
 use super::super::{
     comparable_payer, plan_binding, scope_matches, BillingBinding, Instant, Observation,
     PayerObservation, PayerObservationKind, SessionError,
@@ -90,12 +92,23 @@ pub(super) fn decide_observation(
     episodes: u64,
 ) -> Result<PayerObservationDecision, PayerPlanFailure> {
     use PayerObservationDecision::{Immediate, Planned};
-    use PayerObservationStatus::{Locked, Matched, Refused};
+    use PayerObservationStatus::{Locked, Matched, NothingToCompare, Refused};
 
     let Some(recorded) = recorded else {
         return Ok(Immediate(Refused));
     };
     let scope = &presented.scope;
+    // A chat whose payer never came from a parent, bound by a stamp that names no such payer.
+    // Nothing of it can go to somebody else, so the bind keeps the answer that it had before
+    // payers were compared, and a send under another scope or an older epoch gets its own refusal.
+    let ordinary = stored.is_none_or(|binding| !binding.changed() && !binding.billed_to_parent())
+        && matches!(
+            &observed.2,
+            PayerObservationKind::Live {
+                payer: ObservedPayer::Ordinary(_),
+                ..
+            }
+        );
     if presented.kind == ScopeKind::Other
         || scope.flow_id.is_some()
         || scope.run_id.is_some()
@@ -104,7 +117,23 @@ pub(super) fn decide_observation(
         || matches!(&observed.2, PayerObservationKind::Live { epoch, .. }
             if *epoch != scope.scope_epoch)
     {
-        return Ok(Immediate(Refused));
+        crate::note_owner_bind!(
+            "scope comparison",
+            (
+                presented.kind,
+                scope.scope_epoch,
+                recorded.scope_epoch,
+                scope_matches(scope, Some(recorded), observed),
+                matches!(&observed.2, PayerObservationKind::Live { epoch, .. } if *epoch != scope.scope_epoch),
+            ),
+        );
+        let of_a_session =
+            presented.kind != ScopeKind::Other && scope.flow_id.is_none() && scope.run_id.is_none();
+        return Ok(Immediate(if ordinary && of_a_session {
+            NothingToCompare
+        } else {
+            Refused
+        }));
     }
 
     // Check scope before the lock, so a refusal does not disclose the lock. A valid lock does
@@ -117,6 +146,7 @@ pub(super) fn decide_observation(
     }
     let payer = match comparable_payer(&observed.2) {
         Ok(payer) => payer,
+        Err(_) if ordinary => return Ok(Immediate(NothingToCompare)),
         Err((issue, _)) => return Ok(Immediate(issue.into())),
     };
     let binding = plan_binding(stored, episodes, payer).map_err(PayerPlanFailure)?;

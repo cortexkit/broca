@@ -213,6 +213,9 @@ fn lane(reason: PauseReason) -> Lane {
         PauseReason::ToolHeld => Lane::ToolHeld,
         PauseReason::SpendLimit => Lane::Admission,
         PauseReason::SpendCheck => Lane::SpendCheck,
+        PauseReason::SpendingUnsettled => {
+            unreachable!("no executor lane writes an unsettled pause")
+        }
     }
 }
 

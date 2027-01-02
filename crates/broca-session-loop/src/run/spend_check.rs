@@ -2,6 +2,7 @@
 //! but does not authorize the step.
 
 use super::{run_selection, run_state, Admission, LoopError, Seams, Writer};
+use crate::spend_limit::step_question_params;
 use crate::spend_limit::{
     CheckWait, RecheckGuard, RunBudget, SpendCheckOwner, SpendCheckReply, SpendCheckStamp,
     TrackerDamage,
@@ -20,10 +21,12 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 mod gate;
+mod key_search;
 #[cfg(test)]
 mod linked_names_tests;
 mod named;
 pub(super) use gate::Gate;
+pub(super) use key_search::{last_question, Precheck};
 
 pub(super) enum ResultOfCheck {
     Ready,
@@ -33,6 +36,7 @@ pub(super) enum ResultOfCheck {
     Ended(Box<broca_protocol::ProviderError>, Option<Value>),
     PayerRefused(Box<broca_protocol::ProviderError>),
     PayerWaitInterrupted,
+    Search(Box<Question>, broca_protocol::json::Json),
 }
 
 pub(super) fn budget<'a, P, T>(seams: &'a Seams<'_, P, T>) -> Option<&'a RunBudget> {
@@ -47,10 +51,13 @@ pub(super) fn saved<W: Writer, P, T>(
     seams: &Seams<'_, P, T>,
     admission: &Admission,
 ) -> Option<Question> {
-    budget(seams)?;
+    let budget = budget(seams)?;
     let run = run_state(writer);
     let question = run.step_spend_question()?;
     let selection = run_selection(seams, admission)?;
+    if super::spend_limit::covered_choice(budget, selection) {
+        return None;
+    }
     let sign_in = selection
         .resolved_credential_id
         .as_deref()
@@ -69,6 +76,7 @@ pub(super) fn pause(run_id: &str, since: u64) -> Box<Pause> {
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     })
 }
@@ -111,6 +119,8 @@ pub(super) struct NewQuestion<'a> {
     pub credential: &'a str,
     pub estimate: Option<u64>,
     pub ordinary_model: bool,
+    pub credits: bool,
+    pub precheck: Precheck,
     pub started: u64,
     pub scope: Option<&'a SessionScope>,
     pub cancel: &'a CancellationToken,
@@ -128,6 +138,7 @@ pub(super) async fn first<W: Writer>(
         }
     }
     let started = gate.as_ref().map_or(first.started, Gate::now);
+    let first_credit_check = first.credits && !budget.has_exact_step();
     budget.mark_exact_step();
     let deadline = budget.exact_deadline();
     let owner = tokio::select! {
@@ -146,7 +157,7 @@ pub(super) async fn first<W: Writer>(
         budget.exact_stamp(first.scope, deadline).await
     };
     let refuses_at_limit = CheckWait::run_refuses_at_limit(run_state(writer));
-    if refuses_at_limit {
+    if refuses_at_limit || first.precheck.enabled() {
         stamp.card = Some(broca_protocol::spend_budget::CardPolicy::Never);
     }
     // A linked chat names its own run, so it cannot use the parent's run approval.
@@ -172,9 +183,14 @@ pub(super) async fn first<W: Writer>(
     let (phase, issuer, hold) = if let Some((hold, issuer)) = &held {
         (Phase::Extension, issuer.as_str(), Some(hold.as_str()))
     } else {
-        let phase = if budget.exact_lookup_needed(run_state(writer).completed_steps)
-            || matches!(named_target, Some(named::Target::Recovered(_)))
-        {
+        let completed = run_state(writer).completed_steps;
+        let lookup = if first_credit_check && completed != 0 && !budget.has_hold() {
+            super::spend_limit::prior_credit_hold(writer, first.run_id).await?
+        } else {
+            budget.exact_lookup_needed(completed)
+                || matches!(named_target, Some(named::Target::Recovered(_)))
+        };
+        let phase = if lookup {
             Phase::Lookup
         } else {
             Phase::Placement
@@ -188,7 +204,7 @@ pub(super) async fn first<W: Writer>(
     let input = StepSpendQuestionInput {
         run_id: first.run_id.to_owned(),
         step_id: first.step,
-        placement_id: placement.to_owned(),
+        placement_id: placement.into_owned(),
         issuer: issuer.to_owned(),
         started_at_ms: started,
         credential_id: first.credential.to_owned(),
@@ -205,11 +221,13 @@ pub(super) async fn first<W: Writer>(
             question,
             owner,
             saved: false,
+            persist_first: first.credits,
             named_target,
             limit: None,
             deadline,
             cancel: first.cancel,
             gate,
+            precheck: first.precheck,
         },
     )
     .await
@@ -222,6 +240,7 @@ pub(super) async fn repeat<W: Writer>(
     cancel: &CancellationToken,
     now: &(dyn Fn() -> u64 + Sync),
     mut gate: Option<Gate<'_>>,
+    precheck: Precheck,
 ) -> Result<ResultOfCheck, LoopError> {
     if let Some(gate) = &mut gate {
         if let Some(refusal) = gate.admit(writer).await? {
@@ -246,11 +265,13 @@ pub(super) async fn repeat<W: Writer>(
             question,
             owner,
             saved: true,
+            persist_first: false,
             named_target: None,
             limit: None,
             deadline,
             cancel,
             gate,
+            precheck,
         },
     )
     .await?;
@@ -268,6 +289,7 @@ pub(super) async fn repeat<W: Writer>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn repeat_limit<W: Writer>(
     writer: &mut W,
     budget: &RunBudget,
@@ -276,6 +298,7 @@ pub(super) async fn repeat_limit<W: Writer>(
     limit: &SpendLimitPause,
     cancel: &CancellationToken,
     mut gate: Option<Gate<'_>>,
+    precheck: Precheck,
 ) -> Result<ResultOfCheck, LoopError> {
     if let Some(gate) = &mut gate {
         if let Some(refusal) = gate.admit(writer).await? {
@@ -295,11 +318,13 @@ pub(super) async fn repeat_limit<W: Writer>(
             question,
             owner,
             saved,
+            persist_first: false,
             named_target: None,
             limit: Some(limit),
             deadline,
             cancel,
             gate,
+            precheck,
         },
     )
     .await
@@ -309,11 +334,13 @@ struct Attempt<'a> {
     question: Question,
     owner: Option<SpendCheckOwner>,
     saved: bool,
+    persist_first: bool,
     named_target: Option<named::Target>,
     limit: Option<&'a SpendLimitPause>,
     deadline: Instant,
     cancel: &'a CancellationToken,
     gate: Option<Gate<'a>>,
+    precheck: Precheck,
 }
 
 async fn ask<W: Writer>(
@@ -425,6 +452,16 @@ async fn ask<W: Writer>(
                         ))
                     }
                 },
+                SpendCheckReply::RefusedLimit { limit: refusal, .. } => {
+                    return Ok(limit(
+                        budget,
+                        &attempt.question,
+                        attempt.question.placement_id(),
+                        Verdict::Refuse { limit: *refusal },
+                        attempt.limit.is_some(),
+                        CheckWait::run_refuses_at_limit(run_state(writer)),
+                    ));
+                }
                 SpendCheckReply::Unanswered => return missing(writer, budget, attempt, None).await,
                 SpendCheckReply::Damaged(error) => {
                     return missing(writer, budget, attempt, Some(error)).await
@@ -436,7 +473,7 @@ async fn ask<W: Writer>(
         if terms.est_cost_nanos().is_some()
             || (owner.accepts_unpriced && (terms.hold_id().is_none() || owner.extends_unpriced))
         {
-            let params = wire(&attempt.question);
+            let params = step_question_params(&attempt.question);
             let answer = match attempt.verdict(writer, budget, &owner, params).await? {
                 Ok(answer) => answer,
                 Err(refusal) => return Ok(refusal),
@@ -462,6 +499,14 @@ async fn ask<W: Writer>(
                         return Ok(ResultOfCheck::Ready);
                     }
                     answer => {
+                        if let Verdict::Refuse { limit } = &answer {
+                            if let Some(raw) = attempt.search_refusal(limit, None) {
+                                if raw.parse()["reason"] == "totals_unsynced" {
+                                    return missing(writer, budget, attempt, None).await;
+                                }
+                                return Ok(ResultOfCheck::Search(Box::new(attempt.question), raw));
+                            }
+                        }
                         let result = limit(
                             budget,
                             &attempt.question,
@@ -473,7 +518,7 @@ async fn ask<W: Writer>(
                         // When the refusal has a card ID, keep its price and target so a new
                         // writer asks the same question instead of using the legacy check.
                         if !attempt.saved
-                            && matches!(&result, ResultOfCheck::Limit(pause, _) if pause.detail.card_id.is_some())
+                            && matches!(&result, ResultOfCheck::Limit(pause, _) if pause.detail.card_id.is_some() || attempt.precheck.saves_refusal())
                             && !persist(writer, attempt.question).await?
                         {
                             return Ok(ResultOfCheck::Waiting(since));
@@ -481,6 +526,32 @@ async fn ask<W: Writer>(
                         return Ok(result);
                     }
                 },
+                SpendCheckReply::RefusedLimit {
+                    limit: refusal,
+                    raw,
+                } => {
+                    if let Some(raw) = attempt.search_refusal(&refusal, Some(raw)) {
+                        if raw.parse()["reason"] == "totals_unsynced" {
+                            return missing(writer, budget, attempt, None).await;
+                        }
+                        return Ok(ResultOfCheck::Search(Box::new(attempt.question), raw));
+                    }
+                    let result = limit(
+                        budget,
+                        &attempt.question,
+                        attempt.question.wire_request_id(),
+                        Verdict::Refuse { limit: *refusal },
+                        false,
+                        CheckWait::run_refuses_at_limit(run_state(writer)),
+                    );
+                    if !attempt.saved
+                        && matches!(&result, ResultOfCheck::Limit(pause, _) if pause.detail.card_id.is_some() || attempt.precheck.saves_refusal())
+                        && !persist(writer, attempt.question).await?
+                    {
+                        return Ok(ResultOfCheck::Waiting(since));
+                    }
+                    return Ok(result);
+                }
                 SpendCheckReply::Unanswered => {}
                 SpendCheckReply::Damaged(error) => damage = Some(error),
                 SpendCheckReply::PayerRefused(failure) => return Ok(gate::refused(failure)),
@@ -510,6 +581,7 @@ async fn missing<W: Writer>(
         return Ok(ResultOfCheck::Waiting(since));
     }
     if attempt.limit.is_none()
+        && !attempt.precheck.required()
         && !budget.exact_must_wait()
         && !CheckWait::run_refuses_at_limit(run_state(writer))
     {
@@ -734,31 +806,6 @@ pub(super) fn placement_lookup(
     wire
 }
 
-fn wire(question: &Question) -> Value {
-    let terms = question.terms();
-    let mut wire = json!({
-        "request_id": question.wire_request_id(),
-        "credential_id": question.credential_id(),
-        "kind": terms.kind(),
-    });
-    let map = wire
-        .as_object_mut()
-        .expect("verdict parameters are an object");
-    for (field, value) in [
-        ("agent_id", terms.agent_id().map(Value::from)),
-        ("card", terms.card().map(|card| json!(card))),
-        ("est_cost_nanos", terms.est_cost_nanos().map(Value::from)),
-        ("hold_id", terms.hold_id().map(Value::from)),
-        ("project_id", terms.project_id().map(Value::from)),
-        ("run_id", terms.run_id().map(Value::from)),
-    ] {
-        if let Some(value) = value {
-            map.insert(field.to_owned(), value);
-        }
-    }
-    wire
-}
-
 #[test]
 fn exact_spend_check_extension_ids_name_the_target_not_the_placement_or_legacy_step() {
     let input = |credential: &str| StepSpendQuestionInput {
@@ -834,6 +881,14 @@ impl Attempt<'_> {
         owner: &SpendCheckOwner,
         params: Value,
     ) -> Result<Result<SpendCheckReply, ResultOfCheck>, LoopError> {
+        // A scheduled credit price can change without a new list. Save the exact terms before
+        // the first handoff so an interruption after the owner answers cannot reprice the question.
+        if self.persist_first && !self.saved {
+            if !persist(writer, self.question.clone()).await? {
+                return Ok(Err(ResultOfCheck::Waiting(self.question.started_at_ms())));
+            }
+            self.saved = true;
+        }
         let payer = if let Some(gate) = &mut self.gate {
             if !gate.has_permit() {
                 let before = Instant::now();

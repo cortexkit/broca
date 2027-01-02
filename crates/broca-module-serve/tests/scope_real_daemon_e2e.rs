@@ -1121,8 +1121,9 @@ impl Rig {
         .await
     }
 
-    /// Have the owner sync one head scope listing the carrier, and wait for the daemon to
-    /// accept it.
+    /// Have the owner sync one scope listing the carrier, and wait for the daemon to accept it.
+    /// It isn't a head's: a head starts no turn without a project folder, and these chats have
+    /// none.
     async fn sync_scope(&self) {
         self.sync_scope_with(None, 1).await;
     }
@@ -1135,7 +1136,7 @@ impl Rig {
         let record = serde_json::json!([{
             "ref": SCOPE_REF,
             "scope_epoch": SCOPE_EPOCH,
-            "kind": "head",
+            "kind": "ephemeral",
             "attributes": attributes,
             "carriers": [
                 { "principal": { "kind": "reserved", "module_id": CARRIER } },
@@ -2760,7 +2761,7 @@ async fn real_frozen_carrier_and_scope_owner_cleanup_across_epochs() {
     assert_eq!(response["result"], "retracted", "{response}");
     rig.sync_scopes(
         serde_json::json!([{
-            "ref": SCOPE_REF, "scope_epoch": SCOPE_EPOCH + 2, "kind": "head",
+            "ref": SCOPE_REF, "scope_epoch": SCOPE_EPOCH + 2, "kind": "ephemeral",
             "attributes": {"flow_id":"flow-a"},
             "carriers": [{"principal":{"kind":"reserved","module_id":CARRIER}}]
         }]),

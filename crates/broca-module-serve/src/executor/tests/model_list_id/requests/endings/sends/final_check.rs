@@ -74,6 +74,7 @@ struct Accounts {
     log: Vec<String>,
     refusals: VecDeque<Value>,
     cards: std::collections::BTreeSet<String>,
+    declares_account_for_card: bool,
     /// Routing takes releases without answering them.
     answers_no_release: bool,
     /// What runs that started are answered when they ask for another account, oldest first. With
@@ -97,8 +98,14 @@ impl RoutingTransport for Router {
         name: &str,
     ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
         use broca_module_serve::routing_capabilities::CapabilitySupport;
-        match self.0.lock().unwrap().move_refusals {
+        let accounts = self.0.lock().unwrap();
+        match accounts.move_refusals {
             _ if name == cortexkit_role_routing::capabilities::ACCOUNT_RELEASE => {
+                CapabilitySupport::Declared
+            }
+            _ if name == cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD
+                && accounts.declares_account_for_card =>
+            {
                 CapabilitySupport::Declared
             }
             Some(_) if name.starts_with("account_continue") => CapabilitySupport::Declared,
@@ -194,7 +201,9 @@ impl RoutingTransport for Router {
             Some(_) => return refuse(json!({"code": "admission_conflict", "detail": {}})),
             None => {
                 if let Some(refusal) = accounts.refusals.pop_front() {
-                    if refusal["code"] == "spend_limit_reached" {
+                    if refusal["code"] == "spend_limit_reached"
+                        && refusal["detail"]["card_id"].is_string()
+                    {
                         accounts.cards.insert(id.to_owned());
                     }
                     return refuse(refusal);
@@ -661,7 +670,7 @@ async fn a_repeated_ask_gets_only_what_is_left_of_routings_time() {
     asked.await.unwrap();
     let asked_again = Instant::now();
     let error = refused(send.await.unwrap());
-    assert_eq!(error["code"], "routing_unavailable", "{error}");
+    assert_eq!(error["code"], "account_selection_refused", "{error}");
     // At most half a second is left. An ask with a time of its own would take a second and a half.
     let took = asked_again.elapsed();
     assert!(took < Duration::from_millis(1400), "{took:?}");
@@ -766,6 +775,43 @@ async fn a_spending_limit_under_the_run_id_pauses_the_run() {
     assert_eq!(status["pause_reason"], "spend_limit", "{status}");
     assert_eq!(router.log(), ["asked paid"]);
     assert!(router.0.lock().unwrap().cards.contains("paid"));
+    model.assert_no_request();
+    stop(broca).await;
+}
+
+#[tokio::test]
+async fn direct_refusing_send_gets_the_routing_limit_without_a_run_start() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::final_check::direct_refusing_send_gets_the_routing_limit_without_a_run_start",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("direct-refusing-spend-limit").await;
+    let mut model = Model::start().await;
+    let router = Arc::<Router>::default();
+    router.0.lock().unwrap().declares_account_for_card = true;
+    let (broca, _lists) = start_metered(&computer, &model, &router).await;
+    let mut refusal = at_a_spending_limit();
+    refusal["detail"].as_object_mut().unwrap().remove("card_id");
+    router.refuse_next(refusal.clone());
+    let mut request = at_level("Don't wait for spending approval.", None);
+    request.refuse_spend_limit = true;
+
+    // Queue is the default delivery mode; with no other run, the registry admits this send directly.
+    let answer = ask_for(&broca, "paid", request, QUEUE).await;
+    let Err(ServeError::AccountSelectionRefused(error)) = answer else {
+        panic!("a direct send must return Routing's spending refusal, got {answer:?}");
+    };
+    assert_eq!(error.routing_code, "spend_limit_reached");
+    assert_eq!(error.routing_detail.as_deref(), Some(&refusal["detail"]));
+    let log = router.log();
+    let admissions: Vec<_> = log
+        .iter()
+        .filter(|line| line.starts_with("asked "))
+        .collect();
+    assert_eq!(admissions, ["asked paid"]);
+    assert_written(&broca, false).await;
     model.assert_no_request();
     stop(broca).await;
 }

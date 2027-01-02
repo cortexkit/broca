@@ -180,6 +180,7 @@ fn pause(run_id: &str) -> Record {
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     })
 }

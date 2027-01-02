@@ -842,6 +842,7 @@ async fn cut_after_the_approval(
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     }));
     let mut cut = store_session().await;

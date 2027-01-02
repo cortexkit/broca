@@ -1,0 +1,1 @@
+[{"method":"budget.verdict","params":{"agent_id":"example-alfonso","credential_id":"example-subscription","est_cost_nanos":29000,"kind":"model","project_id":"example-project","request_id":"example-budget-run"}}]

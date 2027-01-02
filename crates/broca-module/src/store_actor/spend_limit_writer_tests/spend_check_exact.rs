@@ -12,6 +12,8 @@ mod key_search;
 mod refuses_limit;
 #[path = "spend_check_exact/renewed_placement.rs"]
 mod renewed_placement;
+#[path = "spend_check_exact/waiting_repeat.rs"]
+mod waiting_repeat;
 
 #[derive(Default)]
 pub(super) struct Tracker {
@@ -238,6 +240,78 @@ async fn exact_spend_check_recovers_the_extension_target_without_repricing() {
             lost_extension(&format!("{case}-{suffix}"), cipher, expected).await;
         }
     }
+}
+
+/// The key belongs to a plan by the time the turn goes on, so its step asks nothing and no answer
+/// names the hold that the turn had placed. Only the saved question still does.
+#[tokio::test]
+async fn exact_spend_check_returns_the_hold_of_a_turn_that_goes_on_covered() {
+    for (name, cipher) in [
+        ("covered-plain", Cipher::None),
+        ("covered-encrypted", Cipher::XChaCha20Poly1305),
+    ] {
+        let f = fixture(
+            name,
+            Lane::Tool,
+            cipher,
+            vec![allow(Some("first-hold")), SpendCheckReply::Unanswered],
+        )
+        .await;
+        let mut f = sealed_wait(f, StepSpendPhase::Extension, 1).await;
+        f.executor.budget.plan_covered.store(true, Ordering::SeqCst);
+        let before = asked(&f);
+        f.tick(START + 1_000).await;
+        assert_eq!(asked(&f), before, "a covered step asks nothing");
+        assert_eq!(f.count_sends(), 2);
+        assert_eq!(
+            *f.executor.budget.released.lock().unwrap(),
+            vec![(RUN.into(), "first-hold".into())]
+        );
+    }
+}
+
+/// The same when a restart cut the turn instead of the question's own pause: the saved question
+/// is not asked again, and its hold still goes back.
+#[tokio::test]
+async fn exact_spend_check_is_not_repeated_after_a_restart_when_the_plan_pays() {
+    let f = fixture(
+        "covered-restart",
+        Lane::Tool,
+        Cipher::None,
+        vec![allow(Some("first-hold")), SpendCheckReply::Unanswered],
+    )
+    .await;
+    let f = sealed_wait(f, StepSpendPhase::Extension, 1).await;
+    f.executor.budget.plan_covered.store(true, Ordering::SeqCst);
+    let before = asked(&f);
+    let mut f = f
+        .reopen_with(Some(Record::Pause(broca_session_store::record::Pause {
+            run_id: RUN.into(),
+            reason: PauseReason::Restart,
+            ts_ms: Some(START),
+            error: None,
+            account_limit: None,
+            spend_limit: None,
+            unsettled: None,
+            routing_admission: None,
+        })))
+        .await;
+    if f.actor.run.is_none() {
+        let start = f
+            .actor
+            .recovery_start(f.actor.unfinished_run().unwrap())
+            .unwrap();
+        f.actor
+            .start_run(start, None, None, StoreRunMode::Resume)
+            .await;
+    }
+    f.actor.run_current_to_end().await;
+    assert_eq!(asked(&f), before, "a covered step asks nothing");
+    assert_eq!(f.count_sends(), 2);
+    assert_eq!(
+        *f.executor.budget.released.lock().unwrap(),
+        vec![(RUN.into(), "first-hold".into())]
+    );
 }
 
 #[tokio::test]
@@ -628,6 +702,7 @@ async fn exact_spend_check_dispatch_cut_before_the_question_record_reuses_the_or
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })))
             .await;
@@ -740,6 +815,7 @@ async fn marked_placement_wait(name: &str, answer: SpendCheckReply) -> (Fixture,
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })],
             true,

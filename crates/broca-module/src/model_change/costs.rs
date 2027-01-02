@@ -12,7 +12,7 @@ use cortexkit_role_llm_runner::{
     service_tier::ServiceTier,
 };
 
-use super::{running, selection, ModelCostTarget};
+use super::{committed_selection, running, selection, ModelCostTarget};
 use crate::{reader_admission::ReadAccess, serve::ServeError, store_reads::ReadContext};
 
 pub(crate) async fn read_costs<B: SessionBackend>(
@@ -37,6 +37,10 @@ pub(crate) async fn read_costs<B: SessionBackend>(
         .or_else(|| frozen.clone())
         .ok_or(ServeError::UnknownSession)?;
     let active = latest.filter(|run| run.finished.is_none());
+    // Sending freezes the trial's renderer before the trial commits. The
+    // cost preview's model_basis token must name the same committed model
+    // that session.refresh uses to validate that token.
+    let committed = active.and_then(committed_selection);
     let following = active.and_then(|run| run.start.as_ref()?.model_follow.as_ref());
     let override_tier = following.and_then(|follow| ServiceTier::parse(follow.tier.as_deref()?));
     let mut target = requested.clone();
@@ -52,7 +56,7 @@ pub(crate) async fn read_costs<B: SessionBackend>(
     } else {
         evidence_without_send_pointer(session, active)
     };
-    let current = active.and(frozen.as_ref()).unwrap_or(&session_model);
+    let current = committed.as_ref().unwrap_or(&session_model);
     let step = effective_selection(
         target.clone(),
         target.service_tier,
@@ -73,7 +77,7 @@ pub(crate) async fn read_costs<B: SessionBackend>(
     model_change_costs(
         true,
         active
-            .zip(frozen.as_ref())
+            .zip(committed.as_ref())
             .map(|(run, effective)| running(run, effective, &address.0)),
         &session_model,
         if following.is_some() { step } else { target },
@@ -312,6 +316,7 @@ mod tests {
         preview_model_change, PreviewEffect, RunningSelection, SelectionContext, TurnOrigin,
     };
 
+    use broca_session_store::codec::Id128;
     use broca_session_store::record::{Placement, RestoreBoundary, ViewApplied};
     use serde_json::json;
 
@@ -384,6 +389,99 @@ mod tests {
                 ModelRequestFacts::default()
             );
         }
+    }
+
+    /// A chat whose first message waits for its first request loses nothing by another model. Each
+    /// sign of an earlier request, or of history that came from elsewhere, makes that unknown.
+    #[tokio::test]
+    async fn model_costs_are_free_only_before_the_chats_first_request() {
+        let start_first = |mut store: Store| async move {
+            store
+                .append(
+                    vec![
+                        start("r1", vec![store.config.clone()]),
+                        input("r1", Placement::RunInput, None, said("hello")),
+                    ],
+                    true,
+                )
+                .await;
+            store
+        };
+        let known_free = |store: &Store, run: &Run| {
+            matches!(
+                evidence_without_send_pointer(&store.session, Some(run)).prior_send,
+                PriorSend::None
+            )
+        };
+        let mut store = start_first(Store::new().await).await;
+        let first = store.session.operations.run.clone().unwrap();
+        assert!(known_free(&store, &first));
+
+        let mut asked = first.clone();
+        asked.provider_call_started = true;
+        assert!(!known_free(&store, &asked));
+        let mut stepped = first.clone();
+        stepped.completed_steps = 1;
+        assert!(!known_free(&store, &stepped));
+
+        store.session.operations.imported_ids = Some(broca_session_store::record::ImportedIds {
+            log: Id128([1; 16]),
+            generation: Id128([2; 16]),
+            seq: 1,
+        });
+        assert!(!known_free(&store, &first));
+
+        // A chat that came back from a backup without a turn: one that isn't in the backup may
+        // have sent a request.
+        let mut restored = Store::new().await;
+        restored
+            .append(
+                vec![Record::RestoreBoundary(RestoreBoundary { at_ms: 3 })],
+                true,
+            )
+            .await;
+        let restored = start_first(restored).await;
+        let run = restored.session.operations.run.clone().unwrap();
+        assert!(!known_free(&restored, &run));
+
+        let mut later = start_first(Store::new().await).await;
+        later
+            .append(
+                vec![
+                    end("r1"),
+                    start("r2", vec![later.config.clone()]),
+                    input("r2", Placement::RunInput, None, said("again")),
+                ],
+                true,
+            )
+            .await;
+        let second = later.session.operations.run.clone().unwrap();
+        assert!(!second.provider_call_started && second.completed_steps == 0);
+        assert!(!known_free(&later, &second));
+    }
+
+    #[test]
+    fn model_costs_of_an_unknown_request_are_unknown_for_the_same_model_too() {
+        let model = PlanModel::new("stub", "same");
+        let costs = |prior_send| {
+            timing(
+                &model,
+                &model,
+                &ModelCostTarget::default(),
+                &Evidence {
+                    prior_send,
+                    ..Evidence::default()
+                },
+            )
+        };
+        let unknown = costs(PriorSend::Unknown);
+        assert!(matches!(unknown.cache_lost, CostFact::Unknown));
+        assert!(matches!(unknown.target_context_limit, CostFact::Unknown));
+        assert!(matches!(unknown.unreadable_attachments, CostFact::Unknown));
+        let none = costs(PriorSend::None);
+        assert!(matches!(none.cache_lost, CostFact::Absent));
+        assert!(matches!(none.target_context_limit, CostFact::Absent));
+        assert!(matches!(none.unreadable_attachments, CostFact::Absent));
     }
 
     #[tokio::test]

@@ -35,7 +35,7 @@ impl FirstStepGrant {
         }
     }
 
-    pub(crate) fn selection_value(
+    pub fn selection_value(
         selection: &broca_records::record::AuthSelection,
         budget: Option<&RunBudget>,
         render_config: &Value,
@@ -106,6 +106,13 @@ impl RunBudget {
             self.unverified_first_step_hold(hold_id, issuer);
         }
     }
+
+    /// Recover cleanup evidence from a retired placement's own auth record.
+    pub fn recover_placement_hold(&self, selection: &Value) {
+        if let Some((hold_id, issuer)) = cleanup_target(selection) {
+            self.unverified_first_step_hold(hold_id, issuer);
+        }
+    }
 }
 
 impl FirstStepGrant {
@@ -114,16 +121,20 @@ impl FirstStepGrant {
         {
             return None;
         }
-        let grant = run
+        let selection = run
             .refrozen_auth
             .as_ref()
-            .or_else(|| run.start.as_ref()?.auth_selection.as_ref())
-            .and_then(|selection| selection.get(MEMBER))?;
-        // Returning a reservation won't spend against it, even if its quote cannot be read.
-        let hold_id = grant.get("hold_id")?.as_str()?;
-        let issuer = grant.get("issuer")?.as_str()?;
-        (valid_id(hold_id) && valid_id(issuer)).then_some((hold_id, issuer))
+            .or_else(|| run.start.as_ref()?.auth_selection.as_ref())?;
+        cleanup_target(selection)
     }
+}
+
+fn cleanup_target(selection: &Value) -> Option<(&str, &str)> {
+    let grant = selection.get(MEMBER)?;
+    // Returning a reservation won't spend against it, even if its quote cannot be read.
+    let hold_id = grant.get("hold_id")?.as_str()?;
+    let issuer = grant.get("issuer")?.as_str()?;
+    (valid_id(hold_id) && valid_id(issuer)).then_some((hold_id, issuer))
 }
 
 #[cfg(test)]

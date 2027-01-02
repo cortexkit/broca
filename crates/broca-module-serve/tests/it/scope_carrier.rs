@@ -1467,9 +1467,10 @@ async fn a_reopen_that_cannot_open_its_own_episode_now_is_refused_and_writes_not
     // `a_send_that_would_freeze_while_a_run_is_active_is_refused_busy`.
     rig.wait_until_held().await;
     rig.wait_for_step_started().await;
+    // The owner's bind may record who pays for the chat; the sends after it write nothing.
+    rig.bind_ok(8, Some(core()), Some(stamp(core(), 2))).await;
     let before = rig.stored().await;
 
-    rig.bind_ok(8, Some(core()), Some(stamp(core(), 2))).await;
     let steer = rig.send_as(8, "steer-2", Some("steer")).await;
     let (code, body) = error_body(&steer);
     assert_eq!(code, "scope_owner_mismatch", "{body}");
@@ -1539,6 +1540,7 @@ async fn role_describe_without_optional_handler_writers_matches_build_switches()
     assert!(!describe.declares("call-modes/v1"));
     assert!(!describe.declares("compaction"));
     assert!(!describe.declares("ordered_hook_phases"));
+    assert!(describe.declares("follows_folder"));
     rig.finish().await;
 }
 

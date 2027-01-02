@@ -303,6 +303,7 @@ async fn paused_plan_five_keeps_its_rule_and_request_bytes_after_the_writer_is_e
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    unsettled: None,
                     routing_admission: None,
                 }));
             assert_eq!(plan_versions(&cut.records), [Some(5)]);

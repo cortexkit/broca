@@ -244,6 +244,7 @@ pub(in crate::store_open::replacement::tests) fn saved_admission_pause(run: &str
             request_id: run.into(),
             question: SpendLimitQuestion::RoutingAdmission,
         })),
+        unsettled: None,
         routing_admission: Some(Box::new(
             RoutingAdmission::from_json(admission, run, false).unwrap(),
         )),

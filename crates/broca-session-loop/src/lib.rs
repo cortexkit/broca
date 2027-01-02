@@ -51,10 +51,16 @@ pub mod entries;
 pub mod freeze;
 #[doc(hidden)]
 pub mod inert;
+pub mod key_search;
 pub mod media;
 pub mod media_index;
+pub mod model_change;
 pub mod output;
 pub mod owner;
+#[path = "billing_evidence/owner_bind_macro.rs"]
+mod owner_bind_macro;
+#[doc(hidden)]
+pub mod paid_extras;
 pub mod parts;
 pub mod payer_confirmation;
 pub mod payer_fence;

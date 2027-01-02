@@ -617,6 +617,7 @@ enum Event {
     SignInsChanged,
     RoutingChanged,
     SpendLimit,
+    SpendRepeat(Option<spend_limit_pause::Answer>),
     SpendRosterChanged,
     /// The run of a queued send that waits is asked for again.
     QueuedSend,
@@ -952,7 +953,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         from: crate::fanout::FromCursor,
         live: bool,
-        block_order: bool,
+        mode: crate::fanout::SubscribeMode,
         sink: mpsc::Sender<crate::fanout::Delivery>,
     ) -> crate::actor::SubscribeOutcome {
         let Some(fanout) = self.fanout.as_mut() else {
@@ -963,7 +964,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             crate::fanout::AttachFrom::Cursor(from)
         };
-        fanout.attach_ordered(&self.session, from, sink, block_order);
+        fanout.attach_mode(&self.session, from, sink, mode);
         crate::actor::SubscribeOutcome::Attached
     }
 
@@ -1292,8 +1293,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     noted_sign_in = Some(waits_for_sign_in);
                 }
             }
-            let spend_deadline = self.spend_deadline();
+            let spend_deadline = self.spend_event_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
+            let repeats_spend = self.has_waiting_repeat();
             let queued_send_deadline = self.queued_send_deadline();
             let queued_expiry = self.queued_expiry_deadline();
             let waits_for_helper = self.queued_send_waits_for_helper();
@@ -1405,7 +1407,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = seal.cancelled() => return Exit::Stop,
                     _ = terminal_retry::wait(terminal_retry_at) => Event::TerminalRetry,
                     _ = saved_wake.wait(self.registry.as_ref()), if wait_for_saved_readiness => continue,
-                    _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } } => Event::SpendLimit,
+                    _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } }, if !repeats_spend => Event::SpendLimit,
                     () = queued_send_wait::changed(&mut self.spend_roster), if spend_deadline.is_some() => Event::SpendRosterChanged,
                     _ = clock_changes.changed() => continue,
                     () = queued_send_wait::changed(&mut self.sign_ins), if waits_for_sign_in || watches_account => Event::SignInsChanged,
@@ -1422,6 +1424,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     () = stop_all_over => Event::StopAllOver,
                     done = model_released => Event::ModelReleased(done),
                     command = commands.recv() => Event::Command(command),
+                    answer = spend_limit_pause::repeat_answer(&mut self.spend_limit_timer) => Event::SpendRepeat(answer),
+                    _ = expiry::wait(spend_deadline, &clock), if repeats_spend => Event::SpendLimit,
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
                     },
@@ -1509,7 +1513,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::SignInsChanged | Event::RoutingChanged => {
                     self.account_dependencies_changed().await
                 }
-                Event::SpendLimit => self.wake_spend_limit().await,
+                Event::SpendLimit => self.spend_timer_due().await,
+                Event::SpendRepeat(answer) => self.take_repeat_answer(answer),
                 Event::SpendRosterChanged => self.spend_roster_changed().await,
                 Event::QueuedSend => self.wake_queued_send().await,
                 Event::QueuedExpiry => self.wake_queued_expiry().await,
@@ -1674,6 +1679,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::Collect
                 | Event::AccountLimit(_)
                 | Event::SpendLimit
+                | Event::SpendRepeat(_)
                 | Event::SpendRosterChanged
                 | Event::QueuedSend
                 | Event::QueuedExpiry
@@ -2938,11 +2944,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             LineageCmd::Subscribe {
                 from,
                 live,
-                block_order,
+                mode,
                 sink,
                 reply,
             } if self.fanout.is_some() => {
-                let _ = reply.send(self.subscribe(from, live, block_order, sink));
+                let _ = reply.send(self.subscribe(from, live, mode, sink));
                 false
             }
             LineageCmd::StoreRead { request, reply } => {
@@ -3986,6 +3992,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// the next queued send. If a drained run is refused at admission, end its queued send
     /// with the refusal and try the next one.
     async fn finish_run(&mut self, mut end: Result<StoreRunEnd, tokio::task::JoinError>) {
+        self.clear_waiting_decline();
         let cancelled = end.as_ref().is_err_and(|error| error.is_cancelled());
         self.close_run_payer_lane(cancelled).await;
         if cancelled {
@@ -4063,6 +4070,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Some(
                     broca_protocol::PauseReason::SpendLimit
                         | broca_protocol::PauseReason::SpendCheck
+                        | broca_protocol::PauseReason::SpendingUnsettled
                 )
             )
         });
@@ -4140,6 +4148,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 Some(
                                     broca_protocol::PauseReason::SpendLimit
                                         | broca_protocol::PauseReason::SpendCheck
+                                        | broca_protocol::PauseReason::SpendingUnsettled
                                 )
                             ))
                         && pauses::resume_failure_ends_run(run, error)
@@ -4726,6 +4735,9 @@ mod selected_turn;
 #[cfg(test)]
 mod selected_turn_tests;
 pub(crate) use recovery_decision::{pause_interrupt_waits, recovery_changes_reads, recovery_mode};
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod folder_test_hooks;
 mod follows_folder;
 mod input_transform;
 mod queued_send_wait;

@@ -198,6 +198,7 @@ async fn opening_a_chat_ends_a_sign_in_pause_older_than_fourteen_days() {
             ),
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         });
         fixture.actor.append_own(pause).await.unwrap();
@@ -325,6 +326,7 @@ async fn a_turn_goes_on_after_a_restart_once_the_recovery_register_can_be_writte
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     });
     fixture.actor.append_own(paused).await.unwrap();

@@ -370,7 +370,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     let next_from_ordinal = (end < source.chat_newest()).then_some(end);
     let closed = match source {
         PageSource::Part { rows, .. } if rows.closed => {
-            crate::chat_parts::closed_rows::read(rows, &entries).await?
+            crate::chat_parts::closed_rows::show(rows, &entries).await?
         }
         _ => Vec::new(),
     };
@@ -610,6 +610,22 @@ impl<B: SessionBackend> StoredView<B> {
             position,
             sealed_bytes_at_load: held.sealed_entries as u64,
             relief,
+        }
+    }
+
+    /// A copy of what the session's actor holds at `position`. Nearly all of its memory is the
+    /// actor's too, so letting the copy go frees nothing worth a signal.
+    pub(crate) fn copied(
+        view: Box<broca_session_store::session::SessionView<B>>,
+        position: broca_session_store::session::Position,
+        known: Option<Option<broca_core::Cursor>>,
+    ) -> Self {
+        Self {
+            view,
+            stream_head: tokio::sync::OnceCell::new_with(known.map(|head| ViewHead(Ok(head)))),
+            position,
+            sealed_bytes_at_load: 0,
+            relief: crate::memory_relief::AfterFree::new(0),
         }
     }
 

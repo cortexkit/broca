@@ -216,7 +216,7 @@ async fn an_unreadable_routing_description_never_sends_an_unapproved_level() {
     let before = rig.progress().await;
     let reply = rig.serve.call("session.send", leveled_send("unapproved", Some("ultrafast"))).await;
     let reply = tier_reply(&reply);
-    assert_eq!(reply["code"], "routing_unavailable", "{reply}");
+    assert_eq!(reply["code"], "account_selection_refused", "{reply}");
     assert_eq!(reply["detail"]["class"], "transient", "{reply}");
     assert_eq!(rig.progress().await, before);
 
@@ -226,7 +226,7 @@ async fn an_unreadable_routing_description_never_sends_an_unapproved_level() {
     // That run reused the account without asking routing, so it approves nothing further.
     let before = rig.progress().await;
     let reply = rig.serve.call("session.send", leveled_send("again", Some("flex"))).await;
-    assert_eq!(tier_reply(&reply)["code"], "routing_unavailable");
+    assert_eq!(tier_reply(&reply)["code"], "account_selection_refused");
     assert_eq!(rig.progress().await, before);
     rig.close(&root).await;
 }

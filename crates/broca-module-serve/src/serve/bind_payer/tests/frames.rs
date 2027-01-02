@@ -331,6 +331,57 @@ async fn the_real_one_second_deadline_refuses_while_the_sync_is_held() {
     peer.finish().await;
 }
 
+/// A chat that is busy, as while it prepares a turn, lets the owner of a scope in that pays for
+/// itself: nobody else's account is at stake. An expired stamp opens nothing even then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_chat_lets_an_owner_in_that_pays_for_itself() {
+    let cipher = Cipher::XChaCha20Poly1305;
+    let (rig, _, original) = opened("busy", cipher).await;
+    let mut expiring = ordinary("incumbent");
+    expiring.expires_at_ms = Some(wall_ms() + 500);
+    // One is still asking when its window ends, one only gets to ask after that, and one has a
+    // stamp that expires first. Their owner is checked before the chat gets busy.
+    let mut own = Vec::new();
+    for (window, stamp, opens) in [
+        (Duration::from_secs(4), ordinary("incumbent"), true),
+        (Duration::from_secs(1), ordinary("incumbent"), true),
+        (Duration::from_secs(4), expiring, false),
+    ] {
+        let pause = Arc::new(TestPause::default());
+        let timing = TestTiming {
+            window: Some(window),
+            before_dispatch: Some(pause.clone()),
+            ..TestTiming::default()
+        };
+        let mut peer = Peer::connect(&rig, timing).await;
+        peer.bind(&rig, BIND, stamp).await;
+        guarded(pause.reached.notified()).await;
+        own.push((peer, pause, opens));
+    }
+    let mut peer = Peer::connect(&rig, TestTiming::default()).await;
+    let mut cut = WalCut::arm(&rig);
+    peer.bind(&rig, BIND, stamp("changed")).await;
+    cut.held().await;
+    refused(&peer.recv().await, BIND);
+
+    for (own, pause, opens) in &mut own {
+        pause.release.notify_one();
+        let reply = own.recv().await;
+        if *opens {
+            acknowledged(&reply, BIND);
+        } else {
+            refused(&reply, BIND);
+        }
+        own.route_probe(BIND, *opens).await;
+    }
+    cut.release(Ok(()));
+    check_lock(&rig, cipher, original).await;
+    for (own, ..) in own {
+        own.finish().await;
+    }
+    peer.finish().await;
+}
+
 fn wall_ms() -> u64 {
     u64::try_from(
         SystemTime::now()

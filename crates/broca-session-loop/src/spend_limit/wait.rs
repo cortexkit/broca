@@ -8,6 +8,18 @@ pub fn check_deadline(since: u64, finished_step: bool, refuse_at_limit: bool) ->
     (!finished_step || refuse_at_limit).then(|| since.saturating_add(60_000))
 }
 
+/// A reader that cannot repeat the saved question ends it as at the deadline.
+pub fn spending_unsettled_error() -> broca_protocol::ProviderError {
+    let mut error = CheckWait::unavailable();
+    error.provider_code = Some(
+        broca_protocol::PauseReason::SpendingUnsettled
+            .as_str()
+            .into(),
+    );
+    error.message = "The Spending Tracker is still adding up earlier spending.".into();
+    error
+}
+
 #[derive(Clone, Copy)]
 pub struct CheckWait {
     since: u64,
@@ -46,6 +58,13 @@ impl CheckWait {
         Self {
             since,
             deadline: check_deadline(since, run.completed_steps != 0, refuse),
+        }
+    }
+
+    pub fn for_key_search(run: &Run, since: u64) -> Self {
+        Self {
+            since,
+            deadline: check_deadline(since, run.completed_steps != 0, false),
         }
     }
 

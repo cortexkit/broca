@@ -36,6 +36,7 @@ pub const OP_SESSION_BASELINE: &str = "session.baseline";
 /// value frozen with the run. A caller whose tool holds a call for minutes refuses to start on a runner that does
 /// not list it, since such a runner would cut those calls and end the run interrupted.
 pub const SEND_TOOL_REPLY_BOUND_CAPABILITY: &str = "send_tool_reply_bound";
+pub const SUBSCRIBE_LANES_GROUP: &str = "subscribe_lanes";
 
 pub use broca_protocol::READ_REPLY_MAX_BYTES;
 /// The `session.read` byte cap a page stops at when the request names none.
@@ -486,6 +487,7 @@ pub fn broca_role_describe_with_writers(
         "dispatch_attribution",
         "streaming",
         cortexkit_role_llm_runner::capabilities::LIVE_EVENTS,
+        SUBSCRIBE_LANES_GROUP,
         cortexkit_role_llm_runner::capabilities::BLOCK_ORDER,
         cortexkit_role_llm_runner::capabilities::CALL_OUTCOMES,
         "steer",
@@ -522,6 +524,8 @@ pub fn broca_role_describe_with_writers(
         // A mid-session plan change: refresh, its policy and a prefix flush. All three
         // ops are served together, owner-only; the group is declared only then.
         cortexkit_role_llm_runner::capabilities::SESSION_CHANGE,
+        // An optional item whose provider gives no answer to a refresh keeps its last one.
+        cortexkit_role_llm_runner::capabilities::KEPT_ITEMS,
         // A refresh can wait under `notes_until_rebuild`: until a run that loses the prompt cache
         // anyway, the applied plan keeps rendering and the model is told of the change in notes.
         cortexkit_role_llm_runner::capabilities::PLAN_NOTES,
@@ -1943,7 +1947,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "8f92bd2d0bb3dbbf9d99cf16f8853d9d6d51e274751800083952ed6018daaf70",
+            "01ff4e44fce66ec4fe659c2380cfe217608a25ad36ffe761e4dd3b3923c7033c",
         );
     }
 
@@ -2158,7 +2162,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "91562a6b2f6778cea64e2082f1c41d8c8f724de7cd8217c0d23a5ca28ea463ce";
+        "d026c0c9f3fa3f00413d6db6d39c89ded8d2aa558a2eefc6b8ea6969882fdc08";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

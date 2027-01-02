@@ -104,7 +104,7 @@ fn answer_check_cases_pass() {
 }
 
 #[test]
-#[ignore = "the spending-decline fixture does not yet complete a declined card on the real service"]
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
 fn spend_declined_cases_pass() {
     run_cases(true);
 }

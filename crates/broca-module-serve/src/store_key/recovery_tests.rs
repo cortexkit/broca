@@ -9,6 +9,8 @@ use broca_session_store::record::{Pause, Record, Resumed, RunEnd, RunStart};
 use broca_session_store::session::Session;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "first_keys_tests.rs"]
+mod first_keys_tests;
 #[path = "selection_tests.rs"]
 mod selection_tests;
 
@@ -254,6 +256,7 @@ impl Rig {
                         error: None,
                         account_limit: None,
                         spend_limit: None,
+                        unsettled: None,
                         routing_admission: None,
                     }),
                 ],

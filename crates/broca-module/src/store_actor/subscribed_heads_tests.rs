@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use broca_core::FileLeaseStore;
 use broca_protocol::caller::ControlUnit;
+use broca_protocol::display::DisplayEvent;
 use broca_records::session_storage::StorageClass;
 use tokio::sync::{mpsc, Notify};
 
 use super::new_heads_tests::{module, module_opened_by, send, Module, IDLE};
 use super::tests::{request, text_step};
 use crate::actor::{SendOutcome, SubscribeOutcome};
-use crate::fanout::{Delivery, FromCursor};
+use crate::fanout::{Delivery, FromCursor, SubscribeMode};
 use crate::opener::DefaultOpener;
 use crate::registry::{
     ActorHandle, LineageKey, LineageOpener, OpenError, RegistryHandle, StoreCreation,
@@ -128,11 +129,21 @@ async fn a_subscriber_holds_an_idle_head_open_until_it_leaves() {
 
 /// A subscriber to a session no send has created yet waits for its first send, then follows it
 /// from its start: the first run's units reach it on the stream it already holds. A subscriber
-/// that names a cursor can't wait: a cursor only names a session that exists.
+/// that names a cursor can't wait: a cursor only names a session that exists. One that asked for
+/// no live words gets none, and no reset of them either.
 #[tokio::test]
 async fn a_subscriber_before_the_first_send_follows_the_session_once_it_exists() {
     let module = module(vec![text_step("a1", "hello")], None).await;
     let mut deliveries = subscribed(&module).await;
+    let (quiet_sink, mut quiet) = mpsc::channel(4096);
+    let attached = module.registry.route_subscribe_mode(
+        &module.key,
+        FromCursor::Start,
+        false,
+        SubscribeMode::Control,
+        quiet_sink,
+    );
+    assert_eq!(attached.await.unwrap(), SubscribeOutcome::Attached);
     let (cursor_sink, _cursor_deliveries) = mpsc::channel(16);
     let refused = module
         .registry
@@ -166,8 +177,30 @@ async fn a_subscriber_before_the_first_send_follows_the_session_once_it_exists()
     .await
     .unwrap();
     assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+    assert!(matches!(
+        deliveries.recv().await,
+        Some(Delivery::Display(event)) if matches!(*event, DisplayEvent::DisplayReset)
+    ));
     finished(&mut deliveries, "r1").await;
-    drop(deliveries);
+    broca_test_support::wait_for(
+        "run r1 to finish on the quiet subscription",
+        async {
+            loop {
+                match quiet.recv().await.expect("the subscription ended early") {
+                    Delivery::Display(event) => panic!("unasked words: {event:?}"),
+                    Delivery::Control(event)
+                        if matches!(&event.1, Some(ControlUnit::RunFinished { .. })) =>
+                    {
+                        return
+                    }
+                    _ => {}
+                }
+            }
+        },
+        String::new,
+    )
+    .await;
+    drop((deliveries, quiet));
     module.closed().await;
 }
 

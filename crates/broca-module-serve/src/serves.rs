@@ -76,6 +76,10 @@ pub(crate) async fn describe(
     if let Some(stores) = handler.history_stores() {
         describe.role = stores.declare(describe.role);
     }
+    describe
+        .role
+        .capabilities
+        .push(cortexkit_role_llm_runner::capabilities::DECISION_ACCOUNTS_ONLY.into());
     if handler.card_withdrawal_supported() {
         describe
             .role
@@ -88,6 +92,12 @@ pub(crate) async fn describe(
             .role
             .capabilities
             .push(cortexkit_role_llm_runner::capabilities::ON_SPEND_LIMIT.into());
+    }
+    if broca_session_loop::key_search::searches_another_key_at_a_limit() {
+        describe
+            .role
+            .capabilities
+            .push(cortexkit_role_llm_runner::capabilities::OTHER_KEY_AT_LIMIT.into());
     }
     if broca_module::model_change::changes_model_in_a_run() {
         describe

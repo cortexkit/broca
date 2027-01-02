@@ -68,6 +68,11 @@ mod spending {
     use broca_session_store::session::Session;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    mod paid_extras {
+        include!("budget_request_samples/paid_extras.rs");
+    }
+
     const MODEL: &str = "test-priced";
     const VENDOR: &str = "openai";
     const ALIAS: &str = "test-openai-alias";
@@ -290,6 +295,7 @@ mod spending {
         cut_before_first: Mutex<Option<oneshot::Sender<()>>>,
         cut_before_step_two: Mutex<Option<oneshot::Sender<()>>>,
         quota_wall: bool,
+        record_complete_attempt: bool,
         prompt_sizes: Option<Mutex<Vec<usize>>>,
     }
 
@@ -338,7 +344,7 @@ mod spending {
         }
 
         fn reports_attempt_evidence(&self) -> bool {
-            self.quota_wall
+            self.quota_wall || self.record_complete_attempt
         }
 
         async fn step(&self, step: StepId, _: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
@@ -367,6 +373,18 @@ mod spending {
                 .first_usage
                 .filter(|_| step.0 <= self.tool_steps.max(1));
             let mut events = step_reply(tool.is_some());
+            if self.record_complete_attempt {
+                let attempt = serde_json::from_value(json!({
+                    "attempt": 0, "request_body_len": 40, "request_body_sha256": "0".repeat(64),
+                    "response_body_len": 1, "response_body_sha256": "1".repeat(64),
+                    "outcome": "complete", "ts_ms": NOW, "sent_at_ms": NOW,
+                }))
+                .unwrap();
+                events.insert(
+                    0,
+                    NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }),
+                );
+            }
             if let (Some(_), 2.., NormalizedEvent::Control(control)) =
                 (tool, step.0, &mut events[0])
             {
@@ -3328,6 +3346,7 @@ struct BudgetSocketReplies {
     extension_gate: ExtensionGate,
     /// A refused step was refused by a person, not by a full limit.
     declined: Arc<std::sync::atomic::AtomicBool>,
+    own_sign_in_limit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for BudgetSocketReplies {
@@ -3354,6 +3373,7 @@ impl Default for BudgetSocketReplies {
             #[cfg(feature = "test-clock")]
             extension_gate: Default::default(),
             declined: Default::default(),
+            own_sign_in_limit: Default::default(),
         }
     }
 }
@@ -3679,6 +3699,8 @@ pub(super) struct AdmissionBudget {
     extension_gate: ExtensionGate,
     #[cfg(feature = "test-clock")]
     pub(super) declined: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(all(debug_assertions, feature = "test-clock", feature = "test-hooks"))]
+    pub(super) own_sign_in_limit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AdmissionBudget {
@@ -3741,6 +3763,7 @@ impl AdmissionBudget {
         #[cfg(feature = "test-clock")]
         let extension_gate = ExtensionGate::default();
         let declined = Arc::<std::sync::atomic::AtomicBool>::default();
+        let own_sign_in_limit = Arc::<std::sync::atomic::AtomicBool>::default();
         let rosters = Arc::<std::sync::atomic::AtomicUsize>::default();
         let (connection, exchanges, owner) = budget_socket_with_replies(
             root,
@@ -3761,6 +3784,7 @@ impl AdmissionBudget {
                 #[cfg(feature = "test-clock")]
                 extension_gate: extension_gate.clone(),
                 declined: declined.clone(),
+                own_sign_in_limit: own_sign_in_limit.clone(),
                 ..BudgetSocketReplies::default()
             },
         )
@@ -3791,6 +3815,8 @@ impl AdmissionBudget {
             extension_gate,
             #[cfg(feature = "test-clock")]
             declined,
+            #[cfg(all(debug_assertions, feature = "test-clock", feature = "test-hooks"))]
+            own_sign_in_limit,
         }
     }
 
@@ -3894,6 +3920,13 @@ fn owner_reply(
                     ));
                     if replies.declined.load(std::sync::atomic::Ordering::SeqCst) {
                         limit["reason"] = json!("declined");
+                    }
+                    if replies
+                        .own_sign_in_limit
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        limit["scope"] = json!("sign_in");
+                        limit["id"] = params["credential_id"].clone();
                     }
                     Verdict::Refuse {
                         limit: serde_json::from_value(limit).unwrap(),

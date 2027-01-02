@@ -492,6 +492,27 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         Some(ModelCut::InPart(at)) => (None, Some(at)),
         None => (None, None),
     };
+    let admission_wake = match latest.filter(|run| {
+        run.paused == Some(broca_protocol::PauseReason::AccountLimit)
+            && run.account_limit_pause.is_none()
+            && run.pending_model_readmission().is_some()
+    }) {
+        Some(run) => session
+            .newest_pause(&run.run_id)
+            .await
+            .map_err(StoreHeadError::Session)?
+            .and_then(|(_, pause)| {
+                let error = pause.error.as_ref()?.parse();
+                broca_session_store::record::ModelReturnWait::from_pause(&pause, &error)
+                    .filter(|wait| {
+                        run.model_placement()
+                            .and_then(|placement| placement.admission_id())
+                            == Some(wait.admission_id)
+                    })
+                    .map(|wait| wait.wake_ms)
+            }),
+        None => None,
+    };
     let mut reply = head_reply(HeadFacts {
         lineage_state: state,
         served,
@@ -511,7 +532,8 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         resume_not_before_ms: latest
             .and_then(|run| run.account_limit_pause.as_ref())
             .and_then(|pause| pause.get("resume_not_before_ms"))
-            .and_then(serde_json::Value::as_u64),
+            .and_then(serde_json::Value::as_u64)
+            .or(admission_wake),
     });
     if let Some((error, last)) = reply
         .last_run_error
@@ -533,7 +555,15 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         applied_in_run.as_deref().or(latest_manifest.as_deref()),
     );
     reply.waiting_send = Box::pin(waiting_send::project(session)).await?;
-    reply.model_change = latest.and_then(crate::model_change::visible_wait);
+    reply.model_change = latest.and_then(|run| {
+        crate::model_change::visible_wait(
+            run,
+            operations
+                .plan
+                .as_ref()
+                .map_or(0, |plan| plan.accepted_generation),
+        )
+    });
     let mut clock = crate::store_awaits::HeadClock::default();
     if let Some(last) = &mut reply.last_run_state {
         let finished = latest

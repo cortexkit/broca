@@ -88,6 +88,34 @@ pub trait SendListCheck: Send + Sync {
     }
 }
 
+/// A checked saved Routing request, with the scope under which the first ask went out.
+pub struct WaitingAdmission {
+    pub saved: broca_session_store::record::ValidatedRoutingAdmission,
+    pub started_scope: Option<broca_protocol::SessionScope>,
+    pub scope: Option<broca_protocol::SessionScope>,
+    pub baseline: broca_protocol::SpendLimitReached,
+}
+
+pub enum AdmissionRepeat {
+    Unanswered,
+    SameLimit,
+    Changed,
+    Granted,
+    Declined(Vec<u8>),
+}
+
+/// A pending card is unchanged by activity elsewhere on the limit. Without a card, compare
+/// the same public detail the pause records, not transient counters or diagnostic causes.
+pub fn same_waiting_limit(
+    previous: &broca_protocol::SpendLimitReached,
+    next: &broca_protocol::SpendLimitReached,
+) -> bool {
+    previous.card_id == next.card_id
+        && (previous.card_id.is_some()
+            || broca_protocol::stored_spend_limit_detail(previous.clone())
+                == broca_protocol::stored_spend_limit_detail(next.clone()))
+}
+
 /// Drives ONE agentic run to a terminal under an already-held lease, emitting its
 /// OutputStream to `out`. Neither acquires nor releases a lease (the actor owns the lease
 /// for the whole session lifetime). Implementors: the real loop adapter, and the test
@@ -108,6 +136,15 @@ pub trait RunExecutor: Send + Sync + 'static {
 
     fn spend_budget(&self) -> Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>> {
         None
+    }
+
+    async fn repeat_waiting_admission(
+        &self,
+        _session: &broca_protocol::BindIdentity,
+        _question: &WaitingAdmission,
+        _stop: &tokio_util::sync::CancellationToken,
+    ) -> AdmissionRepeat {
+        AdmissionRepeat::Unanswered
     }
 
     /// Local durable spending-card delivery, when installed by the executor.
@@ -412,6 +449,16 @@ pub trait RunExecutor: Send + Sync + 'static {
     /// available for the next open to retry; an unsupported operation is final.
     async fn release_model_admission(&self, _admission_id: &str) -> bool {
         true
+    }
+
+    /// Recover and return an unused hold that the saved question may have placed.
+    async fn release_unanswered_model_admission(
+        &self,
+        _session: &BindIdentity,
+        question: broca_session_store::record::ValidatedAccountQuestion,
+    ) -> bool {
+        self.release_model_admission(&question.admission.params.admission_id)
+            .await
     }
 
     /// Whether the routing admission of the fork attempt `admission_id`, whose

@@ -201,6 +201,26 @@ async fn a_send_decided_again_goes_before_the_ones_that_came_after_it() {
     assert_eq!((first_at.as_secs(), second_at.as_secs()), (1, 6));
 }
 
+/// A send was let in, and its list may no longer be used right before it is written down. It is
+/// undecided again and goes before the one that came meanwhile, also when the list comes back.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_may_not_be_written_down_is_decided_again_before_later_ones() {
+    let line = Arc::default();
+    let check = List::usable_after(Some(Duration::ZERO));
+    check.may_admit(secs(1)).await.unwrap();
+    let (first, second) = (send(&line), send(&line));
+    assert!(matches!(first.turn(&check, true), Turn::Now));
+    assert!(first.is_still_permitted(&check).await);
+    assert!(!first.is_undecided());
+    tokio::time::sleep(secs(2)).await;
+    assert!(!first.is_still_permitted(&check).await);
+    assert!(first.is_undecided());
+
+    check.may_admit(secs(1)).await.unwrap();
+    assert!(matches!(second.turn(&check, true), Turn::AfterWait));
+    assert!(matches!(first.turn(&check, true), Turn::Now));
+}
+
 /// The next send in line begins to wait while one that was let in checks its list again. Their
 /// waits overlap and count once.
 #[tokio::test(start_paused = true)]

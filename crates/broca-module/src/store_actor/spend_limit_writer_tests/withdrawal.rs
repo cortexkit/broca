@@ -347,6 +347,7 @@ pub(super) async fn marked_fixture(name: &str) -> (Fixture, String) {
                         request_id: current.clone(),
                         question: SpendLimitQuestion::RoutingAdmission,
                     })),
+                    unsettled: None,
                     routing_admission: Some(Box::new(
                         RoutingAdmission::read(Raw::Len(admission.to_string().as_bytes())).unwrap(),
                     )),

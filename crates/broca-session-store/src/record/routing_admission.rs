@@ -11,6 +11,8 @@ use super::{Pause, Record, RunStart, SpendLimitQuestion};
 use crate::codec::{len_payload, DecodeError, DecodeErrorKind, Raw, Value, Wire};
 use crate::held::HeldBytes;
 
+mod key_search;
+
 /// Keeps the whole JSON value, even if an older build cannot validate it for replay.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RoutingAdmission(Json);
@@ -95,9 +97,7 @@ impl ValidatedRoutingAdmission {
 
 impl RoutingAdmission {
     pub(super) fn validate_key_search(&self) -> Result<(), InvalidRoutingAdmission> {
-        let admission = Self::parse_saved(&self.0.parse())?;
-        admission.params.other_key.ok_or(InvalidRoutingAdmission)?;
-        Ok(())
+        self.validated_key_search().map(drop)
     }
 
     /// Validates the exact post-negotiation body and local metadata before recording them.

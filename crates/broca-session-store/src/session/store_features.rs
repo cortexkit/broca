@@ -11,8 +11,9 @@ use broca_records::floor::{
     MODEL_CHANGE_FEATURE, MODEL_CHOICE_FEATURE, PERSISTENT_REASONING_FEATURE,
     PREPAID_REFUSAL_FEATURE, QUEUED_ADMISSION_FEATURE, RECORD_FIELDS_FEATURE_V7,
     ROUTING_ADMISSION_FEATURE, SEALED_IMPORT_FEATURE_V2, SELECTED_TURN_FEATURE,
-    SEND_PROMOTED_FEATURE, SEND_WAITING_FEATURE, SESSION_HOLD_FEATURE, SPEND_CHECK_WAIT_FEATURE,
-    STEP_SPEND_QUESTION_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    SEND_PROMOTED_FEATURE, SEND_WAITING_FEATURE, SESSION_HOLD_FEATURE, SPENDING_UNSETTLED_FEATURE,
+    SPEND_CHECK_WAIT_FEATURE, STEP_SPEND_QUESTION_FEATURE, TOOL_REMOVALS_FEATURE,
+    TOOL_ROUTES_FEATURE,
 };
 
 pub use broca_records::floor::SPEND_RETRY_FEATURE;
@@ -26,6 +27,7 @@ pub(super) struct SegmentFeatures {
     key_search: bool,
     pub(super) selected_turn: bool,
     spend_check: bool,
+    spending_unsettled: bool,
     step_spend: bool,
 }
 
@@ -35,6 +37,7 @@ impl SegmentFeatures {
         self.prepaid_refusal |= record_needs_prepaid_refusal(record);
         self.selected_turn |= matches!(record, Record::QueuedSend(send) if send.is_selected_turn());
         self.spend_check |= record_is_spend_check(record);
+        self.spending_unsettled |= record_is_spending_unsettled(record);
         self.step_spend |= record_has_step_spend_question(record);
         self.model_change |= matches!(record, Record::ModelChange(_));
         self.key_search |= record_has_key_search(record);
@@ -201,6 +204,14 @@ pub fn is_dispatch_or_refusal(record: &Record) -> bool {
 /// `SPEND_CHECK_WAIT_FEATURE`. There need not be a `SendWaiting` in this log.
 pub(super) fn record_is_spend_check(record: &Record) -> bool {
     matches!(record, Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::SpendCheck)
+}
+
+pub(super) fn record_is_spending_unsettled(record: &Record) -> bool {
+    matches!(record, Record::Pause(pause) if pause.reason == PauseReason::SpendingUnsettled)
+}
+
+pub(super) fn state_has_spending_unsettled(state: &Operations) -> bool {
+    state.run.as_ref().and_then(|run| run.paused) == Some(PauseReason::SpendingUnsettled)
 }
 
 pub(super) fn record_has_routing_admission(record: &Record) -> bool {
@@ -426,6 +437,9 @@ fn checkpoint_features(state: &Operations) -> Vec<&'static str> {
     }
     if spend_retry {
         needed.push(SPEND_RETRY_FEATURE);
+    }
+    if state_has_spending_unsettled(state) {
+        needed.push(SPENDING_UNSETTLED_FEATURE);
     }
     if selected_turn {
         needed.push(SELECTED_TURN_FEATURE);
@@ -1301,6 +1315,9 @@ impl<B: SessionBackend> Session<B> {
         if segment.spend_check && !needed.contains(&SPEND_CHECK_WAIT_FEATURE) {
             needed.push(SPEND_CHECK_WAIT_FEATURE);
         }
+        if segment.spending_unsettled && !needed.contains(&SPENDING_UNSETTLED_FEATURE) {
+            needed.push(SPENDING_UNSETTLED_FEATURE);
+        }
         if segment.spend_retry && !needed.contains(&SPEND_RETRY_FEATURE) {
             needed.push(SPEND_RETRY_FEATURE);
         }
@@ -1368,6 +1385,12 @@ impl<B: SessionBackend> Session<B> {
         }
         if needed.contains(&KEY_SEARCH_FEATURE) && !self.head.names(KEY_SEARCH_FEATURE) {
             self.require_record_feature(KEY_SEARCH_FEATURE).await?;
+        }
+        if needed.contains(&SPENDING_UNSETTLED_FEATURE)
+            && !self.head.names(SPENDING_UNSETTLED_FEATURE)
+        {
+            self.require_record_feature(SPENDING_UNSETTLED_FEATURE)
+                .await?;
         }
         for name in needed {
             mark_required(&mut self.head, name);

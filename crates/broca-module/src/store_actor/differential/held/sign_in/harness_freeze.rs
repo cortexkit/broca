@@ -155,6 +155,7 @@ async fn harness_freeze_keeps_a_persons_pause_while_a_tools_call_is_held() {
                 error: None,
                 account_limit: None,
                 spend_limit: Some(spend_limit()),
+                unsettled: None,
                 routing_admission: None,
             };
             records.insert(0, Record::Pause(pause));

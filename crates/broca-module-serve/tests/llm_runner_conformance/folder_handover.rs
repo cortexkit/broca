@@ -7,8 +7,8 @@ fn success(reply: Reply) -> Value {
     }
 }
 
-async fn publish(root: &Path, workdir: &Path, epoch: u64) {
-    let mut scopes = scope_fixture_records();
+async fn publish(root: &Path, project_root: &Path, workdir: &Path, epoch: u64) {
+    let mut scopes = scope_fixture_records_in(project_root);
     scopes[0]["scope_epoch"] = json!(epoch);
     scopes[0]["workdir"] = json!(workdir);
     publish_scope_round(
@@ -50,7 +50,6 @@ async fn follows_folder_native_owner_head_does_not_authorize_an_old_directory() 
     let subject = BrocaSubject::new(&root).await;
     let rig = root.join("runner");
     std::fs::create_dir(&rig).unwrap();
-    std::fs::write(rig.join("follow-folders"), []).unwrap();
     let live = subject.start(&rig).await.unwrap();
     subject
         .install_script(
@@ -63,8 +62,7 @@ async fn follows_folder_native_owner_head_does_not_authorize_an_old_directory() 
         )
         .await
         .unwrap();
-    // The initial fixture has no workdir; publish the first usable folder at a new epoch.
-    publish(&rig, &subject.project_root, 2).await;
+    publish(&rig, &subject.project_root, &subject.project_root, 2).await;
     let (_, mut stamp) = scope_fixture_stamps(PLAIN_SCOPE_REF);
     stamp.scope.as_mut().unwrap().scope_epoch = 2;
     let old = subject.session_route(&live, SESSION, &stamp).await.unwrap();
@@ -93,7 +91,7 @@ async fn follows_folder_native_owner_head_does_not_authorize_an_old_directory() 
 
     let destination = root.join("destination");
     std::fs::create_dir(&destination).unwrap();
-    publish(&rig, &destination, 3).await;
+    publish(&rig, &subject.project_root, &destination, 3).await;
     stamp.scope.as_mut().unwrap().scope_epoch = 3;
     let owner = subject.session_route(&live, SESSION, &stamp).await.unwrap();
     success(owner.request("session.head", json!({})).await.unwrap());

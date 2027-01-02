@@ -21,6 +21,7 @@ use crate::serve::ServeHandler;
 const NOTE: &str = "Answer as a reviewer from now on.";
 
 mod program_removal;
+mod provider_trouble;
 mod writer;
 
 /// Answers, for every model of a provider that it knows, whether its route has a system-role turn mid-conversation (the

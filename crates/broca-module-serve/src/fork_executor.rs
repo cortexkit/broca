@@ -236,7 +236,7 @@ impl LiveLoopExecutor {
             );
         }
         let selection = config.auth_selection.as_ref();
-        let resolution = match self.auth_for_extra_request(config).await {
+        let resolution = match self.auth_for_extra_request(config, None).await {
             Ok(resolution) => resolution,
             Err(error) => {
                 return ForkCallOutcome::ModelFailed {
@@ -295,8 +295,22 @@ impl LiveLoopExecutor {
                 "the frozen base no longer renders to its recorded digest".into(),
             ));
         }
-        let reservation = match (routed_admission, &self.spend_budget, &resolution.selection) {
-            (false, Some(owner), Some(selection)) if owner.needs_check(selection) => {
+        let credits = broca_session_loop::paid_extras::enabled() && paid_credits.is_some();
+        // Local auth resolution can carry the head's saved decision. It can identify the
+        // credential for the fork but says nothing about whether this question pays extra.
+        let mut own_selection = resolution.selection;
+        if !credits && broca_session_loop::paid_extras::enabled() {
+            if let Some(choice) = own_selection
+                .as_mut()
+                .and_then(|selection| selection.account_decision.as_mut())
+            {
+                choice.paid_credits = None;
+            }
+        }
+        let reservation = match (&self.spend_budget, &own_selection) {
+            (Some(owner), Some(selection))
+                if credits || (!routed_admission && owner.needs_check(selection)) =>
+            {
                 let Some(id) = selection.resolved_credential_id.as_deref() else {
                     return ForkCallOutcome::Refused(ForkCallRefusal::BaseUnavailable(
                         "no resolved account for this side question".into(),
@@ -310,15 +324,22 @@ impl LiveLoopExecutor {
                         ))
                     }
                 };
-                let estimate =
-                    fork_spend_estimate(owner.as_ref(), provider.as_ref(), job, input_tokens);
+                let credit_sign_in =
+                    credits.then_some((selection.auth_method.as_deref(), self.clock.now_ms()));
+                let estimate = fork_spend_estimate(
+                    owner.as_ref(),
+                    provider.as_ref(),
+                    job,
+                    input_tokens,
+                    credit_sign_in,
+                );
                 match extra_spend::reserve(
                     owner,
                     &job.head,
                     job.head_scope.as_ref(),
                     job.run_id.clone(),
                     id,
-                    estimate,
+                    (estimate, credits),
                     false,
                 )
                 .await
@@ -340,6 +361,11 @@ impl LiveLoopExecutor {
                         ));
                     }
                 }
+            }
+            (Some(_), None) if credits => {
+                return ForkCallOutcome::Refused(ForkCallRefusal::BaseUnavailable(
+                    "no resolved account for this side question".into(),
+                ))
             }
             _ => None,
         };
@@ -366,6 +392,7 @@ fn fork_spend_estimate(
     provider: &dyn broca_core::Provider,
     job: &broca_module::executor::ForkCallJob,
     input: u64,
+    credit_sign_in: Option<(Option<&str>, u64)>,
 ) -> Option<u64> {
     let config = &job.base.config;
     let catalog_provider = config.billed_provider();
@@ -379,12 +406,28 @@ fn fork_spend_estimate(
         ),
         None => (&config.model.model_id, &config.frozen_render_config),
     };
+    let output = broca_session_loop::spend_limit::output_estimate(provider, &job.request);
+    let usage = broca_protocol::Usage {
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        ..Default::default()
+    };
+    if let Some((auth_method, at_ms)) = credit_sign_in {
+        let request = broca_session_loop::paid_extras::CreditRequest::new(
+            catalog_provider,
+            model,
+            auth_method,
+            render,
+            at_ms,
+            usage,
+        );
+        return owner.credit_price(request.unseen(render, None));
+    }
     let rates = if broca_session_loop::spend_limit::accelerated_tier(render).is_some() {
         owner.accelerated_rates(catalog_provider, model, render, input)?
     } else {
         owner.rates(catalog_provider, model)?
     };
-    let output = broca_session_loop::spend_limit::output_estimate(provider, &job.request);
     // A partial price isn't an estimate of the whole call. Check the same context band that the
     // estimator uses so a missing input or output rate is treated as unknown, not as free.
     let band = rates
@@ -398,14 +441,7 @@ fn fork_spend_estimate(
     {
         return None;
     }
-    let estimate = broca_session_loop::spend_limit::estimate(
-        &rates,
-        broca_protocol::Usage {
-            input_tokens: Some(input),
-            output_tokens: Some(output),
-            ..Default::default()
-        },
-    );
+    let estimate = broca_session_loop::spend_limit::estimate(&rates, usage);
     // Unknown rates were handled above. A genuine zero needs no reservation, but a paid
     // cache write or separately priced reasoning must not become a zero-cost lookup.
     let other_charges = [

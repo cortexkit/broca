@@ -6,7 +6,7 @@
 //! to the stand-in reader [`READER`], or into another session of the module.
 
 use super::account_selection_scopes::{
-    add_scope_owner, connect_module, connect_owner, EPOCH, OWNER, REFERENCE,
+    add_scope_owner, connect_module, connect_owner, project_folder, EPOCH, OWNER, REFERENCE,
 };
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -167,9 +167,15 @@ impl Switch {
                 }
                 let carriers = ["broca", READER, STRANGER]
                     .map(|id| json!({"principal": {"kind": "reserved", "module_id": id}}));
+                // The ids of a chat come from its address, which holds the folder's name.
+                let folder = match repeatable_ms {
+                    Some(_) if cfg!(windows) => r"C:\".into(),
+                    Some(_) => "/".into(),
+                    None => project_folder(root),
+                };
                 let scope = json!([{
                     "ref": REFERENCE, "scope_epoch": EPOCH, "kind": "head",
-                    "attributes": {}, "carriers": carriers,
+                    "workdir": folder, "attributes": {}, "carriers": carriers,
                 }]);
                 std::fs::write(root.join("owner-scopes.json"), scope.to_string()).unwrap();
                 for id in [READER, STRANGER] {

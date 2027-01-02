@@ -7,9 +7,10 @@
 //! as 64 lowercase hex characters. New encrypted data uses the lowest readable key in the
 //! scoped vault listing; existing sessions open under the key that wrapped them.
 //!
-//! The module starts without waiting for the key. Until the key loads, an encrypted session kept
-//! in the session store is refused `key_unavailable`, a transient refusal, while plain sessions
-//! in the session store are served. The read is retried with backoff until it succeeds, and the
+//! The module starts without waiting for the key. Right after the start a request for an encrypted
+//! session waits for the vault's first answer (`StoreSlot::first_keys_for`). While no key has
+//! loaded after that, it is refused `key_unavailable`, a transient refusal. Plain sessions in the
+//! session store are served all the time. The read is retried with backoff until it succeeds, and the
 //! key is then installed with no restart. The key never reaches disk or a log: only its id is
 //! logged or reported, and the vault's reply is never echoed, since a reply that fails to decode
 //! can carry its value.
@@ -224,6 +225,7 @@ impl KeyLoader {
             tracing::warn!(target: "lifecycle", %error, "could not open store recovery runtime");
         }
         warn_no_key(KeyUnavailable::NoVault);
+        self.slot.first_keys_settled();
         recover_sessions(registry, None).await;
         registry.complete_part_names().await;
     }

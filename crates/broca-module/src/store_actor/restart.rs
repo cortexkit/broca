@@ -87,6 +87,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.close_saved_held_releases();
         self.bill_owed().await;
         self.bill_recorded_idle_warms().await;
+        if self.has_unsettled_spending_pause()
+            && self
+                .unfinished_run()
+                .is_some_and(|run| run.cancel.is_none())
+        {
+            if self.runnable_pause_interrupt().await {
+                return self.end_paused().await;
+            }
+            // Opening a wait written by a newer version only needs to end it. In particular,
+            // disabled spending options may prevent dispatch but cannot keep this wait alive.
+            self.arm_spend_limit(true).await;
+            self.wake_spend_limit().await;
+            return;
+        }
         if self.inert_run() {
             if self.marked_run_owes_end() || self.runnable_pause_interrupt().await {
                 self.end_paused().await;

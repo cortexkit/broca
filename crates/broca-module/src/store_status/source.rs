@@ -56,6 +56,7 @@ pub(crate) struct StatusSource<'a, B: SessionBackend> {
     unavailable: AtomicBool,
     pub(super) deletion_generation: u64,
     pub(super) forgotten_generation: Option<u64>,
+    pub(super) cache: Option<&'a crate::cache::CacheTable>,
 }
 
 impl<'a, B: SessionBackend> StatusSource<'a, B> {
@@ -66,6 +67,7 @@ impl<'a, B: SessionBackend> StatusSource<'a, B> {
             unavailable: AtomicBool::new(false),
             deletion_generation: 0,
             forgotten_generation: None,
+            cache: None,
         }
     }
 
@@ -83,6 +85,11 @@ impl<'a, B: SessionBackend> StatusSource<'a, B> {
 
     pub(crate) fn with_deletion_generation(mut self, generation: u64) -> Self {
         self.deletion_generation = generation;
+        self
+    }
+
+    pub(crate) fn with_cache(mut self, cache: Option<&'a crate::cache::CacheTable>) -> Self {
+        self.cache = cache;
         self
     }
 

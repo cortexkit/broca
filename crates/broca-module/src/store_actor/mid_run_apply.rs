@@ -41,9 +41,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(start) = operations.run.as_ref().and_then(|run| run.start.as_ref()) else {
             return Ok(None);
         };
+        let model_rides = crate::model_change::changes_model_in_a_run()
+            && broca_session_loop::run::model_riding_point(operations, candidate.step);
         if start.run_id != candidate.run_id
             || !start.declares_mid_run_apply()
-            || !broca_session_loop::run::tests_mid_run_refresh(operations, candidate.step)
+            || (!model_rides
+                && !broca_session_loop::run::tests_mid_run_refresh(operations, candidate.step))
         {
             return Ok(None);
         }
@@ -65,7 +68,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(None);
         };
         let next = read(&pending.manifest)?;
-        if !tools_and_system_only(&current, &next)? {
+        // A superseded plan can leave the durable plan naming the previous model even after
+        // the run has committed the new one. The model field is no longer a plan change for
+        // this request. The ordinary preview still compares with the request the new model sent.
+        let model_already_applied = crate::model_change::changes_model_in_a_run()
+            && operations
+                .run
+                .as_ref()
+                .and_then(|run| run.model_change())
+                .is_some_and(|change| {
+                    change.phase == broca_session_store::record::ModelChangePhase::Done
+                        && change.generation < pending.generation
+                })
+            && !operations.model_selection_waits(plan.selection.as_ref());
+        let compatible = if model_rides {
+            compatible_surfaces(&current, &next, ModelSurface::Rides)?
+        } else if model_already_applied {
+            compatible_surfaces(&current, &next, ModelSurface::AlreadyApplied)?
+        } else {
+            tools_and_system_only(&current, &next)?
+        };
+        if !compatible {
             return Ok(None);
         }
         if hides_a_changed_word(&pending.manifest, &current, &next) {
@@ -77,9 +100,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let reason = (policy == ON_NEXT_VIEW).then(|| NEXT_VIEW_REASON.into());
         let run_id = candidate.run_id.clone();
         let step = candidate.step;
-        if !self
-            .preview_riding_refresh(candidate, mailbox, phases)
-            .await?
+        if !model_rides
+            && !self
+                .preview_riding_refresh(candidate, mailbox, phases)
+                .await?
         {
             return Ok(None);
         }
@@ -320,6 +344,21 @@ fn hides_a_changed_word(
 }
 
 fn tools_and_system_only(current: &PlanManifest, next: &PlanManifest) -> Result<bool, String> {
+    compatible_surfaces(current, next, ModelSurface::Unchanged)
+}
+
+#[derive(Clone, Copy)]
+enum ModelSurface {
+    Unchanged,
+    Rides,
+    AlreadyApplied,
+}
+
+fn compatible_surfaces(
+    current: &PlanManifest,
+    next: &PlanManifest,
+    model: ModelSurface,
+) -> Result<bool, String> {
     let other_surfaces = |manifest: &PlanManifest| {
         let mut plan: Value = serde_json::from_str(manifest.plan.as_json_text())
             .map_err(|error| error.to_string())?;
@@ -343,14 +382,21 @@ fn tools_and_system_only(current: &PlanManifest, next: &PlanManifest) -> Result<
         ] {
             fields.remove(field);
         }
+        if !matches!(model, ModelSurface::Unchanged) {
+            fields.remove("model");
+        }
         if let Some(composition) = fields.get_mut("composition").and_then(Value::as_object_mut) {
             composition.remove("providers");
         }
-        Ok::<_, String>((plan, models))
+        Ok::<_, String>((
+            plan,
+            (!matches!(model, ModelSurface::Rides)).then_some(models),
+        ))
     };
     Ok(current.declarations == next.declarations
         && other_surfaces(current)? == other_surfaces(next)?
-        && (current.tools != next.tools
+        && (matches!(model, ModelSurface::Rides)
+            || current.tools != next.tools
             || current.system_text != next.system_text
             || current.reply() != next.reply()))
 }
@@ -488,5 +534,30 @@ mod tests {
         let mut changed = plan;
         changed["system_text_items"][0]["facts"]["model"] = "different".into();
         assert!(!tools_and_system_only(&old, &manifest(changed, "new instructions")).unwrap());
+    }
+
+    #[test]
+    fn mid_run_model_a_stale_plan_selection_does_not_block_the_ordinary_ride() {
+        let old = manifest(
+            json!({"model":{"provider":"stub", "model":"a"}}),
+            "old instructions",
+        );
+        let mut plan = json!({"model":{"provider":"stub", "model":"b"}});
+        let next = manifest(plan.clone(), "new instructions");
+        assert!(!tools_and_system_only(&old, &next).unwrap());
+        assert!(compatible_surfaces(&old, &next, ModelSurface::AlreadyApplied).unwrap());
+        assert!(!compatible_surfaces(
+            &old,
+            &manifest(plan.clone(), "old instructions"),
+            ModelSurface::AlreadyApplied
+        )
+        .unwrap());
+        plan["compaction_item"] = json!({"provider":"fixture"});
+        assert!(!compatible_surfaces(
+            &old,
+            &manifest(plan, "new instructions"),
+            ModelSurface::AlreadyApplied
+        )
+        .unwrap());
     }
 }

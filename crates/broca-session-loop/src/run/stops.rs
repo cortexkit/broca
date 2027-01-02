@@ -5,6 +5,8 @@ use super::*;
 use broca_session_store::session::{is_dispatch_or_refusal, is_resume_step};
 
 #[cfg(test)]
+mod order_tests;
+#[cfg(test)]
 mod resume_trial;
 
 /// Keep the unanswered tool turn intact for the restart, which sends its calls: a stop or an
@@ -305,6 +307,7 @@ pub(super) async fn finish<W: Writer, P, T>(
     run_id: &str,
     reason: RunFinishReason,
 ) -> Result<Finished, LoopError> {
+    Box::pin(super::spend_limit::key_search::abandon_open(writer, seams)).await;
     let now = (seams.now_ms)();
     let record = run_end(writer, run_id, reason, now);
     close_out::end_closing_turn(writer, run_id, reason, now, record, seams.held).await?;

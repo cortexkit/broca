@@ -1544,6 +1544,7 @@ async fn a_routing_answer_names_the_credential_and_the_decision() {
     assert_eq!(
         choice,
         AccountChoice::Routed {
+            admission_valid_until_ms: None,
             service_tier_chosen: None,
             budget_hold: None,
             limits: None,
@@ -1639,7 +1640,7 @@ async fn caller_affinity_changes_only_the_conversation_key_in_the_routing_body()
 }
 
 /// A pick broca did not offer (here another provider's credential) is a routing defect: the
-/// send is refused `routing_unavailable` with reason `invalid_pick`, still transient, and one
+/// send is refused `account_selection_refused` with reason `invalid_pick`, still transient, and one
 /// ERROR names the candidate count and the picked id.
 #[tokio::test]
 async fn a_routing_pick_broca_did_not_offer_is_refused_and_logged_as_an_error() {
@@ -2152,7 +2153,7 @@ async fn two_admissions_of_the_same_send_send_the_same_admission_id() {
 
 /// An admission's error frame the daemon wrote (the routing target warming, gone or timed out,
 /// or no single routing provider listed) says routing wasn't reached: the send is refused
-/// routing_unavailable, never as a routing refusal under the daemon's code.
+/// for the moment, never as a routing refusal under the daemon's code.
 #[tokio::test]
 async fn an_admission_error_frame_routing_did_not_write_is_unreachable() {
     for code in [
@@ -3054,6 +3055,9 @@ fn headers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect()
 }
+
+#[path = "account_routing_tests/model_retirement.rs"]
+mod model_retirement;
 
 #[test]
 fn admission_started_matches_routings_pinned_body() {

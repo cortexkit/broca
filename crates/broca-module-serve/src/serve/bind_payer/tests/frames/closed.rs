@@ -58,6 +58,90 @@ async fn a_closed_lock_is_synced_before_ack_and_preserves_read_access_not_spendi
     }
 }
 
+#[tokio::test]
+async fn returning_payer_reads_a_locked_chat_after_a_fresh_registry_opens() {
+    use broca_module::retention::RetentionService;
+    use broca_session_store::record::{Retention, RetentionEvent};
+    use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
+
+    let name = "frame-returning-payer-fresh-registry";
+    let rig = Rig::new(name).await;
+    let original = incumbent(true);
+    let policy = RetentionPolicy::new(Keep::forever(), 0, false, false);
+    rig.seed(
+        Some(&stored_scope()),
+        std::slice::from_ref(&original),
+        &[Record::Retention(Retention {
+            event: RetentionEvent::Set,
+            at_ms: 3,
+            policy: Some(serde_json::to_value(policy).unwrap()),
+        })],
+    )
+    .await;
+    rig.open().await;
+    let mut previous = Peer::connect(&rig, long_window()).await;
+    let mut changed = stamp("changed");
+    changed.kind = ScopeKind::Ephemeral;
+    changed.scope_epoch += 1;
+    previous.bind(&rig, BIND, changed).await;
+    acknowledged(&previous.recv().await, BIND);
+    previous.finish().await;
+    rig.retire().await;
+    drop(rig);
+
+    let restarted = Rig::new(name).await;
+    restarted.registry.set_retention_service(Arc::new(
+        RetentionService::new(
+            &restarted.root,
+            Arc::new(FileLeaseStore::new(restarted.root.join("leases"))),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(restarted.registry.slot_state(&restarted.key), None);
+    let mut restored = stamp("incumbent");
+    restored.kind = ScopeKind::Ephemeral;
+    restored.scope_epoch += 2;
+    let mut current = Peer::connect(&restarted, long_window()).await;
+    let mut stale = restored.clone();
+    stale.scope_epoch = stored_scope().scope_epoch - 1;
+    let mut other_scope = restored.clone();
+    other_scope.scope_ref = "fixture-different-scope".into();
+    for (offset, was_closed) in [(0, true), (3, false)] {
+        for (corr, invalid) in [(BIND + offset, &stale), (BIND + offset + 1, &other_scope)] {
+            current.bind(&restarted, corr, invalid.clone()).await;
+            refused(&current.recv().await, corr);
+        }
+        if was_closed {
+            assert_eq!(restarted.registry.slot_state(&restarted.key), None);
+        }
+        let corr = BIND + offset + 2;
+        current.bind(&restarted, corr, restored.clone()).await;
+        acknowledged(&current.recv().await, corr);
+        current.send(head_request(corr, corr + 900)).await;
+        expect_header(
+            &current.recv().await,
+            FrameType::Response,
+            ROUTE,
+            corr as u32,
+            corr + 900,
+        );
+    }
+    current.finish().await;
+    let lock = original.locked_copy().unwrap();
+    let mut stored = restarted.check_records(&[original, lock]).await;
+    let restored_scope = super::super::super::super::to_bind_scope(&restored, Some(&owner())).scope;
+    let payer = broca_subc::subc_plane::observe_owner_bind_payer(
+        &restored_scope,
+        Some(&restored),
+        true,
+        Instant::now() + LONG_WINDOW,
+    );
+    assert!(matches!(
+        decide_payer(&mut stored, &restored_scope, Some(payer)).await,
+        Ok(PayerDecision::Changed)
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_closed_lock_progresses_after_cancel_timeout_replace_or_disconnect() {
     for end in ["cancel", "timeout", "replace", "disconnect"] {

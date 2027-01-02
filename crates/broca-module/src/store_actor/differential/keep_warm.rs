@@ -7,7 +7,7 @@
 //! keep-warm is `auto` calls a tool, which is held while the scheduler warms: the warm re-sends
 //! the request the run's transport last sent, and its record goes in the session.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::AtomicUsize, Arc, Mutex};
 
 use async_trait::async_trait;
 use broca_core::{FileLeaseStore, OutputEvent};
@@ -39,6 +39,7 @@ struct Loops {
     store: crate::store_actor::tests::LoopExecutor,
     /// The bytes of each warm sent.
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    warm_timing_calls: Arc<AtomicUsize>,
     quote_after_send: Arc<Notify>,
     /// Whether every warm, once its bytes are noted in `sent`, hangs as a request still in
     /// flight.
@@ -71,6 +72,8 @@ impl RunExecutor for Loops {
     }
 
     fn warm_after_send_ms(&self, _config: &broca_records::record::RunConfig) -> Option<u64> {
+        self.warm_timing_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(WARM_AFTER_MS)
     }
 
@@ -156,6 +159,7 @@ struct Side {
     runtime: Arc<crate::store_open::StoreRuntime>,
     key: BindIdentity,
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    warm_timing_calls: Arc<AtomicUsize>,
     quote_after_send: Arc<Notify>,
     /// Signalled when the tool call is dispatched, and what releases it.
     tool: (Arc<Notify>, Arc<Notify>),
@@ -210,10 +214,12 @@ async fn side_with(
     store_loop.planes = planes;
     store_loop.auth_selection = selection;
     let sent = Arc::default();
+    let warm_timing_calls = Arc::default();
     let quote_after_send = Arc::new(Notify::new());
     let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
         store: store_loop,
         sent: Arc::clone(&sent),
+        warm_timing_calls: Arc::clone(&warm_timing_calls),
         quote_after_send: Arc::clone(&quote_after_send),
         hangs,
     });
@@ -244,6 +250,7 @@ async fn side_with(
         registry,
         runtime,
         sent,
+        warm_timing_calls,
         quote_after_send,
         tool,
     }
@@ -300,10 +307,15 @@ impl Side {
     /// Sends `r1`, whose keep-warm is `auto`, and waits until its tool call is dispatched and
     /// held.
     async fn send_auto(&self) {
+        self.send_auto_with_spending_policy(false).await;
+    }
+
+    async fn send_auto_with_spending_policy(&self, refuse_spend_limit: bool) {
         let mut first = request("hello");
         first.model = broca_protocol::ModelHandle::new("anthropic", "claude-opus-4-8");
         first.cache =
             Some(serde_json::from_value(serde_json::json!({"keep_warm": "auto"})).unwrap());
+        first.refuse_spend_limit = refuse_spend_limit;
         let outcome = self
             .registry
             .route_submission(
@@ -351,6 +363,10 @@ impl Side {
             || format!("{} warm attempts", self.sent.lock().unwrap().len()),
         )
         .await;
+        self.release_tool_and_wait_for_idle().await;
+    }
+
+    async fn release_tool_and_wait_for_idle(&self) {
         self.tool.1.notify_one();
         broca_test_support::wait_until("the session is idle", || async {
             match self.registry.route_status(&self.key).await {
@@ -392,6 +408,27 @@ impl Side {
             })
             .collect()
     }
+}
+
+#[tokio::test]
+async fn a_refusing_run_does_not_schedule_a_warm_while_its_tool_waits() {
+    use std::sync::atomic::Ordering;
+
+    let ordinary = side(Cipher::None).await;
+    ordinary.keep_warm_once().await;
+    assert!(ordinary.warm_timing_calls.load(Ordering::Relaxed) > 0);
+    assert_eq!(ordinary.sent.lock().unwrap().len(), 1);
+    assert!(ordinary.registry.stop_and_seal().await);
+
+    let refusing = side(Cipher::None).await;
+    refusing.send_auto_with_spending_policy(true).await;
+    // The scheduler asks the provider when a warm is due before dispatching the tool.
+    // Observe that call instead of relying on how long the tool has been held.
+    assert_eq!(refusing.warm_timing_calls.load(Ordering::Relaxed), 0);
+    refusing.release_tool_and_wait_for_idle().await;
+    assert!(refusing.sent.lock().unwrap().is_empty());
+    assert!(refusing.warms().await.is_empty());
+    assert!(refusing.registry.stop_and_seal().await);
 }
 
 /// A run whose keep-warm is `auto` warms while its tool call runs: the warm re-sends the bytes

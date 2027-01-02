@@ -219,6 +219,43 @@ async fn shutdown_does_not_convert_a_boundary_stop_to_stop_now() {
     assert_cut_attempt(&records);
 }
 
+/// The turn wrote its pause and was stopped before its task had returned. The shutdown ends it then
+/// and there; a turn that only pauses stays open for the restart.
+#[tokio::test]
+async fn shutdown_ends_a_turn_that_paused_and_was_then_stopped() {
+    for stopped in [true, false] {
+        let provider = Cutting::new(1, partial_reply(), Vec::new());
+        let (mut actor, _) = start(executor(provider.clone())).await;
+        reach(&mut actor, provider.hung()).await;
+        let run_id = actor.unfinished_run().unwrap().run_id.clone();
+        let pause = Record::Pause(broca_session_store::record::Pause {
+            run_id,
+            reason: broca_protocol::PauseReason::AuthRequired,
+            ts_ms: Some(1),
+            error: None,
+            account_limit: None,
+            spend_limit: None,
+            routing_admission: None,
+            unsettled: None,
+        });
+        actor.session.append(&[pause], true).await.unwrap();
+        if stopped {
+            record_stop(&mut actor, CancelPoint::Now).await;
+        }
+        actor.stop_for_shutdown().await;
+        let records = log(&actor.session).await;
+        if stopped {
+            assert_eq!(end(&records), RunFinishReason::Cancelled);
+        } else {
+            assert!(!records
+                .iter()
+                .any(|record| matches!(record, Record::RunEnd(_))));
+        }
+        assert_eq!(provider.sent().len(), 1);
+        actor.session.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn shutdown_honors_stop_now_with_an_unanswered_tool_intent() {
     let provider = Cutting::new(

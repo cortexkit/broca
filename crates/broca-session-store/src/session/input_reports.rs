@@ -55,7 +55,7 @@ impl crate::held::HeldBytes for InputReport {
 }
 
 /// The reports a session keeps in memory, in seq order.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct OpenReports {
     held: Vec<InputReport>,
     /// The seq from which on `held` has every report, when that lies in the sealed ledger; `None`

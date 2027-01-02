@@ -242,7 +242,15 @@ where
                 )
                 .await
             {
-                Ok(reply) => send_json_response(writer, ver, channel, epoch, corr, &reply).await,
+                Ok(reply) => {
+                    spend_wire::response(
+                        writer,
+                        (ver, channel, epoch, corr),
+                        &reply,
+                        bind.keys_exhausted_detail,
+                    )
+                    .await
+                }
                 Err(error) => send_serve_error(writer, ver, channel, epoch, corr, &error).await,
             }
         }
@@ -959,7 +967,13 @@ where
                         delivered,
                         send_awaits,
                     };
-                    send_json_response(writer, ver, channel, epoch, corr, &reply).await
+                    spend_wire::response(
+                        writer,
+                        (ver, channel, epoch, corr),
+                        &reply,
+                        bind.keys_exhausted_detail,
+                    )
+                    .await
                 }
                 Err(error) => {
                     log_refused_send(
@@ -982,7 +996,13 @@ where
                     if let Some(body) =
                         crate::account_routing::direct_spending_refusal(&error, refuse_spend_limit)
                     {
-                        return send_error_body(writer, ver, channel, epoch, corr, body).await;
+                        return spend_wire::error(
+                            writer,
+                            (ver, channel, epoch, corr),
+                            body,
+                            bind.keys_exhausted_detail,
+                        )
+                        .await;
                     }
                     send_serve_error(writer, ver, channel, epoch, corr, &error).await
                 }
@@ -1824,7 +1844,15 @@ where
                 page_from: None,
             };
             match handler.read(read_req).await {
-                Ok(resp) => send_json_response(writer, ver, channel, epoch, corr, &resp).await,
+                Ok(resp) => {
+                    spend_wire::response(
+                        writer,
+                        (ver, channel, epoch, corr),
+                        &resp,
+                        bind.keys_exhausted_detail,
+                    )
+                    .await
+                }
                 Err(e) => send_serve_error(writer, ver, channel, epoch, corr, &e).await,
             }
         }
@@ -1894,7 +1922,13 @@ where
             {
                 Ok(mut head) => {
                     hide_account(handler, session, bind, &mut head).await;
-                    send_json_response(writer, ver, channel, epoch, corr, &head).await
+                    spend_wire::response(
+                        writer,
+                        (ver, channel, epoch, corr),
+                        &head,
+                        bind.keys_exhausted_detail,
+                    )
+                    .await
                 }
                 Err(e) => send_serve_error(writer, ver, channel, epoch, corr, &e).await,
             }
@@ -1926,7 +1960,13 @@ where
             {
                 Ok(mut result) => {
                     hide_account(handler, session, bind, &mut result).await;
-                    send_json_response(writer, ver, channel, epoch, corr, &result).await
+                    spend_wire::response(
+                        writer,
+                        (ver, channel, epoch, corr),
+                        &result,
+                        bind.keys_exhausted_detail,
+                    )
+                    .await
                 }
                 Err(e) => send_serve_error(writer, ver, channel, epoch, corr, &e).await,
             }

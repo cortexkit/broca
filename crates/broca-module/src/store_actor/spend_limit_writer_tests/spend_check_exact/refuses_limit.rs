@@ -218,6 +218,73 @@ async fn opted_in_middle_step_wait_has_a_deadline_and_stop_still_wins() {
 }
 
 #[tokio::test]
+async fn resumed_refusing_run_keeps_its_policy_and_ends_at_the_next_limit() {
+    if !in_enabled_runner("resumed_refusing_run_keeps_its_policy_and_ends_at_the_next_limit") {
+        return;
+    }
+    for (name, cipher) in CIPHERS {
+        let hold = "first-step-hold";
+        let mut f = fixture(
+            &format!("resume-refusal-{name}"),
+            Lane::Tool,
+            cipher,
+            vec![
+                allow(Some(hold)),
+                allow(Some(hold)),
+                declined::refused("limit_reached"),
+            ],
+        )
+        .await;
+        let mut request = request("Check spending again after the first step.");
+        request.refuse_spend_limit = true;
+        let reply = f
+            .begin_request(RUN, broca_protocol::Delivery::Queue, request, None)
+            .await;
+        while !f
+            .actor
+            .unfinished_run()
+            .is_some_and(|run| run.completed_steps == 1)
+        {
+            assert!(f.serve(1).await, "the first step must complete");
+        }
+        assert!(matches!(reply.await.unwrap(), SendOutcome::Active { .. }));
+        assert_eq!(f.count_sends(), 1);
+        assert_eq!(asked(&f).len(), 1, "the second check hasn't gone out yet");
+
+        let mut f = f.crash(None).await;
+        let run = f.actor.unfinished_run().unwrap();
+        assert_eq!(run.completed_steps, 1);
+        let start = f.actor.recovery_start(run).unwrap();
+        assert!(
+            start.request.refuse_spend_limit,
+            "the executor needs the recorded policy on the resumed request"
+        );
+        f.actor
+            .start_run(start, None, None, StoreRunMode::Resume)
+            .await;
+        f.actor.run_current_to_end().await;
+
+        let asks = asked(&f);
+        assert!(asks.len() > 1, "the resumed run must check spending again");
+        assert_eq!(asks.last().unwrap()["card"], "never");
+        assert_eq!(
+            f.count_sends(),
+            1,
+            "the second model request must not be sent"
+        );
+        let head = f.head_sample("resumed-refusing-run-end").await;
+        assert_eq!(head["last_run_state"]["state"], "error");
+        assert_eq!(
+            head["last_run_error"]["provider_code"],
+            "spend_limit_reached"
+        );
+        assert!(head["last_run_error"]["spend_limit"]
+            .get("card_id")
+            .is_none());
+    }
+}
+
+#[tokio::test]
 async fn opted_in_spending_queued_send_ends_undelivered_after_reopen() {
     if !in_enabled_runner("opted_in_spending_queued_send_ends_undelivered_after_reopen") {
         return;

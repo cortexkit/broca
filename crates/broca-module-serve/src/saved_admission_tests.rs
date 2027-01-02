@@ -34,6 +34,7 @@ const NOW: u64 = 1_900_000_000_000;
 #[derive(Default)]
 struct Routing {
     asked: Mutex<Vec<(Option<SessionScope>, Value)>>,
+    requests: Mutex<Vec<Vec<u8>>>,
     replies: Mutex<VecDeque<RoutingReply>>,
     /// Whether a scoped session gets a route of its own.
     scoped: AtomicBool,
@@ -42,6 +43,9 @@ struct Routing {
     /// routing decides would leave it.
     replace_list_before_reply: Mutex<Option<Arc<broca_catalog::CatalogCache>>>,
     prices_first_step: AtomicBool,
+    model_admissions: AtomicBool,
+    ack_model_release: AtomicBool,
+    stop_on_question: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
 
 impl Routing {
@@ -66,7 +70,10 @@ impl RoutingTransport for Route {
         name: &str,
     ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
         use broca_module_serve::routing_capabilities::CapabilitySupport;
-        if name == "account_first_step" && self.routing.prices_first_step.load(SeqCst) {
+        if (name == "account_first_step" && self.routing.prices_first_step.load(SeqCst))
+            || (name == "account_for_card" && self.routing.model_admissions.load(SeqCst))
+            || (name == "account_release" && self.routing.ack_model_release.load(SeqCst))
+        {
             CapabilitySupport::Declared
         } else {
             CapabilitySupport::NotDeclared
@@ -93,6 +100,15 @@ impl RoutingTransport for Route {
 
     async fn request(&self, body: Vec<u8>) -> RoutingReply {
         let request: Value = serde_json::from_slice(&body).unwrap();
+        self.routing.requests.lock().unwrap().push(body);
+        if request["method"] == "route.account_release"
+            && self.routing.ack_model_release.load(SeqCst)
+        {
+            let id = request["params"]["admission_id"].as_str().unwrap();
+            return reply(json!(
+                cortexkit_role_routing::account_release::AccountReleaseAnswer::new(id)
+            ));
+        }
         if request["method"] != "route.account_for" {
             return Ok(Ok(br#"{"result":{}}"#.to_vec()));
         }
@@ -101,6 +117,9 @@ impl RoutingTransport for Route {
             .lock()
             .unwrap()
             .push((self.scope.clone(), request["params"].clone()));
+        if let Some(stop) = self.routing.stop_on_question.lock().unwrap().take() {
+            stop.cancel();
+        }
         if let Some(next) = self
             .routing
             .replace_list_before_reply
@@ -177,6 +196,7 @@ struct Owner {
     verdicts: Mutex<Vec<VerdictRequest>>,
     refuse_steps: AtomicBool,
     released: Mutex<Vec<String>>,
+    unused_releases: Mutex<Vec<(String, String, String)>>,
     placement_tracker: Mutex<Option<Arc<run_approval::Tracker>>>,
 }
 
@@ -255,6 +275,14 @@ impl BudgetOwner for Owner {
         self.released.lock().unwrap().push(hold_id);
         true
     }
+
+    async fn release_unused_at(&self, id: &str, hold_id: &str, issuer: &str) -> bool {
+        self.unused_releases
+            .lock()
+            .unwrap()
+            .push((id.into(), hold_id.into(), issuer.into()));
+        true
+    }
 }
 
 fn scope(reference: &str, epoch: u64) -> SessionScope {
@@ -278,6 +306,7 @@ enum Stop {
     BeforeStart,
     AfterPause,
     AfterGrant,
+    WhenRoutingAnswers,
 }
 
 // Test a replay reader against history that the current appender would refuse to write.
@@ -304,6 +333,8 @@ struct Rig {
     run_id: String,
     prompt: Option<String>,
     pause_reply: Option<PauseReply>,
+    follows_model: bool,
+    clock: Option<broca_core::Clock>,
     root: std::path::PathBuf,
     executor: LiveLoopExecutor,
     vault: CapturingVaultDaemon,
@@ -347,6 +378,8 @@ impl Rig {
             run_id: RUN.into(),
             prompt: None,
             pause_reply: None,
+            follows_model: false,
+            clock: None,
             root,
             executor,
             vault,
@@ -440,7 +473,7 @@ impl Rig {
         fail_resume: bool,
     ) -> StoreRunEnd {
         let mut req = self.request(scope);
-        if self.fixed_decision && mode == StoreRunMode::Fresh {
+        if self.fixed_decision {
             req.route_decision_id = Some("approved-decision".into());
         }
         let queued_service_tier =
@@ -452,12 +485,20 @@ impl Rig {
         let (media_sent, media) = tokio::sync::oneshot::channel();
         let _ = media_sent.send(index.for_run());
         let (writer, mut link) = broca_session_loop::shared::ActorWriter::new(session, None);
+        let writer = writer.with_model_follow(
+            self.follows_model
+                .then_some(broca_session_store::record::ModelFollow { tier: None }),
+        );
         let token = tokio_util::sync::CancellationToken::new();
         if stop == Stop::BeforeStart {
             token.cancel();
         }
+        if stop == Stop::WhenRoutingAnswers {
+            *self.routing.stop_on_question.lock().unwrap() = Some(token.clone());
+        }
         let control = broca_core::run::RunControl {
             cancel: (stop != Stop::Never).then(|| token.clone()),
+            clock: self.clock.clone(),
             ..Default::default()
         };
         let job = StoreRunJob {
@@ -900,12 +941,14 @@ async fn an_approved_saved_admission_steps_down_with_tighter_bounds_before_its_f
         .expect("the first step extends routing's hold");
     assert_eq!(step.hold_id.as_deref(), Some(HOLD));
     assert_eq!(step.credential_id.as_deref(), Some(OPENAI_ALIAS_KEY));
-    // The first quote uses the same Standard rates and 64-token cap as the actual request.
-    assert_eq!(
-        step.est_cost_nanos,
-        (sent / 4 + 64 * 2) * 1_000,
-        "Standard rates"
-    );
+    // The first quote uses the same Standard rates and 64-token cap as the actual request. A step
+    // that bought credit pays has its own price list, and without one it is asked about unpriced.
+    let quote = if broca_session_loop::paid_extras::enabled() {
+        0
+    } else {
+        (sent / 4 + 64 * 2) * 1_000
+    };
+    assert_eq!(step.est_cost_nanos, quote, "Standard rates");
     assert_eq!(rig.vault.scoped_reads().len(), 1);
     rig.assert_private_stays_private().await;
     rig.close().await;
@@ -1393,6 +1436,49 @@ async fn the_saved_admission_cannot_drop_or_replace_the_runs_decision() {
         assert!(!rig.budget.has_hold());
         rig.close().await;
     }
+}
+
+#[tokio::test]
+async fn decision_accounts_only_spend_recheck_waits_for_a_current_matching_grant() {
+    if !run_catalog_drift_child(
+        "saved_admission::decision_accounts_only_spend_recheck_waits_for_a_current_matching_grant",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let mut rig = Rig::start("decision-spend-approval").await;
+    rig.fixed_decision = true;
+    rig.refused_fresh(None).await;
+    let asked = rig.routing.asked();
+    assert_eq!(asked[0].1["service_tier"], "ultrafast");
+    let own = approval(OPENAI_ALIAS_KEY, "ultrafast", None);
+    let mut other_run = own.clone();
+    other_run["admission"]["id"] = json!("another-run");
+    let mut other_decision = own.clone();
+    other_decision["reason"]["decision_id"] = json!("another-decision");
+    let mut expired = own.clone();
+    expired["pin"]["admission_valid_until_ms"] = json!(1);
+    for (label, answer) in [
+        ("unavailable", Err("routing is down".into())),
+        ("unreadable", Ok(Ok(b"not a routing reply".to_vec()))),
+        ("other-run", reply(other_run)),
+        ("other-decision", reply(other_decision)),
+        ("expired", reply(expired)),
+    ] {
+        rig.routing.answer(answer);
+        let end = rig.recheck(None).await;
+        rig.assert_still_waiting(end, label).await;
+    }
+    rig.routing.answer(reply(own));
+    let end = rig.recheck(None).await;
+    assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
+    assert_eq!(rig.http.requests.lock().unwrap().len(), 1);
+    assert!(rig
+        .routing
+        .asked()
+        .iter()
+        .all(|request| request == &asked[0]));
+    rig.close().await;
 }
 
 #[tokio::test]
@@ -1932,5 +2018,13 @@ mod recorded;
 
 #[path = "saved_admission_marked_tests.rs"]
 mod marked;
+#[path = "saved_admission_tests/model_asked.rs"]
+mod model_asked;
+#[cfg(feature = "test-hooks")]
+#[path = "saved_admission_tests/model_plan.rs"]
+mod model_plan;
+#[cfg(feature = "test-clock")]
+#[path = "saved_admission_tests/model_return.rs"]
+mod model_return;
 #[path = "saved_admission_tests/run_approval.rs"]
 mod run_approval;

@@ -60,7 +60,9 @@ pub(super) async fn price<W: Writer, P: Provider, T>(
     let Some(start) = run.start.as_ref() else {
         return Ok(Price::Full);
     };
-    if start.model != admission.model || run.model_placement().is_some() {
+    if start.model != admission.model
+        || (run.model_placement().is_some() && !writer.records_model_request_facts())
+    {
         return Ok(Price::Full);
     }
     let Some(recorded) = run.refrozen_auth.as_ref().or(start.auth_selection.as_ref()) else {
@@ -75,6 +77,15 @@ pub(super) async fn price<W: Writer, P: Provider, T>(
     let Ok(frozen) = serde_json::from_value::<AuthSelection>(recorded.clone()) else {
         return Ok(Price::Full);
     };
+    if let Some(placement) = run.model_placement() {
+        let held = frozen
+            .account_decision
+            .as_ref()
+            .and_then(|decision| decision.admission_id.as_deref());
+        if held.is_none() || held != placement.admission_id() {
+            return Ok(Price::Full);
+        }
+    }
     if selection.credential_id != frozen.credential_id
         || selection.resolved_credential_id != frozen.resolved_credential_id
         || selection.account_ref != frozen.account_ref
@@ -82,7 +93,8 @@ pub(super) async fn price<W: Writer, P: Provider, T>(
     {
         return Ok(Price::Full);
     }
-    if !confirm_hold(seams, budget, admission, &grant).await {
+    let credits = crate::paid_extras::marked(selection);
+    if !confirm_hold(seams, budget, admission, &grant, credits).await {
         return Ok(Price::Full);
     }
     let input_tokens = seams
@@ -90,7 +102,7 @@ pub(super) async fn price<W: Writer, P: Provider, T>(
         .spend_input_tokens(opts)
         .map_err(CheckError::Request)?;
     Ok(
-        if grant.requires_extension(input_tokens, &selection.credential_id) {
+        if credits || grant.requires_extension(input_tokens, &selection.credential_id) {
             Price::Extend {
                 covered_nanos: grant.first_step_nanos,
                 input_tokens,
@@ -106,12 +118,13 @@ async fn confirm_hold<P, T>(
     budget: &RunBudget,
     admission: &Admission,
     grant: &FirstStepGrant,
+    recheck: bool,
 ) -> bool {
     if let Some((id, issuer)) = budget.exact_hold() {
         if id != grant.hold_id || issuer != grant.issuer {
             return false;
         }
-        if !budget.exact_hold_requires_lookup() {
+        if !recheck && !budget.exact_hold_requires_lookup() {
             return true;
         }
     }
@@ -132,7 +145,7 @@ async fn confirm_hold<P, T>(
         .exact_stamp(admission.send.scope.as_ref(), deadline)
         .await;
     let params = super::super::spend_check::placement_lookup(
-        placement,
+        &placement,
         stamp.agent_id.as_deref(),
         stamp.project_id.as_deref(),
     );

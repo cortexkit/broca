@@ -37,6 +37,10 @@ pub enum FolderObservation {
     Ended {
         epoch: Option<u64>,
     },
+    /// The scope is live, but the service doesn't know its parent yet, as after a restart. The
+    /// folder that its owner named counts for a start now: whether the start may do anything
+    /// before the parent is known is decided by the wait for the parent, not here. It doesn't
+    /// count later, while nobody answers.
     ParentPending(FolderStamp),
     Unverifiable,
 }
@@ -110,7 +114,6 @@ pub enum FolderDecision {
     Ended {
         epoch: Option<u64>,
     },
-    ParentPending,
     Unverifiable,
 }
 
@@ -121,7 +124,6 @@ impl fmt::Debug for FolderDecision {
             Self::NoFolderRequired => f.write_str("NoFolderRequired"),
             Self::Wait => f.write_str("Wait"),
             Self::Ended { epoch } => f.debug_struct("Ended").field("epoch", epoch).finish(),
-            Self::ParentPending => f.write_str("ParentPending"),
             Self::Unverifiable => f.write_str("Unverifiable"),
         }
     }
@@ -214,11 +216,7 @@ pub fn select_folder(
     } else {
         history
     };
-    let decision = if live {
-        live_folder_decision(&stamp, history)
-    } else {
-        FolderDecision::ParentPending
-    };
+    let decision = live_folder_decision(&stamp, history);
     let save = saved
         .is_none_or(|saved| stamp.epoch > saved.stamp.epoch || (live && !saved.usable))
         .then_some(SavedFolder {

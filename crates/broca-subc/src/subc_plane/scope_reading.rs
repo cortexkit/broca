@@ -44,8 +44,9 @@ async fn describe_folder_either_owner(
     describer: &dyn ScopeDescriber,
     scope: &SessionScope,
     owner: &Principal,
+    deadline: Option<tokio::time::Instant>,
 ) -> FolderObservation {
-    let Ok(frozen) = describer.describe(owner, &scope.scope_ref).await else {
+    let Ok(Ok(frozen)) = describe_folder_before(describer, scope, owner, deadline).await else {
         return FolderObservation::Unavailable { ended_epoch: None };
     };
     let twin = match owner {
@@ -65,8 +66,12 @@ async fn describe_folder_either_owner(
     } else {
         None
     };
-    let Ok(twin) = describer.describe(&twin, &scope.scope_ref).await else {
-        return FolderObservation::Unavailable { ended_epoch };
+    let twin = match describe_folder_before(describer, scope, &twin, deadline).await {
+        Ok(Ok(twin)) => twin,
+        Err(_) if frozen.status == ScopeStatus::Ended => {
+            return FolderObservation::Ended { epoch: ended_epoch };
+        }
+        _ => return FolderObservation::Unavailable { ended_epoch },
     };
     use ScopeStatus::{Ended, Live, NotLive};
     let answer = match (&frozen.status, &twin.status) {
@@ -88,6 +93,19 @@ async fn describe_folder_either_owner(
         _ => frozen,
     };
     folder_observation(scope, owner, answer, None)
+}
+
+async fn describe_folder_before(
+    describer: &dyn ScopeDescriber,
+    scope: &SessionScope,
+    owner: &Principal,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Result<DescribedScope, String>, tokio::time::error::Elapsed> {
+    let describe = describer.describe(owner, &scope.scope_ref);
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, describe).await,
+        None => Ok(describe.await),
+    }
 }
 
 /// The folder `scope`'s owner names for its session now, whichever epoch the scope is at.
@@ -118,6 +136,7 @@ pub(crate) async fn scope_folder(
 pub(crate) async fn observe_folder(
     describer: Option<&dyn ScopeDescriber>,
     scope: &SessionScope,
+    deadline: Option<tokio::time::Instant>,
 ) -> FolderObservation {
     let Ok(owner) = owner_principal(scope) else {
         return FolderObservation::Unverifiable;
@@ -125,7 +144,7 @@ pub(crate) async fn observe_folder(
     let Some(describer) = describer else {
         return FolderObservation::Unavailable { ended_epoch: None };
     };
-    describe_folder_either_owner(describer, scope, &owner).await
+    describe_folder_either_owner(describer, scope, &owner, deadline).await
 }
 
 fn folder_observation(

@@ -5,20 +5,25 @@ const START: u64 = 1_000;
 
 struct Tracker {
     priced: bool,
+    must_wait: bool,
     accepts_unpriced: bool,
     extends_unpriced: bool,
     asks: Mutex<Vec<Value>>,
     answer_after_shutdown: Option<CancellationToken>,
+    /// The person says no to the cost and stops the turn in the same moment.
+    no_after_cancel: Option<CancellationToken>,
 }
 
 impl Tracker {
     fn unpriced(accepts: bool, extends: bool) -> Arc<Self> {
         Arc::new(Self {
             priced: false,
+            must_wait: true,
             accepts_unpriced: accepts,
             extends_unpriced: extends,
             asks: Mutex::default(),
             answer_after_shutdown: None,
+            no_after_cancel: None,
         })
     }
 
@@ -34,7 +39,7 @@ impl BudgetOwner for Tracker {
     }
 
     fn must_wait_for_verdict(&self) -> bool {
-        true
+        self.must_wait
     }
 
     fn needs_check(&self, _: &AuthSelection) -> bool {
@@ -72,7 +77,12 @@ impl BudgetOwner for Tracker {
         _: Option<ExactPayer<'_>>,
     ) -> SpendCheckReply {
         self.asks.lock().unwrap().push(params);
-        if let Some(shutdown) = &self.answer_after_shutdown {
+        if let Some(cancel) = &self.no_after_cancel {
+            cancel.cancel();
+            let mut limit = limit();
+            limit.reason = Some(broca_protocol::spend_budget::RefuseReason::Declined);
+            SpendCheckReply::Answer(Box::new(Verdict::Refuse { limit }))
+        } else if let Some(shutdown) = &self.answer_after_shutdown {
             shutdown.cancel();
             SpendCheckReply::Answer(Box::new(Verdict::allow_with_hold(HOLD, 60_000)))
         } else {
@@ -104,6 +114,8 @@ struct Chat {
     parts: MemoryParts,
     provider: StubProvider,
     tools: StubToolPlane,
+    refuse_spend_limit: bool,
+    cancel: CancellationToken,
 }
 
 impl Chat {
@@ -134,6 +146,8 @@ impl Chat {
                 }),
             ]]),
             tools: StubToolPlane::new(),
+            refuse_spend_limit: false,
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -162,6 +176,7 @@ impl Chat {
             session(),
             broca_protocol::SubmissionId(format!("sub-{RUN}")),
         );
+        request.refuse_spend_limit = self.refuse_spend_limit;
         let control = RunControl {
             auth_selection: Some(selection()),
             ..Default::default()
@@ -174,9 +189,10 @@ impl Chat {
             Some(START),
         )
         .unwrap();
-        let seams = seams(&self.provider, &self.tools, accounts, stop, drain, &|| {
+        let mut seams = seams(&self.provider, &self.tools, accounts, stop, drain, &|| {
             START
         });
+        seams.cancel = self.cancel.clone();
         let finished = crate::run::run(&mut store, &mut self.parts, admission, &seams)
             .await
             .unwrap();
@@ -249,10 +265,12 @@ async fn exact_spend_yes_during_stop_or_drain_does_not_send_the_model_request() 
         };
         let tracker = Arc::new(Tracker {
             priced: true,
+            must_wait: true,
             accepts_unpriced: true,
             extends_unpriced: true,
             asks: Mutex::default(),
             answer_after_shutdown: Some(shutdown),
+            no_after_cancel: None,
         });
         let mut chat = Chat::new();
         let (_, finished) = chat
@@ -272,6 +290,65 @@ async fn exact_spend_yes_during_stop_or_drain_does_not_send_the_model_request() 
             ("drain", 0, Some(PauseReason::Restart))
         ]
     );
+}
+
+/// The stop of a running turn is heard by the run before it is stored. A no to the cost that
+/// arrives then doesn't change what the person asked for last.
+#[tokio::test]
+async fn a_no_to_the_cost_that_arrives_with_a_stop_ends_the_turn_as_stopped() {
+    let mut chat = Chat::new();
+    let tracker = Arc::new(Tracker {
+        priced: true,
+        must_wait: true,
+        accepts_unpriced: true,
+        extends_unpriced: true,
+        asks: Mutex::default(),
+        answer_after_shutdown: None,
+        no_after_cancel: Some(chat.cancel.clone()),
+    });
+    let (_, finished) = chat
+        .start(&accounts(tracker.clone()), CancellationToken::new(), None)
+        .await;
+    assert_eq!(tracker.asks().len(), 1, "the Tracker answered the check");
+    assert!(chat.provider.calls().is_empty());
+    assert_eq!(finished.reason, broca_protocol::RunFinishReason::Cancelled);
+}
+
+#[tokio::test]
+async fn unanswered_optional_spending_check_waits_only_for_a_refusing_run() {
+    for refuse_spend_limit in [false, true] {
+        let tracker = Arc::new(Tracker {
+            priced: true,
+            must_wait: false,
+            accepts_unpriced: true,
+            extends_unpriced: true,
+            asks: Mutex::default(),
+            answer_after_shutdown: None,
+            no_after_cancel: None,
+        });
+        let mut chat = Chat {
+            refuse_spend_limit,
+            ..Chat::new()
+        };
+        let accounts = accounts(tracker.clone());
+        let (store, finished) = chat.start(&accounts, CancellationToken::new(), None).await;
+        let asks = tracker.asks();
+        assert_eq!(
+            asks.len(),
+            1,
+            "the Tracker received the question but didn't answer"
+        );
+        let run = store.operations().run.as_ref().unwrap();
+        if refuse_spend_limit {
+            assert_eq!(finished.paused, Some(PauseReason::SpendCheck));
+            assert!(run.step_spend_question().is_some());
+            assert!(chat.provider.calls().is_empty());
+        } else {
+            assert_eq!(finished.paused, None);
+            assert!(run.step_spend_question().is_none());
+            assert_eq!(chat.provider.calls().len(), 1);
+        }
+    }
 }
 
 #[tokio::test]

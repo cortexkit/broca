@@ -5,12 +5,15 @@ use broca_core::OutputEvent;
 use broca_session_loop::parts::MemoryParts;
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
 use broca_session_store::codec::{Raw, Value as _};
+use broca_session_store::keys::Cipher;
 use broca_session_store::record::{AccountQuestion, ModelFollow};
 use broca_session_store::session::Session;
 use broca_session_store::synthetic::{Runs, Shape};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use tokio::sync::{mpsc, Semaphore};
+
+mod return_wait;
 
 struct Releases {
     calls: mpsc::UnboundedSender<String>,
@@ -35,13 +38,19 @@ impl RunExecutor for Releases {
     }
 }
 
-async fn opened() -> (
+type Opened = (
     StoreActor<&'static MemoryBackend>,
     &'static MemoryBackend,
     Arc<Releases>,
     mpsc::UnboundedReceiver<String>,
     String,
-) {
+);
+
+async fn opened() -> Opened {
+    opened_with_cipher(Cipher::None).await
+}
+
+async fn opened_with_cipher(cipher: Cipher) -> Opened {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let (calls, received) = mpsc::unbounded_channel();
     let release = Arc::new(Releases {
@@ -61,7 +70,7 @@ async fn opened() -> (
         backend,
         SessionAddr(fixture::ADDR.into()),
         fixture::triple(),
-        &fixture::deployment(),
+        &fixture::deployment().creating(cipher),
         false,
     )
     .await

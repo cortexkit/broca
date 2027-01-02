@@ -363,6 +363,29 @@ async fn spend_limit_cleanup_stops_on_a_pending_cards_refusal_but_not_on_a_lost_
     assert!(!run.has_hold());
 }
 
+#[tokio::test]
+async fn mid_run_model_retirement_treats_no_hold_on_the_exact_placement_as_done() {
+    let id = "example-run:0123456789abcdef";
+    let owner = Owner::new([BudgetReply::answer(Verdict::allow())]);
+    let run = RunBudget::new(owner.clone(), session());
+    run.model_placement(id.into());
+    let account = || async {
+        Ok(Some(ReleaseAccount {
+            scope: None,
+            selection: selection(),
+        }))
+    };
+    assert!(
+        run.try_cleanup(RUN, &account, Instant::now() + RELEASE_WINDOW)
+            .await
+    );
+    let requests = owner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].request_id, id);
+    assert_eq!(requests[0].est_cost_nanos, 0);
+    assert!(requests[0].hold_id.is_none());
+}
+
 /// A run admitted twice loses its hold's id in memory while its hold still exists at the spending
 /// service. Giving its hold back then looks it up through the question it noted (`last_checked`),
 /// and that question must carry the admission id, not the run id: a lookup under the run id would
@@ -514,6 +537,7 @@ async fn spend_limit_unknown_scope_refusal_pauses_and_round_trips() {
         error: None,
         account_limit: None,
         spend_limit: Some(evidence.clone()),
+        unsettled: None,
         routing_admission: None,
     })
     .encode_body();
@@ -1064,6 +1088,7 @@ fn replay_pause(request_id: &str, envelope: Option<Value>) -> Pause {
             request_id: request_id.into(),
             question: SpendLimitQuestion::RoutingAdmission,
         })),
+        unsettled: None,
         routing_admission: envelope.map(|value| {
             Box::new(RoutingAdmission::read(Raw::Len(value.to_string().as_bytes())).unwrap())
         }),

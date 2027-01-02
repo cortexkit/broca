@@ -238,6 +238,7 @@ async fn marked_replay_does_not_reconstruct_or_use_an_older_pause() {
             "no spending boundary",
             Some(Pause {
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
                 ..pause.clone()
             }),

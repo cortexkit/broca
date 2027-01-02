@@ -67,6 +67,8 @@ struct Owner {
     takes_unpriced: bool,
     removed: bool,
     exempt: bool,
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    credit_price: Option<u64>,
     replies: Mutex<VecDeque<Reply>>,
     captures: Mutex<Vec<Capture>>,
     releases: Mutex<Vec<(String, String)>>,
@@ -80,6 +82,8 @@ impl Owner {
             takes_unpriced: true,
             removed: false,
             exempt: false,
+            #[cfg(all(debug_assertions, feature = "test-hooks"))]
+            credit_price: None,
             replies: Mutex::new(replies.into_iter().collect()),
             captures: Mutex::default(),
             releases: Mutex::default(),
@@ -157,6 +161,17 @@ impl BudgetOwner for Owner {
         self.priced.then(|| schedule(2.0))
     }
 
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    fn credit_price(&self, request: crate::paid_extras::CreditRequest<'_>) -> Option<u64> {
+        assert_eq!((request.provider, request.model), ("stub", "fallback"));
+        assert_eq!(request.auth_method, Some("oauth"));
+        assert_eq!(request.level, Some("fast"));
+        assert_eq!(request.at_ms, 1000);
+        assert_eq!(request.usage.cached_input_tokens, Some(50));
+        assert_eq!(request.usage.output_tokens, Some(11));
+        self.credit_price
+    }
+
     fn accelerated_rates(
         &self,
         provider: &str,
@@ -221,7 +236,80 @@ impl BudgetOwner for Owner {
     }
 }
 
-struct Accounts(Arc<RunBudget>);
+struct Accounts(Arc<RunBudget>, Option<crate::payer_fence::PayerFence>);
+
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
+#[tokio::test]
+async fn paid_extras_fallback_asks_for_its_own_model_and_applied_level() {
+    crate::paid_extras::CHECK_IN_TEST
+        .scope((), async {
+            for marked in [false, true] {
+                for estimate in [None, Some(501)] {
+                    for full in [false, true] {
+                        let mut rig = Rig::new(
+                            Owner {
+                                exempt: true,
+                                credit_price: estimate,
+                                ..Owner::new([if full { refused() } else { held() }])
+                            },
+                            false,
+                        )
+                        .await;
+                        let model = broca_protocol::ModelHandle::new("stub", "fallback");
+                        rig.admission.render_config = Arc::new(json!({"refusal_fallback": {
+                            "model": model, "frozen": {"service_tier_applied": "fast"}
+                        }}));
+                        rig.accounts.0.learn_hold(HOLD.into());
+                        let mut seams = rig.seams();
+                        let selection = seams.auth_selection.as_mut().unwrap();
+                        selection.auth_method = Some("oauth".into());
+                        if marked {
+                            selection.account_decision = Some(
+                                serde_json::from_value(json!({
+                                    "path": "routed", "paid_credits": true,
+                                }))
+                                .unwrap(),
+                            );
+                        }
+                        let send = crate::run::fallback_send::FallbackSend {
+                            step: STEP,
+                            nth: 1,
+                            model: &model,
+                            prompt_tokens: 50,
+                            credited: true,
+                        };
+                        let allowed = send
+                            .allowed(&rig.writer, &seams, &rig.admission, &rig.opts)
+                            .await;
+                        if allowed {
+                            let _ = rig
+                                .provider
+                                .step(broca_protocol::StepId(STEP), &rig.opts)
+                                .await;
+                        }
+                        assert_eq!(rig.provider.calls().len(), usize::from(!(marked && full)));
+                        let asks = rig.owner.params();
+                        assert_eq!(asks.len(), usize::from(marked));
+                        if let Some(ask) = asks.first() {
+                            assert_eq!(ask["hold_id"], HOLD);
+                            assert_eq!(ask["card"], "never");
+                            assert_eq!(ask["est_cost_nanos"].as_u64(), estimate);
+                            let id = ask["request_id"].as_str().unwrap();
+                            assert_eq!(
+                                id,
+                                if estimate.is_some() {
+                                    "example-run:step-2:fallback-1"
+                                } else {
+                                    "example-run:step-2:fallback-1:unpriced"
+                                }
+                            );
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+}
 
 #[async_trait::async_trait]
 impl AccountContinue<StubProvider> for Accounts {
@@ -235,6 +323,10 @@ impl AccountContinue<StubProvider> for Accounts {
 
     fn spend_budget(&self) -> Option<&RunBudget> {
         Some(&self.0)
+    }
+
+    fn payer_fence(&self) -> Option<&crate::payer_fence::PayerFence> {
+        self.1.as_ref()
     }
 }
 
@@ -270,6 +362,32 @@ impl Rig {
     }
 
     async fn new(owner: Owner, accelerated: bool) -> Self {
+        Self::with_cipher(owner, accelerated, Cipher::None, false).await
+    }
+
+    pub(in crate::run) async fn key_search_fixture(cipher: Cipher) -> Self {
+        Self::with_cipher(Owner::new([]), false, cipher, false).await
+    }
+
+    pub(in crate::run) async fn reopened_key_search(
+        &self,
+        cipher: Cipher,
+    ) -> Session<&MemoryBackend> {
+        Session::load(
+            self.writer.backend(),
+            SessionAddr("0123456789abcdef".into()),
+            &SessionTriple {
+                project_root: "/example".into(),
+                harness: "budget".into(),
+                session: "session".into(),
+            },
+            &DeploymentKey::new(1, &[7; 32]).creating(cipher),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn with_cipher(owner: Owner, accelerated: bool, cipher: Cipher, linked: bool) -> Self {
         let mut writer = Session::create(
             MemoryBackend::default(),
             SessionAddr("0123456789abcdef".into()),
@@ -278,11 +396,24 @@ impl Rig {
                 harness: "budget".into(),
                 session: "session".into(),
             },
-            &DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
+            &DeploymentKey::new(1, &[7; 32]).creating(cipher),
             false,
         )
         .await
         .unwrap();
+        if linked {
+            let binding = broca_session_store::record::BillingBinding::initial(
+                true,
+                Some("payer".into()),
+                Some("project".into()),
+                0,
+            )
+            .unwrap();
+            writer
+                .append(&[Record::BillingBinding(binding)], true)
+                .await
+                .unwrap();
+        }
         let provider = StubProvider::new(Vec::new());
         let mut request = RunRequest::from_submission(
             serde_json::from_value(json!({
@@ -332,7 +463,10 @@ impl Rig {
         let mut opts = CallOptions::new(Vec::new());
         Arc::make_mut(&mut opts.generation).max_output_tokens = Some(11);
         let owner = Arc::new(owner);
-        let accounts = Accounts(Arc::new(RunBudget::new(owner.clone(), bind())));
+        let accounts = Accounts(
+            Arc::new(RunBudget::new(owner.clone(), bind())),
+            linked.then(crate::payer_fence::PayerFence::default),
+        );
         Self {
             writer,
             provider,
@@ -419,6 +553,58 @@ impl Rig {
     async fn cleanup(&self) {
         self.accounts.0.release(RUN, || async { Ok(None) }).await;
     }
+}
+
+#[tokio::test]
+async fn linked_spend_check_cannot_fall_back_to_an_unchecked_tracker_question() {
+    let mut rig = Rig::with_cipher(Owner::new([allow()]), false, Cipher::None, true).await;
+    let before = rig.writer.next_seq();
+    let result = check(
+        &mut rig.writer,
+        &Rig::make_seams(&rig.provider, &rig.tools, &rig.accounts),
+        &rig.admission,
+        STEP,
+        &rig.route,
+        &rig.opts,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(super::super::CheckError::Request(error))
+        if error.message == "The budget owner did not confirm spending for this step.")
+    );
+    assert!(rig.owner.captures.lock().unwrap().is_empty());
+    assert!(rig.provider.calls().is_empty());
+    assert_eq!(rig.writer.next_seq(), before);
+
+    let mut ordinary = Rig::new(Owner::new([allow()]), false).await;
+    assert!(ordinary.ordinary().await.is_none());
+    assert_eq!(ordinary.owner.captures.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn linked_spend_check_wake_without_exact_confirmation_ends_instead_of_waiting() {
+    let mut rig = Rig::with_cipher(Owner::new([]), false, Cipher::None, true).await;
+    rig.writer
+        .append(
+            &[Record::Pause(*crate::run::spend_check::pause(RUN, 1_000))],
+            true,
+        )
+        .await
+        .unwrap();
+    let before = rig.writer.next_seq();
+    let result = super::super::wake(
+        &mut rig.writer,
+        &MemoryParts::default(),
+        &Rig::make_seams(&rig.provider, &rig.tools, &rig.accounts),
+        &rig.admission,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, super::super::Wake::Ended(error)
+        if error.message == "The budget owner did not confirm spending for this step."));
+    assert!(rig.owner.captures.lock().unwrap().is_empty());
+    assert!(rig.provider.calls().is_empty());
+    assert_eq!(rig.writer.next_seq(), before);
 }
 
 fn params(id: &str, nanos: Option<u64>, hold: Option<&str>, never: bool) -> Value {

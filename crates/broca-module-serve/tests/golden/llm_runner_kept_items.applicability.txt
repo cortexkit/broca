@@ -1,0 +1,9 @@
+PASS kept_items_refusal
+PASS kept_items_second_refresh_and_restart
+PASS kept_items_timeout
+PASS kept_items_refetch_unavailable
+PASS kept_items_answer_without_tool
+PASS kept_items_unknown_module
+PASS kept_items_refused_preset
+PASS kept_items_changed_preset
+PASS kept_items_never_answered

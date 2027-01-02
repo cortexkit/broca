@@ -10,6 +10,7 @@ use subc_protocol::manifest::{
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::key_trial::KeyVault;
 use super::model::{INPUT_NANOS, KEY, MODEL, OUTPUT_NANOS, TOOL};
 
 pub(super) const ACCOUNT: &str = "fixture-metered-key";
@@ -24,8 +25,8 @@ pub(super) struct ToolGate {
 }
 
 enum Peer {
-    Vault,
-    Catalog(Value),
+    Vault(Option<Arc<KeyVault>>),
+    Catalog(Value, bool),
     Tool(Arc<ToolGate>),
 }
 
@@ -45,27 +46,33 @@ impl Peers {
         model_url: &str,
         gate: Arc<ToolGate>,
         cards: bool,
+        key_vault: Option<Arc<KeyVault>>,
     ) -> Self {
         let mut peers = Self(vec![]);
+        let serves_planes = key_vault.is_some();
         peers.0.push(
             serve(
                 file,
                 broca_module_serve::consumer_routes::CREDENTIALS_MODULE_ID,
                 ProviderRole::ManagementSurface {
-                    operations: ["credential.list_scoped", "credential.get_scoped"]
-                        .into_iter()
-                        .map(|name| ManagementOperation {
-                            name: name.into(),
-                            kind: ManagementOperationKind::Query,
-                            description: None,
-                        })
-                        .collect(),
+                    operations: [
+                        "credential.list_scoped",
+                        "credential.get_scoped",
+                        "auth.watch_scoped",
+                    ]
+                    .into_iter()
+                    .map(|name| ManagementOperation {
+                        name: name.into(),
+                        kind: ManagementOperationKind::Query,
+                        description: None,
+                    })
+                    .collect(),
                     config_schema: json!({}),
                     observability: vec![],
                     identity_scope: vec![],
                     concurrency: Concurrency::ModuleManaged,
                 },
-                Peer::Vault,
+                Peer::Vault(key_vault),
             )
             .await,
         );
@@ -78,7 +85,7 @@ impl Peers {
                     "catalog.history",
                     "plan.prices",
                 ][..],
-                Peer::Catalog(catalog(model_url, cards)),
+                Peer::Catalog(catalog(model_url, cards), serves_planes),
             ),
             (TOOL_MODULE, &[TOOL][..], Peer::Tool(gate)),
         ] {
@@ -146,16 +153,20 @@ pub(super) fn catalog(url: &str, cards: bool) -> Value {
 
 #[async_trait::async_trait]
 impl ModuleHandler for Peer {
-    async fn handle(&self, _: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+    async fn handle(&self, context: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let reply = match self {
-            Self::Vault if request["method"] == "credential.list_scoped" => json!({"result":{
+            Self::Vault(Some(vault)) if request["method"] == "auth.watch_scoped" => {
+                return vault.watch(context).await;
+            }
+            Self::Vault(Some(vault)) => vault.reply(&request),
+            Self::Vault(None) if request["method"] == "credential.list_scoped" => json!({"result":{
                 "credentials":[{"id":CREDENTIAL,"type":"apikey","categories":["llm-provider"],
                     "serves":["openai"],"provider_ids":["openai"],"auth_method":"apikey",
                     "state":"active","record_version":1,"operations":["read"],
                     "charge_basis":"metered_api","charge_basis_source":"override"}],
                 "grants":1,"grant_tuples":[],"view":"spend-wait-trial"}}),
-            Self::Vault
+            Self::Vault(None)
                 if request["method"] == "credential.get_scoped"
                     && request["params"]["credential_id"] == CREDENTIAL =>
             {
@@ -163,19 +174,26 @@ impl ModuleHandler for Peer {
                 "payload":KEY.as_bytes(),"expires_at_ms":null,"record_version":1,
                 "credential_id":CREDENTIAL,"hosts":["127.0.0.1"]}})
             }
-            Self::Catalog(rows) if request["name"] == "catalog.get" => rows.clone(),
-            Self::Catalog(_) if request["name"] == "catalog.status" => json!({
+            Self::Catalog(rows, serves_planes) if request["name"] == "catalog.get" => {
+                let arguments = &request["arguments"];
+                if *serves_planes && arguments["auth_method"].is_string() {
+                    catalog_plane(rows, arguments)
+                } else {
+                    rows.clone()
+                }
+            }
+            Self::Catalog(..) if request["name"] == "catalog.status" => json!({
                 "source":"models.dev","catalog_version":1,"model_count":1,"models_priced":1,
                 "era_count":2,"recent_polls":[],"rates_version":1,"history_begins_at_ms":1,
                 "trust":{"format":"cortexkit-catalog-trust/v1","state":"verified","id":TRUST_ID,
                     "since_ms":1,"key_list_seq":0,"reason":"","proof_pending":false}}),
-            Self::Catalog(_) if request["name"] == "plan.prices" => json!({
+            Self::Catalog(..) if request["name"] == "plan.prices" => json!({
                 "source":"models.dev","resolved_at_ms":1,"trust_id":TRUST_ID,"prices":[],
                 "tier_vocabulary":"vendor","unit_policy":"fixture prices",
                 "charge_basis":[{"provider_id":"openai","auth_method":"apikey","basis":"metered_api",
                     "established_at_ms":1,"source":{"ref":"https://example.invalid/fixture",
                     "quote":"The fixture bills per token."}}],"plan_charge_basis":[]}),
-            Self::Catalog(rows) if request["name"] == "catalog.history" => {
+            Self::Catalog(rows, _) if request["name"] == "catalog.history" => {
                 let arguments = &request["arguments"];
                 let rates = &rows["models"][format!("openai/{MODEL}")];
                 let mut answer = json!({"source":"models.dev","trust_id":TRUST_ID,
@@ -216,4 +234,13 @@ impl ModuleHandler for Peer {
         };
         HandlerOutcome::Response(serde_json::to_vec(&reply).unwrap())
     }
+}
+
+fn catalog_plane(rows: &Value, arguments: &Value) -> Value {
+    if arguments["provider_id"] != "openai" || arguments["auth_method"] != "apikey" {
+        return json!({"error":{"code":"no_coverage","message":"not a trial billing plane"}});
+    }
+    let mut scoped = rows.clone();
+    scoped["plane"] = json!({"provider_id":"openai","auth_method":"apikey","kind":"upstream"});
+    scoped
 }

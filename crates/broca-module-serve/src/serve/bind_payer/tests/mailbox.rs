@@ -3,7 +3,7 @@ use broca_session_store::backend::before_next_log_sync_for_test;
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_mailbox_refuses_without_waiting_for_capacity_or_submitting() {
+async fn a_full_mailbox_decides_without_waiting_for_capacity_or_submitting() {
     let rig = Rig::new("full-mailbox").await;
     let original = incumbent(true);
     rig.seed(Some(&stored_scope()), std::slice::from_ref(&original), &[])
@@ -20,6 +20,15 @@ async fn full_mailbox_refuses_without_waiting_for_capacity_or_submitting() {
     });
     ingress.bind(1, Input::owner(&rig, stamp("changed"))).await;
     guarded(dispatch.reached.notified()).await;
+    let own_dispatch = Arc::new(TestPause::default());
+    let mut own = Ingress::new(&rig);
+    own.declare(TestTiming {
+        window: Some(EVENT_HANG_GUARD + LONG_WINDOW),
+        before_dispatch: Some(own_dispatch.clone()),
+        ..TestTiming::default()
+    });
+    own.bind(3, Input::owner(&rig, ordinary("incumbent"))).await;
+    guarded(own_dispatch.reached.notified()).await;
 
     let barrier = Arc::new(HeldRead::default());
     let release = barrier.arm();
@@ -71,6 +80,9 @@ async fn full_mailbox_refuses_without_waiting_for_capacity_or_submitting() {
     dispatch.release.notify_one();
     ingress.check(1, true, 0, Reply::Transient).await;
     assert!(control.written.try_recv().is_err());
+    // A scope that pays for itself gets its route also while the chat is that busy.
+    own_dispatch.release.notify_one();
+    own.check(3, true, 0, Reply::Ack).await;
     release.send(()).unwrap();
     control.check(2, true, 1, Reply::Ack).await;
     rig.records(&[original.clone(), original.locked_copy().unwrap()])

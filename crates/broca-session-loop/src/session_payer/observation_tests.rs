@@ -425,7 +425,16 @@ async fn no_comparable_payer_leaves_unlocked_sessions_and_setup_untouched() {
             if let Some(binding) = initial.as_ref() {
                 put_binding(&mut session, binding).await;
             }
+            // A chat that no parent ever paid for has nothing to lose by an ordinary stamp.
+            let no_parent = initial.as_ref().is_none_or(|b| !b.billed_to_parent());
             for (kind, status) in incomparable(5) {
+                let status = match &kind {
+                    PayerObservationKind::Live {
+                        payer: ObservedPayer::Ordinary(_),
+                        ..
+                    } if no_parent => NothingToCompare,
+                    _ => status,
+                };
                 check(
                     &mut session,
                     &presented(frozen.clone()),

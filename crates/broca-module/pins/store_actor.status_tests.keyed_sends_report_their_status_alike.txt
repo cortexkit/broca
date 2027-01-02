@@ -17,6 +17,9 @@
                     String("immediately"),
                 ],
             },
+            "session_capabilities": Object {
+                "mid_run_apply": Bool(true),
+            },
             "tool_names": Array [
                 String("read"),
             ],
@@ -50,6 +53,9 @@ Object {
                 String("on_next_view"),
                 String("immediately"),
             ],
+        },
+        "session_capabilities": Object {
+            "mid_run_apply": Bool(true),
         },
         "tool_names": Array [
             String("read"),

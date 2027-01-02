@@ -961,19 +961,24 @@ impl<B: SessionBackend> Session<B> {
         place: crate::log::FramePlace,
         stream: crate::frame::FrameStream,
     ) -> Result<Record, SessionError> {
+        let range = place.at..place.at + u64::from(place.len);
+        let bytes = self.backend.read_log(&self.addr, &self.log, range).await?;
+        self.record_of_frame(&bytes, seq, place, stream)
+    }
+
+    /// The record of `stream` at `seq`, whose frame in the open log, at `place`, is `bytes`.
+    fn record_of_frame(
+        &self,
+        bytes: &[u8],
+        seq: u64,
+        place: crate::log::FramePlace,
+        stream: crate::frame::FrameStream,
+    ) -> Result<Record, SessionError> {
         idindex::count_open_record_read();
-        let bytes = self
-            .backend
-            .read_log(
-                &self.addr,
-                &self.log,
-                place.at..place.at + u64::from(place.len),
-            )
-            .await?;
         let key = self.key.frame_key();
         let bind = super::log_bind(&self.head.session_id, &self.log);
         let (header, body) =
-            match crate::frame::open(&bytes, |id| (id == key.id()).then_some(&key), &bind) {
+            match crate::frame::open(bytes, |id| (id == key.id()).then_some(&key), &bind) {
                 Ok(crate::frame::FrameRead::Frame { header, body, .. }) => (header, body),
                 Ok(crate::frame::FrameRead::Incomplete) => {
                     return Err(SessionError::Fold(format!(
@@ -1002,9 +1007,6 @@ impl<B: SessionBackend> Session<B> {
         })
     }
 
-    /// The window message at `ordinal` with all its content. A message whose content was
-    /// released from memory is read back from its transcript records in the open log, one ranged
-    /// read each, and checked against what the window keeps of it.
     /// The open window's entries from `from` on, at most `limit` of them ([`window_entries`]),
     /// with each message whose content was released read back from the open log first.
     pub async fn window_entries_whole(
@@ -1016,18 +1018,18 @@ impl<B: SessionBackend> Session<B> {
         // The entries look at `limit` ordinals from `start`, and at the tool message after the
         // last of them.
         let end = start.saturating_add(limit as u64);
-        let mut whole = std::collections::HashMap::new();
-        for ordinal in self.conversation.released_ordinals() {
-            if (start..=end).contains(&ordinal) {
-                whole.insert(ordinal, Box::pin(self.window_message_whole(ordinal)).await?);
-            }
-        }
+        let mut released = self.conversation.released_ordinals();
+        released.retain(|ordinal| (start..=end).contains(ordinal));
+        let whole = Box::pin(self.window_messages_whole(&released)).await?;
         window_entries_with(&self.conversation, from, limit, |ordinal| {
             whole.get(&ordinal).cloned()
         })
         .map_err(not_held)
     }
 
+    /// The window message at `ordinal` with all its content. A message whose content was
+    /// released from memory is read back from its transcript records in the open log, and checked
+    /// against what the window keeps of it.
     pub async fn window_message_whole(
         &self,
         ordinal: u64,
@@ -1039,26 +1041,106 @@ impl<B: SessionBackend> Session<B> {
         if let Some(held) = message.held() {
             return Ok(std::sync::Arc::clone(held));
         }
-        let mut records = Vec::with_capacity(message.sources().len());
-        for &seq in message.sources() {
-            let place = self.open_ids.transcript_place(seq).ok_or_else(|| {
-                SessionError::Fold(format!(
-                    "window message {ordinal} was released, and its record {seq} isn't in the \
-                     open log"
-                ))
-            })?;
-            let record =
-                Box::pin(self.open_record(seq, place, crate::frame::FrameStream::Transcript))
-                    .await?;
-            records.push(record);
+        let mut whole = Box::pin(self.window_messages_whole(&[ordinal])).await?;
+        Ok(whole.remove(&ordinal).expect("the message was asked for"))
+    }
+
+    /// The window messages at `ordinals`, ascending, with all their content, by ordinal. Those
+    /// whose content was released are read back together: records that lie near each other in the
+    /// open log with one read, and each record once, though both messages of a tool turn come
+    /// from it.
+    pub async fn window_messages_whole(
+        &self,
+        ordinals: &[u64],
+    ) -> Result<std::collections::HashMap<u64, std::sync::Arc<broca_protocol::Message>>, SessionError>
+    {
+        let message_at = |ordinal: u64| {
+            self.conversation
+                .window_message(ordinal)
+                .ok_or_else(|| SessionError::Fold(format!("no message {ordinal} is in the window")))
+        };
+        let mut places = std::collections::BTreeMap::new();
+        for &ordinal in ordinals {
+            let message = message_at(ordinal)?;
+            if message.held().is_some() {
+                continue;
+            }
+            for &seq in message.sources() {
+                let place = self.open_ids.transcript_place(seq).ok_or_else(|| {
+                    SessionError::Fold(format!(
+                        "window message {ordinal} was released, and its record {seq} isn't in the \
+                         open log"
+                    ))
+                })?;
+                places.insert(place.at, (seq, place));
+            }
         }
-        self.conversation
-            .read_back(ordinal, &records)
-            .map_err(|error| {
-                SessionError::Fold(format!(
-                    "window message {ordinal} didn't read back from its records: {error:?}"
-                ))
-            })
+        let records = self.open_records_at(places.into_values()).await?;
+        let mut whole = std::collections::HashMap::with_capacity(ordinals.len());
+        let mut left = ordinals;
+        while let Some(&first) = left.first() {
+            let sources = message_at(first)?.sources();
+            let together = left
+                .iter()
+                .zip(first..)
+                .take_while(|&(&ordinal, at)| {
+                    ordinal == at
+                        && message_at(at).is_ok_and(|message| message.sources() == sources)
+                })
+                .count();
+            let of_sources: Vec<&Record> =
+                sources.iter().filter_map(|seq| records.get(seq)).collect();
+            let read = self
+                .conversation
+                .read_back_together(first, together, &of_sources)
+                .map_err(|error| {
+                    SessionError::Fold(format!(
+                        "window message {first} didn't read back from its records: {error:?}"
+                    ))
+                })?;
+            whole.extend((first..).zip(read));
+            left = &left[together..];
+        }
+        Ok(whole)
+    }
+
+    /// The transcript records at `places` of the open log, ascending, by sequence number.
+    async fn open_records_at(
+        &self,
+        places: impl Iterator<Item = (u64, crate::log::FramePlace)>,
+    ) -> Result<std::collections::HashMap<u64, Record>, SessionError> {
+        /// Bytes between two records worth reading over to save another read.
+        const GAP: u64 = 64 << 10;
+        /// How much one read holds at most, unless a single record is longer.
+        const READ: u64 = 4 << 20;
+        let mut reads: Vec<Vec<(u64, crate::log::FramePlace)>> = Vec::new();
+        for (seq, place) in places {
+            let end = place.at + u64::from(place.len);
+            let joins = reads.last().is_some_and(|read| {
+                let (_, last) = read.last().expect("a read has a record");
+                place.at <= last.at + u64::from(last.len) + GAP && end - read[0].1.at <= READ
+            });
+            match reads.last_mut() {
+                Some(read) if joins => read.push((seq, place)),
+                _ => reads.push(vec![(seq, place)]),
+            }
+        }
+        let mut records = std::collections::HashMap::new();
+        for read in reads {
+            let (from, last) = (read[0].1.at, read[read.len() - 1].1);
+            let range = from..last.at + u64::from(last.len);
+            let bytes = self.backend.read_log(&self.addr, &self.log, range).await?;
+            for (seq, place) in read {
+                let at = (place.at - from) as usize;
+                // A log that ends early gives fewer bytes, which the frame's own check names.
+                let frame = bytes.get(at..).unwrap_or_default();
+                let frame = &frame[..frame.len().min(place.len as usize)];
+                let record =
+                    self.record_of_frame(frame, seq, place, crate::frame::FrameStream::Transcript)?;
+                records.insert(seq, record);
+            }
+        }
+        Ok(records)
     }
 
     /// The sealed ledger records that name `id` as a `kind`, through the sealed id index.

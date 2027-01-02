@@ -197,6 +197,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         ResponsesReasoningRemovals { .. } => "RunRequest::ResponsesReasoningRemovals",
         CutRecords { .. } => "RunRequest::CutRecords",
         NewestAnsweredStep { .. } => "RunRequest::NewestAnsweredStep",
+        KeySearchRows { .. } => "RunRequest::KeySearchRows",
         ApplyMayEraseNotes { .. } => "RunRequest::ApplyMayEraseNotes",
         RunHasAttempt { .. } => "RunRequest::RunHasAttempt",
         SigningConfig { .. } => "RunRequest::SigningConfig",
@@ -221,8 +222,11 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         Enrollment { .. } => "RunRequest::Enrollment",
         PutEnrollment { .. } => "RunRequest::PutEnrollment",
         WindowMessageWhole { .. } => "RunRequest::WindowMessageWhole",
+        WindowMessagesWhole { .. } => "RunRequest::WindowMessagesWhole",
         Release { .. } => "RunRequest::Release",
         Seal { .. } => "RunRequest::Seal",
+        ModelSending { .. } => "RunRequest::ModelSending",
+        ModelBudget { .. } => "RunRequest::ModelBudget",
     }
 }
 

@@ -173,7 +173,7 @@ fn selection_saves_pending_only_at_a_new_epoch_and_live_restores_usability() {
             FolderHistory::Unknown,
             false,
         );
-        assert!(matches!(pending.decision, FolderDecision::ParentPending));
+        assert_check(&pending, &path);
         assert_saved(&pending, &current, false);
 
         assert_wait_without_save(&select_folder(
@@ -206,7 +206,7 @@ fn selection_saves_pending_only_at_a_new_epoch_and_live_restores_usability() {
             FolderHistory::HadFolder,
             false,
         );
-        assert!(matches!(pending.decision, FolderDecision::ParentPending));
+        assert_check(&pending, &path);
         assert!(pending.save.is_none());
 
         let live = select_folder(

@@ -220,6 +220,67 @@ fn scope_cases(stored: Option<BillingBinding>) -> Vec<Case> {
     cases
 }
 
+/// The same binds of a chat that no parent ever paid for, with a stamp that names no such parent:
+/// an older epoch, another scope, and another agent. What a send may do there isn't a question of
+/// its payer.
+fn ordinary_scope_cases(stored: Option<BillingBinding>) -> Vec<Case> {
+    let ordinary = || payer(false, Some("a"), Some("p"));
+    let mut cases = vec![
+        Case {
+            shown: presented(scope(4)),
+            queried: scope(4),
+            ..case(
+                "ordinary, regressed epoch",
+                live(4, ordinary()),
+                Immediate(NothingToCompare),
+            )
+        },
+        Case {
+            shown: BindScope {
+                kind: ScopeKind::Other,
+                ..presented(scope(5))
+            },
+            ..case(
+                "ordinary, wrong kind",
+                live(5, ordinary()),
+                Immediate(Refused),
+            )
+        },
+    ];
+    type ScopeChange = (&'static str, fn(&mut SessionScope), PayerObservationStatus);
+    let changes: [ScopeChange; 4] = [
+        (
+            "ordinary, wrong reference",
+            |s| s.scope_ref = "foreign-ref".into(),
+            NothingToCompare,
+        ),
+        (
+            "ordinary, different agent",
+            |s| s.agent_id = Some("other-agent".into()),
+            NothingToCompare,
+        ),
+        (
+            "ordinary, flow",
+            |s| s.flow_id = Some("flow".into()),
+            Refused,
+        ),
+        ("ordinary, run", |s| s.run_id = Some("run".into()), Refused),
+    ];
+    for (name, change, status) in changes {
+        let mut foreign = scope(5);
+        change(&mut foreign);
+        cases.push(Case {
+            shown: presented(foreign.clone()),
+            queried: foreign,
+            ..case(name, live(5, ordinary()), Immediate(status))
+        });
+    }
+    for row in &mut cases {
+        row.initial.clone_from(&stored);
+    }
+    cases
+}
+
 fn copy_kind(kind: &PayerObservationKind) -> PayerObservationKind {
     use ObservedPayer::{Linked, Ordinary};
     use OrdinaryPayer::{BlankId, Comparable};
@@ -387,6 +448,11 @@ async fn shared_payer_policy_table_matches_the_open_writer_and_closed_projection
         let mut cases = planned_cases();
         cases.extend(scope_cases(Some(linked.clone())));
         cases.extend(scope_cases(Some(locked.clone())));
+        cases.extend(ordinary_scope_cases(None));
+        cases.extend(ordinary_scope_cases(Some(binding(
+            &payer(false, Some("a"), Some("p")),
+            0,
+        ))));
         for stored in [
             None,
             Some(binding(&payer(false, None, None), 0)),
@@ -394,8 +460,20 @@ async fn shared_payer_policy_table_matches_the_open_writer_and_closed_projection
             Some(locked),
         ] {
             for (observed, issue) in incomparable(5) {
+                let linked = stored
+                    .as_ref()
+                    .is_some_and(BillingBinding::billed_to_parent);
+                let ordinary = matches!(
+                    observed,
+                    PayerObservationKind::Live {
+                        payer: ObservedPayer::Ordinary(_),
+                        ..
+                    }
+                );
                 let expected = if stored.as_ref().is_some_and(BillingBinding::changed) {
                     Planned(Locked, None)
+                } else if ordinary && !linked {
+                    Immediate(NothingToCompare)
                 } else {
                     Immediate(issue)
                 };

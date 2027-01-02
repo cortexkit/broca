@@ -748,6 +748,17 @@ pub const TOOL_PLANE_UNAVAILABLE_MESSAGE: &str = "tool plane unavailable";
 pub const TOOL_PLANE_UNAVAILABLE_RETRY: &str =
     "the module is restarting or unavailable; retry the call in a minute";
 
+/// The guidance instead of [`TOOL_PLANE_UNAVAILABLE_RETRY`] when the refusal says that the module
+/// won't be back by itself. To the model a minute's wait would look like the way to go.
+pub const TOOL_PLANE_NOT_EXPECTED_BACK_RETRY: &str =
+    "the module won't be back by itself; go on without this tool and say what you couldn't do";
+
+/// Whether a refusal's `detail`, JSON where the module gave one, says that waiting won't help.
+fn not_expected_back(detail: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(detail)
+        .is_ok_and(|detail| detail["expected_back"] == false)
+}
+
 /// The most bytes the runner contract allows in a module-outage error's `detail`.
 pub const MODULE_UNAVAILABLE_DETAIL_MAX_BYTES: usize = error_output::DETAIL_MAX;
 
@@ -840,14 +851,20 @@ impl ToolOutput {
     ) -> Self {
         let module = Some(module.into()).filter(|module| error_output::is_valid_module(module));
         let code = Some(code.into()).filter(|code| error_output::is_valid_code(code));
-        let detail = bound_module_unavailable_detail(&detail.into());
+        let detail = detail.into();
+        let retry = if not_expected_back(&detail) {
+            TOOL_PLANE_NOT_EXPECTED_BACK_RETRY
+        } else {
+            TOOL_PLANE_UNAVAILABLE_RETRY
+        };
+        let detail = bound_module_unavailable_detail(&detail);
         let output = ToolOutput::Error {
             message: TOOL_PLANE_UNAVAILABLE_MESSAGE.to_owned(),
             module,
             code,
             detail: (!detail.is_empty()).then_some(detail),
             nothing_sent: Some(true),
-            retry: Some(TOOL_PLANE_UNAVAILABLE_RETRY.to_owned()),
+            retry: Some(retry.to_owned()),
         };
         debug_assert!(
             output
@@ -1416,13 +1433,41 @@ mod tests {
         );
     }
 
-    /// The runner contract caps `retry` at one line of 256 bytes; the constant the plane
+    /// A module that won't be back by itself isn't called again in a minute.
+    #[test]
+    fn a_module_not_expected_back_is_not_worth_a_retry() {
+        let retry = |detail: serde_json::Value| {
+            let output = super::ToolOutput::module_unavailable(
+                "plexus",
+                "store_damaged",
+                detail.to_string(),
+            );
+            let super::ToolOutput::Error { retry, .. } = output else {
+                unreachable!()
+            };
+            retry.unwrap()
+        };
+        let back = serde_json::json!({"expected_back": true, "reason": "updating"});
+        let gone = serde_json::json!({"expected_back": false, "retryable": false});
+        assert_eq!(retry(back), super::TOOL_PLANE_UNAVAILABLE_RETRY);
+        assert_eq!(retry(gone), super::TOOL_PLANE_NOT_EXPECTED_BACK_RETRY);
+    }
+
+    /// The runner contract caps `retry` at one line of 256 bytes; the constants the plane
     /// sends must stay inside it.
     #[test]
     fn module_unavailable_retry_is_one_short_line() {
-        use super::{MODULE_UNAVAILABLE_RETRY_MAX_BYTES, TOOL_PLANE_UNAVAILABLE_RETRY};
-        assert!(TOOL_PLANE_UNAVAILABLE_RETRY.len() <= MODULE_UNAVAILABLE_RETRY_MAX_BYTES);
-        assert!(!TOOL_PLANE_UNAVAILABLE_RETRY.contains(['\n', '\r']));
+        use super::{
+            MODULE_UNAVAILABLE_RETRY_MAX_BYTES, TOOL_PLANE_NOT_EXPECTED_BACK_RETRY,
+            TOOL_PLANE_UNAVAILABLE_RETRY,
+        };
+        for line in [
+            TOOL_PLANE_UNAVAILABLE_RETRY,
+            TOOL_PLANE_NOT_EXPECTED_BACK_RETRY,
+        ] {
+            assert!(line.len() <= MODULE_UNAVAILABLE_RETRY_MAX_BYTES);
+            assert!(!line.contains(['\n', '\r']));
+        }
         let super::ToolOutput::Error {
             retry,
             nothing_sent,

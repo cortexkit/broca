@@ -50,7 +50,7 @@ cortexkit-claustrum-client.workspace = true
 [dev-dependencies]
 # Its test clock lets a test pretend that the computer slept.
 broca-core = { path = "../broca-core", features = ["test-clock"] }
-broca-module = { path = "../broca-module" }
+broca-module = { path = "../broca-module", features = ["test-clock"] }
 broca-session-loop = { path = "../broca-session-loop" }
 broca-session-store = { path = "../broca-session-store" }
 # The image-resolve fixture test pins the issuer's mint limit it relies on.

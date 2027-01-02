@@ -268,6 +268,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             head: &self.head,
             key: &self.key,
             log: &self.position.log,
+            end: None,
             kept: Some(&self.kept),
         }
     }

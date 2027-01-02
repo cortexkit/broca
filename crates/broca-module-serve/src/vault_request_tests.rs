@@ -286,6 +286,7 @@ struct ExpiryScript {
     /// Script a JWT and, optionally, a different vault account after rotation.
     chatgpt_jwt: bool,
     refreshed_account_id: Option<&'static str>,
+    omit_refreshed_account: bool,
     refreshed_jwt_other_account: bool,
     /// A credential id the stand-in answers `not_found` for, as the vault does for a credential
     /// this principal holds no grant for. Every other credential is served.
@@ -525,7 +526,9 @@ async fn serve_capturing_vault(
                     } else {
                         stand_in_token(version)
                     };
-                    let account_id = if version > 1 {
+                    let account_id = if version > 1 && expiry.omit_refreshed_account {
+                        None
+                    } else if version > 1 {
                         expiry.refreshed_account_id.or(expiry.account_id)
                     } else {
                         expiry.account_id
@@ -1487,7 +1490,7 @@ async fn a_resume_reads_its_frozen_selection_verbatim_or_as_a_broca_key() {
     let resume = |frozen: &'static str, method: Option<&'static str>| {
         let executor = &executor;
         async move {
-            executor.decide_auth_with_account("anthropic", Some(frozen), method, None, false, None, None, &AccountChoice::NotApplicable, None, false, false)
+            executor.decide_auth_with_account("anthropic", Some(frozen), method, None, false, None, None, &AccountChoice::NotApplicable, None, None, false, false)
                 .await
         }
     };
@@ -2132,6 +2135,7 @@ fn the_run_end_report_names_only_a_rejection_nothing_has_reported() {
     }
     let in_run = |served: u64, reported: Option<u64>, unreported: Option<UnreportedRejection>| {
         InRunRefresh {
+            granted_account: None,
             refresher: broca_provider::credential_refresh::SharedSecretRefresher(Arc::new(
                 NeverRefreshes,
             )),
@@ -2227,7 +2231,7 @@ async fn routed_chatgpt_reads_the_second_credential_and_freezes_the_decision() {
     }).await;
     let executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
-    let resolved = executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false, false).await.unwrap();
+    let resolved = executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, None, false, false).await.unwrap();
     let selection = resolved.selection.unwrap();
     assert_eq!(selection.credential_id, "chatgpt:openai:second");
     assert_eq!(selection.account_ref.as_deref(), Some("chatgpt-b"));
@@ -2251,7 +2255,7 @@ async fn routed_chatgpt_refuses_a_different_vault_account_identity() {
     }).await;
     let executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
-    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false, false).await {
+    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, None, false, false).await {
         Err(RunError::Config(message)) => assert!(message.starts_with("account_identity_mismatch:"), "{message}"),
         _ => panic!("a token for another account must refuse admission"),
     }
@@ -2268,7 +2272,7 @@ async fn account_mismatch_does_not_populate_lkg() {
     let mut executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
     let credential_id = "chatgpt:openai:second";
-    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false, false).await {
+    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, None, false, false).await {
         Err(RunError::Config(message)) => assert!(message.starts_with("account_identity_mismatch:"), "{message}"),
         _ => panic!("a token for another account must refuse admission"),
     }
@@ -2288,7 +2292,7 @@ async fn account_mismatch_does_not_populate_lkg() {
     Arc::get_mut(executor.vault.as_mut().unwrap()).unwrap().client = outage_vault.client;
 
     assert!(matches!(executor.decide_auth_with_account("openai", None, None, None, true,
-        Some(AuthMethod::Chatgpt), None, &choice, None, false, false).await,
+        Some(AuthMethod::Chatgpt), None, &choice, None, None, false, false).await,
         Err(RunError::Transient(message)) if message.contains("target_unavailable")),
         "a routed admission must not serve the mismatched token during an outage");
     assert!(matches!(executor.decide_auth("openai", None, true,

@@ -29,6 +29,7 @@ fn run(admission_id: Option<&str>) -> (Vec<BillingRecord>, Vec<AttemptEvidence>)
     let moved = BillingEvent::AuthRefrozen {
         ts_ms: Some(150),
         auth_selection: selection("second", admission_id),
+        replacement_admission_id: None,
     };
     let warmed = BillingEvent::Warmed {
         source_payer: None,
@@ -156,6 +157,55 @@ fn an_attempt_exported_at_its_steps_end_names_the_admission_as_at_the_runs_end()
     let settled = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "instance-a");
     assert_eq!(exported, settled.attempts);
     assert_eq!(exported.len(), 3);
+}
+
+#[test]
+fn replacing_the_admission_moves_only_later_bills_to_the_new_hold() {
+    let (mut records, attempts) = run(None);
+    let BillingEvent::AuthRefrozen {
+        auth_selection,
+        replacement_admission_id,
+        ..
+    } = &mut records[2].event
+    else {
+        unreachable!()
+    };
+    *auth_selection = selection("second", Some(SECOND));
+    *replacement_admission_id = Some(SECOND.into());
+
+    let mut live = StepAttemptBilling::new(&records[0], "instance-a").unwrap();
+    live.attempt(attempts[0].clone());
+    live.attempt(attempts[1].clone());
+    let mut published = live.apply(&records[1], true);
+    assert!(live.apply(&records[2], true).is_empty());
+    live.attempt(attempts[2].clone());
+    published.extend(live.apply(&records[3], true));
+
+    let run_id = RunId("run".into());
+    let settled = compute_attempt_facts(&records, &run_id, &attempts, "instance-a");
+    assert_eq!(published, settled.attempts);
+    let attempt_ids: Vec<_> = published
+        .iter()
+        .map(|fact| fact.admission_id.as_deref())
+        .collect();
+    assert_eq!(attempt_ids, [None, None, Some(SECOND)]);
+    for segments in [
+        settled.segments,
+        compute_segments_for_run(&records, &run_id, "instance-a"),
+    ] {
+        let segment_ids: Vec<_> = segments
+            .iter()
+            .filter(|fact| !fact.warm)
+            .map(|fact| fact.admission_id.as_deref())
+            .collect();
+        assert_eq!(segment_ids, [None, Some(SECOND)]);
+        let warm_ids: Vec<_> = segments
+            .iter()
+            .filter(|fact| fact.warm)
+            .map(|fact| fact.admission_id.as_deref())
+            .collect();
+        assert_eq!(warm_ids, [Some(SECOND)]);
+    }
 }
 
 #[test]

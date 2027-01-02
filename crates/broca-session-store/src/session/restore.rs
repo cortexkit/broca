@@ -43,8 +43,8 @@ use std::{
 
 use broca_records::floor::{
     BILLING_BINDING_FEATURE, KEY_SEARCH_FEATURE, KNOWN_FEATURES, MODEL_CHANGE_FEATURE,
-    PREPAID_REFUSAL_FEATURE, ROUTING_ADMISSION_FEATURE, SPEND_RESUME_FEATURE,
-    STEP_SPEND_QUESTION_FEATURE,
+    PREPAID_REFUSAL_FEATURE, ROUTING_ADMISSION_FEATURE, SPENDING_UNSETTLED_FEATURE,
+    SPEND_RESUME_FEATURE, STEP_SPEND_QUESTION_FEATURE,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -52,8 +52,9 @@ use super::{
     chain_base, log_bind, media,
     store_features::{
         record_has_key_search, record_has_routing_admission, record_has_step_spend_question,
-        record_needs_prepaid_refusal, state_has_key_search, state_has_model_change,
-        state_has_step_spend_question, state_needs_prepaid_refusal,
+        record_is_spending_unsettled, record_needs_prepaid_refusal, state_has_key_search,
+        state_has_model_change, state_has_spending_unsettled, state_has_step_spend_question,
+        state_needs_prepaid_refusal,
     },
     Position, Session, SessionError,
 };
@@ -656,11 +657,12 @@ impl Complete {
 
 /// The formats that a backup can lack in a head although the log beside it has their records: it
 /// may have copied the head first.
-pub const RECORDED_FORMATS: [&str; 5] = [
+pub const RECORDED_FORMATS: [&str; 6] = [
     KEY_SEARCH_FEATURE,
     MODEL_CHANGE_FEATURE,
     ROUTING_ADMISSION_FEATURE,
     SPEND_RESUME_FEATURE,
+    SPENDING_UNSETTLED_FEATURE,
     STEP_SPEND_QUESTION_FEATURE,
 ];
 
@@ -825,6 +827,9 @@ async fn check_version<B: SessionBackend>(
         .then_some(MODEL_CHANGE_FEATURE),
     );
     check_format(state_has_key_search(&checkpoint.operational).then_some(KEY_SEARCH_FEATURE));
+    check_format(
+        state_has_spending_unsettled(&checkpoint.operational).then_some(SPENDING_UNSETTLED_FEATURE),
+    );
     for root in [&head.transcript_dir, &head.ledger_dir] {
         let entries = pages
             .entries_from(root.as_ref(), 0)
@@ -845,6 +850,9 @@ async fn check_version<B: SessionBackend>(
                         return Err(unfenced_prepaid_refusal());
                     }
                     check_format(recorded_format(record));
+                    check_format(
+                        record_is_spending_unsettled(record).then_some(SPENDING_UNSETTLED_FEATURE),
+                    );
                     let named = named_by_sealed(record, head.start.is_some());
                     if let Some(what) = objects.first_lacking(named).await? {
                         return Err(lacks(what));
@@ -897,6 +905,7 @@ async fn check_version<B: SessionBackend>(
             return Err(unfenced_prepaid_refusal());
         }
         check_format(recorded_format(record));
+        check_format(record_is_spending_unsettled(record).then_some(SPENDING_UNSETTLED_FEATURE));
     }
     Ok(Complete {
         head,

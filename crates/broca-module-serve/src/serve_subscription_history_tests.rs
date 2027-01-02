@@ -265,6 +265,7 @@ async fn finish(copy: &ChatCopy, reason: PauseReason) {
             error: None,
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         }),
         Record::RunEnd(RunEnd {
@@ -299,7 +300,7 @@ impl Subscription {
             copy.bind.clone(),
             from,
             None,
-            false,
+            SubscribeMode::Both,
             Arc::new(runtime.clone()),
             cancel.clone(),
             CancellationToken::new(),
@@ -308,6 +309,7 @@ impl Subscription {
                 op: OP_SUBSCRIBE.into(),
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();

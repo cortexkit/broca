@@ -24,6 +24,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.model_release.is_some() {
             return;
         }
+        if crate::model_change::changes_model_in_a_run()
+            && self
+                .unfinished_run()
+                .is_some_and(|run| run.cancel.is_none())
+        {
+            return;
+        }
         let Some(asked) = self
             .session
             .operations()
@@ -37,13 +44,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Ok(Some(question)) = asked.validated_question(true) else {
             return;
         };
-        let admission_id = question.admission.params.admission_id;
         let executor = Arc::clone(&self.executor);
+        let session = self.key.clone();
+        let writer = crate::model_change::changes_model_in_a_run();
         self.model_release = Some(Release {
             asked: asked.clone(),
-            task: tokio::spawn(
-                async move { executor.release_model_admission(&admission_id).await },
-            ),
+            task: tokio::spawn(async move {
+                if writer {
+                    executor
+                        .release_unanswered_model_admission(&session, question)
+                        .await
+                } else {
+                    executor
+                        .release_model_admission(&question.admission.params.admission_id)
+                        .await
+                }
+            }),
         });
     }
 

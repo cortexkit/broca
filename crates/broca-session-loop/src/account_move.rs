@@ -27,6 +27,8 @@
 //! Sign-in failures reuse the offer checks and durable move. Without an offer they retain
 //! the auth pause; a typed in-memory outcome tells the run loop when that pause may ask again.
 
+use std::sync::Arc;
+
 use broca_core::account_limit_pause::FailedAccountLimitAttempt;
 use broca_protocol::error::{AccountContinueAnswer, ProviderError};
 use broca_session_store::record::{AuthRefrozen, ConfigRefrozen, Record};
@@ -35,7 +37,9 @@ use serde_json::Value;
 use crate::run::{Admission, LoopError, Seams};
 use crate::writer::Writer;
 
+mod key_search;
 pub mod paid;
+pub use key_search::KeyRoute;
 mod refusals;
 mod reset_wait;
 pub use refusals::{refused_in_step, Refusal, RefusalCause};
@@ -110,6 +114,24 @@ impl Wall<'_> {
         } else {
             selection.account_ref.as_deref()
         }
+    }
+
+    pub fn matched_replacement_account<'a>(
+        &self,
+        selection: &'a broca_records::record::AuthSelection,
+        offered: &str,
+        admission: &str,
+    ) -> Option<&'a str> {
+        // Routing reserves a new admission for the other key; the grant's reason is not the run's decision.
+        let prior = self.selection.account_decision.as_ref()?;
+        let next = selection.account_decision.as_ref()?;
+        if next.admission_id.as_deref() != Some(admission)
+            || next.admission_id == prior.admission_id
+            || !broca_records::admission_id::is_of_run(admission, self.run_id)
+        {
+            return None;
+        }
+        paid::matched_paid_key(self, selection, offered)
     }
 }
 
@@ -189,6 +211,65 @@ pub struct Sending<'a> {
 /// The executor's side of a move at a wall (see the module docs).
 #[async_trait::async_trait]
 pub trait AccountContinue<P>: Send + Sync {
+    fn is_metered_key(&self, _selection: &broca_records::record::AuthSelection) -> bool {
+        false
+    }
+
+    /// Ask without a card only when Routing has already declared it can find another key.
+    async fn routes_other_keys(&self, _selection: &broca_records::record::AuthSelection) -> bool {
+        false
+    }
+
+    async fn other_key_question(
+        &self,
+        _wall: &Wall<'_>,
+        _round: &crate::key_search::Round<'_>,
+        _limited: &[broca_session_store::record::KeySearchLimit],
+    ) -> Result<broca_session_store::record::RoutingAdmission, LoopError> {
+        Err(LoopError::Unsupported(
+            "routing does not support a search for another key",
+        ))
+    }
+
+    async fn ask_other_key(
+        &self,
+        _wall: &Wall<'_>,
+        _question: &broca_session_store::record::RoutingAdmission,
+    ) -> KeyRoute {
+        KeyRoute::Waiting
+    }
+
+    async fn prepare_other_key(
+        &self,
+        _wall: &Wall<'_>,
+        _grant: &broca_session_store::record::KeySearchGrant,
+    ) -> Answer<P> {
+        Answer::Ignored
+    }
+
+    async fn give_back_other_key(&self, _admission: &str) -> bool {
+        false
+    }
+
+    async fn report_other_key_started(&self, _admission: &str, _run_id: &str) -> bool {
+        false
+    }
+
+    async fn end_replaced_key(
+        &self,
+        _replaced: &broca_session_store::record::AuthReplaced,
+    ) -> bool {
+        false
+    }
+
+    fn model_changes(&self) -> Option<&dyn crate::model_change::Service<P>> {
+        None
+    }
+
+    fn model_budget(&self) -> Option<Arc<crate::spend_limit::RunBudget>> {
+        None
+    }
+
     /// Permit a paid continuation only when the writer's feature is enabled.
     fn paid_key_enabled(&self) -> bool {
         false
@@ -236,6 +317,11 @@ pub trait AccountContinue<P>: Send + Sync {
         None
     }
     fn spend_budget(&self) -> Option<&crate::spend_limit::RunBudget> {
+        None
+    }
+
+    /// The returning placement's budget becomes the actor's after approval is durable.
+    fn return_budget(&self) -> Option<std::sync::Arc<crate::spend_limit::RunBudget>> {
         None
     }
     fn payer_fence(&self) -> Option<&crate::payer_fence::PayerFence> {
@@ -702,7 +788,20 @@ pub(crate) async fn record_move<W: Writer, P, T>(
     admission: &Admission,
     moved: &Move<P>,
 ) -> Result<(), LoopError> {
+    record_move_replacing(writer, seams, admission, moved, None)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn record_move_replacing<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    moved: &Move<P>,
+    replaces: Option<Box<broca_session_store::record::AuthReplaced>>,
+) -> Result<bool, LoopError> {
     let now = (seams.now_ms)();
+    let replaced_admission = replaces.is_some();
     let ts_ms = Some(now);
     let mut records = Vec::with_capacity(2);
     if moved.render.is_some() || moved.context_limit.is_some() {
@@ -719,7 +818,7 @@ pub(crate) async fn record_move<W: Writer, P, T>(
         }));
     }
     records.push(Record::AuthRefrozen(AuthRefrozen {
-        replaces: None,
+        replaces,
         run_id: admission.run_id.clone(),
         ts_ms,
         auth_selection: serde_json::to_value(&moved.selection)
@@ -727,22 +826,52 @@ pub(crate) async fn record_move<W: Writer, P, T>(
     }));
     // Durable before anything is sent on the new account. On an error the move, and the
     // provider built for it, are dropped here.
-    let first_seq = writer.append(&records, true).await?;
+    let count = records.len() as u64;
+    let first_seq = if replaced_admission {
+        let mut first_seq = 0;
+        let appended = writer
+            .append_with(
+                &mut |_, operations, seq| {
+                    if operations
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.cancel.is_none())
+                    {
+                        first_seq = seq;
+                        std::mem::take(&mut records)
+                    } else {
+                        Vec::new()
+                    }
+                },
+                true,
+            )
+            .await?;
+        if appended.is_empty() {
+            return Ok(false);
+        }
+        first_seq
+    } else {
+        writer.append(&records, true).await?
+    };
     // Routing hears of the move, after the refused attempt's report and before any attempt on
     // the new account: the account refreeze names it.
     if let Some(reports) = &seams.account_reports {
-        let seq = first_seq + records.len() as u64 - 1;
-        reports.account_moved(
-            &format!("{}:{seq}", writer.account_report_prefix()),
-            seq,
-            &moved.selection,
-        );
+        let seq = first_seq + count - 1;
+        if replaced_admission {
+            reports.admission_replaced(&moved.selection);
+        } else {
+            reports.account_moved(
+                &format!("{}:{seq}", writer.account_report_prefix()),
+                seq,
+                &moved.selection,
+            );
+        }
     }
     seams
         .account_continue
         .expect("prepared move")
         .adopted(&moved.selection);
-    Ok(())
+    Ok(true)
 }
 
 /// The decision routing knows a run by when broca asks it to continue the run elsewhere

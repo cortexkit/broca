@@ -504,6 +504,7 @@ impl<B: SessionBackend> Session<B> {
             head: &head,
             key: &key,
             log: &open.change,
+            end: None,
             kept: None,
         };
         let mut origins = super::selected_turn::QueueOrigins::default();

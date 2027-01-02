@@ -64,6 +64,8 @@ async fn observe_recovery(subject: &BrocaSubject, rig: &Live, session: &str) -> 
         describe_calls: Default::default(),
         logs_dir: live.logs_dir.clone(),
         _private_live: Some(live),
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        folder_route: None,
     }
 }
 

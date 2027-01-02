@@ -520,6 +520,7 @@ fn the_admitted_target_follows_the_choice_that_asked_routing() {
         credential_id: "cred".into(),
         method: AuthMethod::ApiKey,
         decision: decision(),
+        admission_valid_until_ms: None,
         view_digest: "digest".into(),
         service_tier_chosen: None,
         budget_hold: None,

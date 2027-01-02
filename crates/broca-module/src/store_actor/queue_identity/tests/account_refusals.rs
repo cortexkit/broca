@@ -325,7 +325,7 @@ async fn account_refusal_final_typed_answers_retract_once_after_reopen() {
         (
             RunError::RoutingUnavailable(RoutingUnavailable::invalid_pick()),
             "transient",
-            "routing_unavailable",
+            "account_selection_refused",
         ),
     ] {
         let mismatch = matches!(&error, RunError::AccountSelectionRefused(error) if error.spending_placement_changed());

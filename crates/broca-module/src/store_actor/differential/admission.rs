@@ -17,6 +17,15 @@ async fn send(
     run: &str,
     manifest: &Arc<broca_records::record::PlanManifest>,
 ) -> SendOutcome {
+    send_with_key(module, run, SendKey::RunId, Some(manifest)).await
+}
+
+async fn send_with_key(
+    module: &Module,
+    run: &str,
+    key: SendKey,
+    manifest: Option<&Arc<broca_records::record::PlanManifest>>,
+) -> SendOutcome {
     let mut request = request("hello");
     request.tools = None;
     module
@@ -32,21 +41,105 @@ async fn send(
                 conversation_key: None,
                 title: None,
                 run_id: Some(RunId(run.into())),
-                request: Box::new(module.caller.shape(run, &SendKey::RunId, request)),
+                request: Box::new(module.caller.shape(run, &key, request)),
                 kind: RunKind::FreshOrResume,
-                key: SendKey::RunId,
+                key,
                 skip_materialization: false,
                 delivery: broca_protocol::Delivery::Queue,
-                plan: Some(Box::new(SendPlan {
-                    identity: manifest.plan_identity.clone(),
-                    manifest: Some(Arc::clone(manifest)),
-                    model_check: None,
-                })),
+                plan: manifest.map(|manifest| {
+                    Box::new(SendPlan {
+                        identity: manifest.plan_identity.clone(),
+                        manifest: Some(Arc::clone(manifest)),
+                        model_check: None,
+                    })
+                }),
                 order: None,
             },
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn send_status_matches_the_whole_repeat_reply_for_open_waiting_and_closed_sends() {
+    use broca_wire::SendReplyWire;
+    use serde_json::{to_value, Value};
+
+    async fn repeated(
+        module: &Module,
+        id: &str,
+        manifest: Option<&Arc<broca_records::record::PlanManifest>>,
+    ) -> Value {
+        let run = RunId(id.into());
+        let outcome = send_with_key(module, id, SendKey::SendId(id.into()), manifest).await;
+        to_value(
+            crate::serve::send_status_reply(outcome, &run, || {
+                Ok(module
+                    .registry
+                    .admission_baseline(&module.key, &run, Some(id)))
+            })
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn status(module: &Module, id: &str) -> SendReplyWire {
+        module
+            .registry
+            .send_status(&module.key, id, None)
+            .await
+            .unwrap()
+    }
+
+    let plan = Arc::new(super::refresh::first_plan());
+    let mut replies = Vec::new();
+    for (name, manifest) in [("planned", Some(&plan)), ("planless", None)] {
+        let (module, gate) = both_with_cipher(
+            vec![text_step("a1", "first"), text_step("a2", "second")],
+            true,
+            Cipher::None,
+        )
+        .await;
+        module.registry.set_cache_declarer(Arc::new(DeclaredCache));
+        assert!(matches!(
+            send_with_key(&module, "first", SendKey::SendId("first".into()), manifest).await,
+            SendOutcome::Active { .. }
+        ));
+        let active = to_value(status(&module, "first").await).unwrap();
+        assert_eq!(active["state"], "active");
+        let repeat = repeated(&module, "first", manifest).await;
+        eprintln!("admitting status {name}: {active}");
+        replies.push((name, active, repeat));
+
+        assert!(matches!(
+            send_with_key(&module, "waiting", SendKey::SendId("waiting".into()), None).await,
+            SendOutcome::Pending { .. }
+        ));
+        let waiting = to_value(status(&module, "waiting").await).unwrap();
+        assert_eq!(waiting["state"], "pending");
+        assert_eq!(waiting, repeated(&module, "waiting", None).await);
+
+        let gate = gate.unwrap();
+        gate.notify_one();
+        broca_test_support::wait_until("the queued run starts", || async {
+            let reply = to_value(status(&module, "waiting").await).unwrap();
+            (reply["state"] == "active")
+                .then_some(())
+                .ok_or_else(|| reply.to_string())
+        })
+        .await;
+        gate.notify_one();
+        module.closed().await;
+
+        let closed = to_value(status(&module, "first").await).unwrap();
+        assert_eq!(closed["state"], "finished");
+        assert!(module.registry.slot_state(&module.key).is_none());
+        replies.push((name, closed, repeated(&module, "first", manifest).await));
+    }
+    for (name, read, replay) in replies {
+        assert_eq!(replay["baseline"]["cache"]["warm"], "supported");
+        assert_eq!(read, replay, "{name} {} receipt", read["state"]);
+    }
 }
 
 #[tokio::test]

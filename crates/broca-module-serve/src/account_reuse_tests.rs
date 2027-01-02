@@ -16,9 +16,15 @@ const AFFINITY: &str = "fixture-account-affinity";
 enum RoutingAnswer {
     Choose,
     Fixture(&'static str),
+    Grant {
+        foreign_admission: bool,
+        foreign_decision: bool,
+        end: u64,
+    },
     Silent,
     Unreachable,
     Malformed,
+    AuthRequired,
     Refuse,
 }
 
@@ -36,6 +42,17 @@ impl ReuseRouter {
 
 #[async_trait::async_trait]
 impl RoutingTransport for ReuseRouter {
+    async fn capability(
+        &self,
+        name: &str,
+    ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
+        use broca_module_serve::routing_capabilities::CapabilitySupport;
+        match name {
+            "account_continue" | "account_continue_resume" => CapabilitySupport::Declared,
+            _ => CapabilitySupport::NotDeclared,
+        }
+    }
+
     async fn request(&self, body: Vec<u8>) -> RoutingReply {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let admission = request["method"] == "route.account_for";
@@ -45,6 +62,29 @@ impl RoutingTransport for ReuseRouter {
         }
         let answer = *self.answer.lock().unwrap();
         match answer {
+            RoutingAnswer::Grant {
+                foreign_admission,
+                foreign_decision,
+                end,
+            } => {
+                let admission = if foreign_admission {
+                    json!("some-other-run")
+                } else {
+                    request["params"]["admission_id"].clone()
+                };
+                let decision = if foreign_decision {
+                    json!("some-other-decision")
+                } else {
+                    request["params"]["decision_id"].clone()
+                };
+                Ok(Ok(serde_json::to_vec(&json!({"result": {
+                    "admission": {"id": admission, "state": "reserved"},
+                    "reason": {"decision_id": decision},
+                    "pin": {"admission_valid_until_ms": end},
+                    "account": {"account_id": PREVIOUS_ACCOUNT, "credential_id": PREVIOUS},
+                }}))
+                .unwrap()))
+            }
             RoutingAnswer::Fixture(bytes) => {
                 let mut reply: Value = serde_json::from_str(bytes).unwrap();
                 reply["result"]["admission"]["id"] = request["params"]["admission_id"].clone();
@@ -78,6 +118,7 @@ impl RoutingTransport for ReuseRouter {
             }
             RoutingAnswer::Unreachable => Err("fixture could not open the routing route".into()),
             RoutingAnswer::Malformed => Ok(Ok(b"not a routing reply".to_vec())),
+            RoutingAnswer::AuthRequired => Ok(Err(br#"{"code":"auth_required"}"#.to_vec())),
             RoutingAnswer::Refuse => Ok(Err(br#"{"code":"account_pool_exhausted"}"#.to_vec())),
         }
     }
@@ -97,17 +138,22 @@ struct ReuseRig {
     parts: broca_session_loop::parts::SharedParts,
     /// The context and output limit the caller gives with each send.
     caller: (Option<u64>, Option<u64>),
+    decision: Option<&'static str>,
 }
 
 impl ReuseRig {
     async fn new(label: &str, include_other: bool) -> Self {
+        Self::with_expiry(label, include_other, ExpiryScript::default()).await
+    }
+
+    async fn with_expiry(label: &str, include_other: bool, expiry: ExpiryScript) -> Self {
         let catalog = install_deepseek_test_catalog();
         let root = fresh_vault_root(label);
         let vault = CapturingVaultDaemon::start_expiring(
             &root,
             ExpiryScript {
                 account_id: Some(PREVIOUS_ACCOUNT),
-                ..Default::default()
+                ..expiry
             },
         )
         .await;
@@ -144,6 +190,7 @@ impl ReuseRig {
                 broca_session_loop::parts::MemoryParts::default(),
             )),
             caller: (None, None),
+            decision: None,
         }
     }
 
@@ -187,6 +234,7 @@ impl ReuseRig {
         let mut req = drift_request(&self.root);
         req.model = broca_protocol::request::ModelHandle::new(provider, "alias-model");
         req.run_id = broca_protocol::RunId(run.into());
+        req.route_decision_id = self.decision.map(str::to_owned);
         (req.context_limit, req.generation.max_output_tokens) = self.caller;
         req.input = vec![broca_protocol::Message::new(
             broca_protocol::Role::User,
@@ -730,6 +778,235 @@ async fn routing_refusal_is_not_overridden_by_the_previous_account() {
     }
     assert_eq!(rig.routing.counters().get("no_decision_within_budget"), 0);
     assert_eq!(rig.provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn decision_accounts_only_blocks_fresh_and_queued_sends_without_their_own_grant() {
+    let mut rig = ReuseRig::new("decision-account-guard", true).await;
+    rig.first_run().await;
+    rig.provider.requests.lock().unwrap().clear();
+    rig.decision = Some("caller-decision");
+    for (run, reply) in [
+        ("silent", RoutingAnswer::Silent),
+        ("unreadable", RoutingAnswer::Malformed),
+        ("auth-required", RoutingAnswer::AuthRequired),
+        (
+            "foreign-run",
+            RoutingAnswer::Grant {
+                foreign_admission: true,
+                foreign_decision: false,
+                end: u64::MAX,
+            },
+        ),
+        (
+            "foreign-decision",
+            RoutingAnswer::Grant {
+                foreign_admission: false,
+                foreign_decision: true,
+                end: u64::MAX,
+            },
+        ),
+        (
+            "expired",
+            RoutingAnswer::Grant {
+                foreign_admission: false,
+                foreign_decision: false,
+                end: 1,
+            },
+        ),
+    ] {
+        rig.router.answer(reply);
+        for (queued, pin) in [(false, None), (true, None), (false, Some("personal"))] {
+            let id = format!("{run}-{queued}-{}", pin.unwrap_or("unpinned"));
+            let result = rig.send(&id, "deepseek", queued, pin).await.result;
+            assert!(
+                matches!(
+                    result,
+                    Err(StoreRunError::Admission(RunError::RoutingUnavailable(_)))
+                ),
+                "{id}: {result:?}"
+            );
+            assert!(rig.provider.requests.lock().unwrap().is_empty(), "{id}");
+            assert_eq!(rig.start().run_id, "routed", "{id}: no new run started");
+        }
+    }
+    rig.router.answer(RoutingAnswer::Grant {
+        foreign_admission: false,
+        foreign_decision: false,
+        end: u64::MAX,
+    });
+    assert_eq!(
+        rig.send("granted", "deepseek", true, None)
+            .await
+            .result
+            .unwrap()
+            .reason,
+        RunFinishReason::Completed
+    );
+    assert_eq!(rig.provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn decision_accounts_only_does_not_use_static_credentials_when_routing_is_absent() {
+    let mut rig = ReuseRig::new("decision-no-router", true).await;
+    rig.executor.routing = None;
+    rig.decision = Some("caller-decision");
+    let result = rig
+        .send("no-router", "deepseek", false, Some("personal"))
+        .await
+        .result;
+    assert!(
+        matches!(
+            result,
+            Err(StoreRunError::Admission(RunError::RoutingUnavailable(_)))
+        ),
+        "{result:?}"
+    );
+    assert!(rig.provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn decision_accounts_only_does_not_send_a_refreshed_token_without_account_evidence() {
+    let mut rig = ReuseRig::with_expiry(
+        "decision-refresh-account",
+        true,
+        ExpiryScript {
+            first_ttl_ms: Some(120_000),
+            omit_refreshed_account: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.decision = Some("caller-decision");
+    rig.router.answer(RoutingAnswer::Grant {
+        foreign_admission: false,
+        foreign_decision: false,
+        end: u64::MAX,
+    });
+    let result = rig
+        .send("decision-refresh", "deepseek", false, None)
+        .await
+        .result
+        .unwrap();
+    assert_eq!(
+        result.paused,
+        Some(broca_protocol::PauseReason::AuthRequired)
+    );
+    assert_eq!(rig.vault.scoped_reads().len(), 2);
+    assert!(rig.provider.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn decision_accounts_only_resumes_on_its_own_grant_not_a_foreign_one() {
+    use broca_protocol::PauseReason;
+    let mut rig = ReuseRig::new("decision-resume-grant", true).await;
+    let decision = "caller-decision";
+    rig.decision = Some(decision);
+    rig.router.answer(RoutingAnswer::Grant {
+        foreign_admission: false,
+        foreign_decision: false,
+        end: u64::MAX,
+    });
+    let id = "decision-resume";
+    assert_eq!(
+        rig.send(id, "deepseek", false, None)
+            .await
+            .result
+            .unwrap()
+            .reason,
+        RunFinishReason::Completed
+    );
+    let before_step: Vec<_> = rig
+        .session
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, record)| record)
+        .take_while(|record| !matches!(record, Record::StepStart(_)))
+        .collect();
+    rig.provider.requests.lock().unwrap().clear();
+    rig.router.requests.lock().unwrap().clear();
+    rig.router.answer(RoutingAnswer::Malformed);
+
+    let mut req = drift_request(&rig.root);
+    req.run_id = broca_protocol::RunId(id.into());
+    req.model = broca_protocol::request::ModelHandle::new("deepseek", "alias-model");
+    req.route_decision_id = Some(decision.into());
+    for (pause, foreign, moved) in [
+        (None, true, false),
+        (Some(PauseReason::AuthRequired), true, false),
+        (Some(PauseReason::Restart), true, false),
+        (Some(PauseReason::ToolHeld), true, false),
+        (Some(PauseReason::AccountLimit), true, false),
+        (Some(PauseReason::SpendLimit), true, false),
+        (Some(PauseReason::SpendCheck), true, false),
+        (Some(PauseReason::Restart), true, true),
+        (Some(PauseReason::Restart), false, false),
+    ] {
+        let mut batch = before_step.clone();
+        let start = batch
+            .iter_mut()
+            .find_map(|record| match record {
+                Record::RunStart(start) => Some(start),
+                _ => None,
+            })
+            .expect("the cut includes its run start");
+        let selection = start.auth_selection.as_mut().unwrap();
+        if foreign {
+            selection["account_decision"]["admission_id"] = json!("some-other-run");
+        }
+        if moved {
+            let auth_selection = selection.clone();
+            batch.push(Record::AuthRefrozen(
+                broca_session_store::record::AuthRefrozen {
+                    replaces: None,
+                    run_id: id.into(),
+                    ts_ms: None,
+                    auth_selection,
+                },
+            ));
+        }
+        if let Some(reason) = pause {
+            batch.push(Record::Pause(broca_session_store::record::Pause {
+                run_id: id.into(),
+                reason,
+                ts_ms: None,
+                error: None,
+                account_limit: None,
+                spend_limit: None,
+                unsettled: None,
+                routing_admission: None,
+            }));
+        }
+        let mut session = store_session().await;
+        session.append(&batch, true).await.unwrap();
+        let end = serve_store_run(
+            &rig.executor,
+            &mut session,
+            &rig.parts,
+            req.clone(),
+            StoreRunMode::Resume,
+        )
+        .await;
+        if foreign {
+            assert!(
+                matches!(
+                    end.result,
+                    Err(StoreRunError::Admission(RunError::RoutingUnavailable(_)))
+                ),
+                "{pause:?}, moved={moved}: {:?}",
+                end.result
+            );
+            assert!(
+                rig.provider.requests.lock().unwrap().is_empty(),
+                "{pause:?}, moved={moved}"
+            );
+        } else {
+            assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
+            assert_eq!(rig.provider.requests.lock().unwrap().len(), 1);
+        }
+    }
 }
 
 #[tokio::test]

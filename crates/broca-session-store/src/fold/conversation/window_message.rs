@@ -375,7 +375,8 @@ impl WindowMessage {
     }
 
     /// Whether `original`, read back from this message's sources, is the message this one
-    /// stands for: the same fields, and each held block the same as the original's.
+    /// stands for: the same fields, and each block the same as the original's. What the shape of a
+    /// released block says besides its digest follows from the block and the role.
     pub fn stands_for(&self, original: &Message) -> bool {
         let fields = self.fields();
         original.role == fields.role
@@ -388,7 +389,7 @@ impl WindowMessage {
                 .zip(&original.content)
                 .all(|(block, read)| match block {
                     BlockRef::Held(held) => held == read,
-                    BlockRef::Released(shape) => *shape == BlockShape::of(original.role, read),
+                    BlockRef::Released(shape) => shape.is_of(read),
                 })
     }
 

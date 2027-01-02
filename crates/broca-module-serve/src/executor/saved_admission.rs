@@ -10,7 +10,9 @@ use super::{
     decode_recorded_render_config, AccountChoice, AdmissionList, AuthMode, AuthResolution,
     LiveLoopExecutor, PriorRunView, RunError,
 };
-use broca_module_serve::account_routing::replay_saved_admission;
+use broca_module_serve::account_routing::{
+    replay_saved_admission, same_scope, take_saved_admission_decline,
+};
 use broca_module_serve::serves::GatewayListing;
 use broca_protocol::SessionScope;
 use broca_provider::service_tier::levels::TierRoute;
@@ -32,10 +34,21 @@ pub(super) enum Saved {
 
 pub(super) struct SavedRecheck {
     admission: ValidatedRoutingAdmission,
+    model_return: bool,
     /// The scope the run started under, or `Err` when its start's scope can't be read.
     started_scope: Result<Option<SessionScope>, ()>,
     /// The run already called a provider at the service level it froze.
     provider_call_started: bool,
+    pause_seq: Option<u64>,
+}
+
+impl Saved {
+    pub(super) fn model_return_id(&self) -> Option<&str> {
+        match self {
+            Self::Ready(saved) if saved.model_return => Some(&saved.admission.params.admission_id),
+            _ => None,
+        }
+    }
 }
 
 /// What a spending recheck may ask routing, from the latest pause alone. For a queued placement,
@@ -57,7 +70,7 @@ pub(super) async fn spend_recheck(
     {
         Some(Ok(Some(_))) => {
             return Ok(match writer.newest_pause(run_id).await {
-                Ok(Some((_, pause))) => from_pause(&pause, run, prior),
+                Ok(Some((seq, pause))) => from_pause(seq, &pause, run, prior),
                 Ok(None) | Err(_) => unusable(),
             });
         }
@@ -68,11 +81,13 @@ pub(super) async fn spend_recheck(
     Ok(records
         .iter()
         .rev()
-        .find_map(|(_, record)| match record {
-            Record::Pause(pause) if pause.run_id == run_id => Some(pause),
+        .find_map(|(seq, record)| match record {
+            Record::Pause(pause) if pause.run_id == run_id => Some((*seq, pause)),
             _ => None,
         })
-        .map_or((false, None), |pause| from_pause(pause, run, prior)))
+        .map_or((false, None), |(seq, pause)| {
+            from_pause(seq, pause, run, prior)
+        }))
 }
 
 fn unusable() -> (bool, Option<Saved>) {
@@ -111,14 +126,17 @@ pub(super) fn model_readmission(run: &Run, prior: Option<&PriorRunView>) -> Opti
         }
         Some(Saved::Ready(Box::new(SavedRecheck {
             admission: question.admission,
+            model_return: true,
             started_scope: Ok(started_scope),
             provider_call_started: run.provider_call_started,
+            pause_seq: None,
         })))
     };
     Some(read().unwrap_or(Saved::Unusable))
 }
 
 fn from_pause(
+    seq: u64,
     pause: &Pause,
     run: Option<&Run>,
     prior: Option<&PriorRunView>,
@@ -169,6 +187,7 @@ fn from_pause(
     (
         true,
         Some(Saved::Ready(Box::new(SavedRecheck {
+            model_return: false,
             admission,
             started_scope: start
                 .scope
@@ -177,25 +196,9 @@ fn from_pause(
                 .transpose()
                 .map_err(|_| ()),
             provider_call_started: run.provider_call_started,
+            pause_seq: Some(seq),
         }))),
     )
-}
-
-/// Whether the run's current route still names the scope it started under. An unscoped run
-/// stays unscoped; a scoped one keeps its owner and identity, and may use a later epoch the
-/// owner has since been authorized for.
-fn same_scope(started: &Result<Option<SessionScope>, ()>, current: Option<&SessionScope>) -> bool {
-    match (started, current) {
-        (Ok(None), None) => true,
-        (Ok(Some(started)), Some(current)) => {
-            current.scope_epoch >= started.scope_epoch
-                && SessionScope {
-                    scope_epoch: current.scope_epoch,
-                    ..started.clone()
-                } == *current
-        }
-        _ => false,
-    }
 }
 
 impl LiveLoopExecutor {
@@ -216,6 +219,11 @@ impl LiveLoopExecutor {
         let Saved::Ready(saved) = saved else {
             return waiting("its saved admission is invalid");
         };
+        if req.route_decision_id.is_some()
+            && saved.admission.params.decision_id != req.route_decision_id
+        {
+            return waiting("its saved admission asks about another decision");
+        }
         let (Some(vault), Some(routing)) = (self.vault.as_ref(), self.routing.as_ref()) else {
             return waiting("routing or the vault is not configured");
         };
@@ -235,6 +243,13 @@ impl LiveLoopExecutor {
             || !matches!(vault.listing.get(), Some((_, false)))
         {
             return waiting("the vault has no current listing");
+        }
+        if let Some(decline) = saved
+            .pause_seq
+            .zip(budget)
+            .and_then(|(seq, budget)| take_saved_admission_decline(&saved.admission, seq, budget))
+        {
+            return Err(RunError::from(decline));
         }
         // This read also pins the list that a lower approved level is applied from. A refresh
         // that ends while routing decides must not take the run's own list away from it.
@@ -454,14 +469,17 @@ mod tests {
                 request_id: "example-run".into(),
                 question: SpendLimitQuestion::RoutingAdmission,
             })),
+            unsettled: None,
             routing_admission: Some(Box::new(
                 RoutingAdmission::from_json(envelope, "example-run", false).unwrap(),
             )),
         };
         Saved::Ready(Box::new(SavedRecheck {
+            model_return: false,
             admission: pause.validated_routing_admission(false).unwrap().unwrap(),
             started_scope: Ok(None),
             provider_call_started,
+            pause_seq: None,
         }))
     }
 
@@ -471,6 +489,7 @@ mod tests {
             credential_id: "apikey:a".into(),
             method: broca_module_serve::AuthMethod::ApiKey,
             decision: serde_json::from_value(json!({"path": "routed"})).unwrap(),
+            admission_valid_until_ms: None,
             view_digest: "example-view".into(),
             service_tier_chosen: Some(level.into()),
             budget_hold: None,

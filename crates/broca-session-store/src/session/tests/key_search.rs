@@ -16,6 +16,8 @@ use crate::record::key_search::tests::{fixture, returning_with_limit};
 use crate::record::{AuthRefrozen, AuthReplaced, KeySearchStage, Pause, Record, RunEnd};
 use crate::session::{moves::Export, restore, Session};
 
+mod rollback_open;
+
 const RUN: &str = "fixture-key-search";
 const STAGES: [(KeySearchStage, &str); 4] = [
     (KeySearchStage::Asking, "asking"),
@@ -84,6 +86,7 @@ fn pause(run_id: &str, reason: PauseReason) -> Record {
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     })
 }

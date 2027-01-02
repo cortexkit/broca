@@ -18,6 +18,8 @@ use crate::fanout::{Delivery, FromCursor};
 use crate::model_change::RefreshChoice;
 use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
 
+mod writer;
+
 async fn read(commands: &Commands, request: StoreReadRequest) -> StoreReadReply {
     let (reply, answer) = oneshot::channel();
     commands
@@ -155,7 +157,7 @@ async fn a_following_actor_keeps_the_receipt_and_exposes_a_waiting_choice() {
         .send(LineageCmd::Subscribe {
             from: FromCursor::Start,
             live: true,
-            block_order: false,
+            mode: crate::fanout::SubscribeMode::Both,
             sink,
             reply,
         })

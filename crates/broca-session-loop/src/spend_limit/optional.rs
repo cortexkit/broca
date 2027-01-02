@@ -19,7 +19,7 @@ impl RunBudget {
         step_request.hold_id = match self.usable_hold() {
             Some(hold) => Some(hold),
             None => {
-                let open = Self::opening_request(hold_request_id, &step_request);
+                let open = Self::opening_request(&hold_request_id, &step_request);
                 match self.ask(scope, open, None, deadline).await {
                     BudgetReply::Answer(answer) => match *answer {
                         Verdict::Allow { hold_id, .. } => {
@@ -43,7 +43,7 @@ impl RunBudget {
         // A standalone hold must use the admission id so the run's bill can find it.
         let standalone = step_request.hold_id.is_none();
         if standalone {
-            step_request.request_id = hold_request_id.to_owned();
+            step_request.request_id = hold_request_id.into_owned();
         }
         // Do not remember this question for cleanup: repeating an unanswered standalone ask
         // there could acquire a new hold for a send that was skipped.

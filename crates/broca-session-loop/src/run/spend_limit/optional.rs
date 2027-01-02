@@ -39,12 +39,23 @@ pub(in crate::run) async fn check_optional<W: Writer, P: Provider, T>(
     }
 
     let routed = route.fallback_target();
-    let priced = Priced::step(admission, routed.as_ref());
+    let priced = Priced::step(
+        admission,
+        routed.as_ref(),
+        crate::paid_extras::marked(selection),
+    );
     let Ok(usage) = step_usage(seams.provider, state.last_step_usage, opts) else {
         return Ok(budget.owner_removed().await);
     };
     let unseen = priced.is_fallback && matches!(round_fallback(writer)?, Some((_, true)));
-    let Some(cost) = priced.quote(budget, usage, unseen) else {
+    let Some(cost) = priced.quote_for(
+        budget,
+        selection,
+        (seams.now_ms)(),
+        usage,
+        unseen,
+        state.last_step_usage,
+    ) else {
         return Ok(budget.owner_removed().await);
     };
     let has_price = cost.complete;

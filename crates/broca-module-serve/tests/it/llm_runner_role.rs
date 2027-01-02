@@ -17,6 +17,7 @@ use subc_protocol::{Frame, FrameType};
 
 mod chat_arrival_order;
 mod harness_freeze;
+mod subscribe_lanes;
 
 /// `body` with the run id and lineage id it names replaced by placeholders, so the rest of its
 /// bytes can be pinned: both are minted per run from a per-process scratch directory.

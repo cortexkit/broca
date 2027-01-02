@@ -171,3 +171,10 @@ pub fn observe_service_answer(observation: PayerObservation) -> PayerObservation
     }
     observation
 }
+
+/// Explain a refusal to open the scope owner's route without recording anyone's identity.
+pub fn owner_bind(stage: &'static str, detail: impl std::fmt::Debug) {
+    if observations().is_some() {
+        append(json!({"kind":"owner_bind","stage":stage,"detail":format!("{detail:?}")}));
+    }
+}

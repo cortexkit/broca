@@ -134,6 +134,57 @@ impl BudgetOwner for Tracker {
 }
 
 #[tokio::test]
+async fn decision_accounts_only_refresh_requires_the_source_runs_granted_account() {
+    for (name, served, other_run, requests) in [
+        ("wrong-account", Some("other-account"), false, 0),
+        ("unknown-account", None, false, 0),
+        ("wrong-run", Some("head-account"), true, 0),
+        ("granted", Some("head-account"), false, 1),
+    ] {
+        let router = fork_routing(Err("routing is unavailable".into()));
+        let (root, vault, executor, server) = fork_fixture(name, router.clone()).await;
+        let mut job = fork_job_with_render(&root, &server.url, |frozen| {
+            frozen.reasoning = Default::default();
+            frozen.cache = Some(marker_policy(broca_provider::wire::CacheTtl::OneHour));
+        });
+        job.base.config.route_decision_id = Some("head-decision".into());
+        let selection = job.base.config.auth_selection.as_mut().unwrap();
+        selection.resolved_credential_id = Some(selection.credential_id.clone());
+        let grant = selection.account_decision.as_mut().unwrap();
+        grant.admission_id = Some(if other_run {
+            "foreign-run".into()
+        } else {
+            job.base.run_id.0.clone()
+        });
+        vault.record.lock().unwrap().credential_replies.insert(
+            "apikey:anthropic".into(),
+            [serde_json::json!({"result": {
+                "payload": stand_in_token(1).into_bytes(), "account_id": served,
+                "record_version": 1, "hosts": ["127.0.0.1", "localhost"],
+            }})]
+            .into(),
+        );
+        let warmed = executor
+            .warm(broca_module::WarmJob {
+                session: job.head,
+                scope: None,
+                prefix_tokens: Some(100),
+                config: job.base.config.clone(),
+                base: broca_module::executor::WarmBase::Recorded(job.base),
+                attempt_hook: None,
+            })
+            .await;
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            requests,
+            "{name}: {warmed:?}"
+        );
+        assert_eq!(warmed.is_ok(), requests == 1, "{name}: {warmed:?}");
+        assert!(router.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn paid_refresh_checks_the_limit_even_if_the_parent_was_admitted() {
     for mode in [
         "refused",

@@ -287,6 +287,21 @@ pub trait Writer {
         false
     }
 
+    /// Syncs a model transition with its renderer part under writer ordering.
+    async fn commit_model_sending(
+        &mut self,
+        _sending: crate::model_change::Sending,
+    ) -> Result<Option<(u64, Record)>, SessionError> {
+        Ok(None)
+    }
+
+    async fn adopt_model_budget(
+        &mut self,
+        _budget: std::sync::Arc<crate::spend_limit::RunBudget>,
+    ) -> Result<(), SessionError> {
+        Ok(())
+    }
+
     /// Whether the session's owner started this run while the session wasn't frozen for a move
     /// to another harness. Such a run is a running turn: a freeze that lands before its first
     /// record does lets it finish, saved late results included. A writer whose owner decided
@@ -328,6 +343,11 @@ pub trait Writer {
     /// seal moved that step out of the open log.
     async fn newest_answered_step(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.open_log_records().await
+    }
+
+    /// Ledger evidence for the run's active and earlier spending placements, including seals.
+    async fn key_search_rows(&self, run_id: &str) -> Result<Vec<(u64, Record)>, SessionError> {
+        self.open_run_tail(run_id, 0).await
     }
 
     /// The open batch's original replies and ledger records, even if a seal split them.
@@ -597,6 +617,21 @@ pub trait Writer {
         ordinal: u64,
     ) -> Result<std::sync::Arc<broca_protocol::Message>, SessionError>;
 
+    /// As [`window_message_whole`](Self::window_message_whole) for the messages at `ordinals`,
+    /// ascending, by ordinal. A writer over a session reads those that lie together at once, so a
+    /// reader of many messages asks for them here.
+    async fn window_messages_whole(
+        &self,
+        ordinals: &[u64],
+    ) -> Result<std::collections::HashMap<u64, std::sync::Arc<broca_protocol::Message>>, SessionError>
+    {
+        let mut whole = std::collections::HashMap::with_capacity(ordinals.len());
+        for &ordinal in ordinals {
+            whole.insert(ordinal, self.window_message_whole(ordinal).await?);
+        }
+        Ok(whole)
+    }
+
     /// Releases from memory the content of the blocks `blocks` names, each by its message's
     /// window ordinal and its block indexes, in every copy of the window this writer reaches (see
     /// `Conversation::release`). A block that can't be released stays held: the window's newest
@@ -806,6 +841,27 @@ impl<B: SessionBackend> Writer for Session<B> {
             Some(Record::Attempt(attempt)) if attempt.run_id == run_id => Ok(true),
             _ => Err(SessionError::Missing),
         }
+    }
+
+    async fn key_search_rows(&self, run_id: &str) -> Result<Vec<(u64, Record)>, SessionError> {
+        let rows = self
+            .ledger_tail_until(
+                |record| matches!(record, Record::RunStart(start) if start.run_id == run_id),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .rev()
+            .filter(|(_, row)| match row {
+                Record::StepSpendQuestion(row) => row.run_id() == run_id,
+                Record::KeySearch(row) => row.run_id == run_id,
+                Record::AuthRefrozen(row) => row.run_id == run_id,
+                Record::StepStart(row) => row.run_id == run_id,
+                Record::Attempt(row) => row.run_id == run_id,
+                Record::Pause(row) => row.run_id == run_id,
+                _ => false,
+            })
+            .collect())
     }
 
     async fn signing_config(&self, run_id: &str) -> Result<Option<SigningConfig>, SessionError> {
@@ -1224,6 +1280,14 @@ impl<B: SessionBackend> Writer for Session<B> {
         Session::window_message_whole(self, ordinal).await
     }
 
+    async fn window_messages_whole(
+        &self,
+        ordinals: &[u64],
+    ) -> Result<std::collections::HashMap<u64, std::sync::Arc<broca_protocol::Message>>, SessionError>
+    {
+        Session::window_messages_whole(self, ordinals).await
+    }
+
     async fn release(&mut self, blocks: &[(u64, Vec<usize>)]) -> Result<(), SessionError> {
         Session::release(self, blocks);
         Ok(())
@@ -1332,10 +1396,13 @@ pub(crate) async fn conversation_restoring<W: Writer>(
     writer: &W,
     ordinals: Vec<u64>,
 ) -> Result<Conversation, SessionError> {
+    let mut whole = writer.window_messages_whole(&ordinals).await?;
     let mut conversation = writer.conversation().clone();
     for ordinal in ordinals {
-        let whole = writer.window_message_whole(ordinal).await?;
-        if !conversation.restore(ordinal, whole) {
+        let restored = whole
+            .remove(&ordinal)
+            .is_some_and(|message| conversation.restore(ordinal, message));
+        if !restored {
             return Err(SessionError::Fold(format!(
                 "window message {ordinal} didn't read back as the message the window keeps"
             )));

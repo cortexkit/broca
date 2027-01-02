@@ -75,6 +75,7 @@ impl Pinned {
             head: &head,
             key: &key,
             log: &NO_LOG,
+            end: None,
             kept: Some(&kept),
         };
         let state = SealedState::read(place).await.map_err(refused)?;
@@ -210,6 +211,7 @@ impl<'p, B: SessionBackend> Attempt<'p, B> {
                 head: &self.pinned.head,
                 key: &self.pinned.key,
                 log: &NO_LOG,
+                end: None,
                 kept: Some(&self.pinned.kept),
             },
             pinned: &self.pinned,

@@ -26,9 +26,26 @@ pub type ControlEvent = (
     Option<cortexkit_role_llm_runner::live::LiveEvent>,
 );
 
-/// What a subscriber receives on the unified session stream. Per the module surface, one
-/// `session.subscribe` carries BOTH the reliable+replayable control stream and the
-/// live+lossy display stream.
+/// Which live stream a subscriber attaches to after durable replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscribeMode {
+    Control,
+    Both,
+    BlockOrder,
+}
+
+impl SubscribeMode {
+    pub fn with_block_order(block_order: bool) -> Self {
+        if block_order {
+            Self::BlockOrder
+        } else {
+            Self::Both
+        }
+    }
+}
+
+/// What a subscriber receives on the session stream: reliable, replayable control and,
+/// by default, live and lossy display.
 ///
 /// `Control` is a cursor-tagged unit or event (reliable; replayed on attach, deduped).
 /// Both event variants share their owned payload so fan-out only clones an [`Arc`] per subscriber.

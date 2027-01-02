@@ -363,6 +363,9 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                     },
                     self.admission,
                     &mut false,
+                    None,
+                    &mut None,
+                    None,
                 )
                 .await?;
                 // A retry that doesn't serve the step is discarded, and so is anything it

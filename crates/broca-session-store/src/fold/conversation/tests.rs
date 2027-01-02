@@ -2,7 +2,7 @@ use broca_protocol::content::{ContentBlock, Message, Role, ToolCall, ToolOutput,
 use broca_protocol::ids::{MessageId, ToolCallId};
 use broca_protocol::request::ModelHandle;
 
-use super::{Conversation, Delivered, FoldError};
+use super::{Conversation, Delivered, Episode, FoldError, SEALED_EPISODES_CAP};
 use crate::record::{
     Assistant, EntryFacts, Input, Notice, Placement, Record, ResultAppend, StepStart, ToolReply,
 };
@@ -117,7 +117,7 @@ fn the_first_model_answer_excludes_assistant_input_and_survives_a_window_cut() {
     let bytes = conversation.encode();
     let decoded = Conversation::decode(&bytes).unwrap();
     assert_eq!(decoded.episodes[0].first_model_answer, Some(3));
-    conversation.seal_window(4, None).unwrap();
+    conversation.seal_window(4, None);
     assert_eq!(conversation.episodes[0].first_model_answer, Some(3));
 }
 
@@ -231,7 +231,7 @@ fn a_cycle_stop_reads_only_digests_after_a_cut_and_after_releasing_results() {
         }
     }
     let first_kept = conversation.placed + 1;
-    conversation.seal_window(first_kept, None).unwrap();
+    conversation.seal_window(first_kept, None);
     let previous = serde_json::json!({"rules_version": 1, "exact_failures": [], "tool_failures": [], "no_progress": []});
     let mut current = previous.clone();
     current["cycle_window"] = serde_json::to_value(prefix).unwrap();
@@ -955,7 +955,7 @@ fn persistent_notes_follow_placed_messages_and_leave_with_the_window() {
         Err(FoldError::FactsWithoutEntry(2))
     ));
     // A seal empties them with the window; the open log's records bring back those above it.
-    conversation.seal_window(4, None).unwrap();
+    conversation.seal_window(4, None);
     assert!(conversation.persistent_notes.is_empty());
 }
 
@@ -990,7 +990,7 @@ fn a_cut_carries_the_latest_instructions_budget_and_renewals_forward() {
         typed_note(5, Kind::TimeReminder, "time 2"),
     ];
     let mut conversation = fold(&records, false).unwrap();
-    conversation.seal_window(5, None).unwrap();
+    conversation.seal_window(5, None);
     let carried: Vec<_> = conversation
         .persistent_notes
         .iter()
@@ -1012,7 +1012,7 @@ fn a_cut_carries_the_latest_instructions_budget_and_renewals_forward() {
         assistant(&[]),
     ];
     let mut conversation = fold(&later_budget, false).unwrap();
-    conversation.seal_window(3, None).unwrap();
+    conversation.seal_window(3, None);
     assert_eq!(conversation.persistent_notes.len(), 1);
     assert_eq!(conversation.persistent_notes[0].kind, Kind::TurnBudget);
 }
@@ -1043,7 +1043,7 @@ fn the_latest_deadline_outlives_the_message_that_carried_it() {
     let latest = conversation.latest_deadline.clone().unwrap();
     assert_eq!((latest.ordinal, latest.item_id.as_str()), (4, "rd_2"));
     assert_eq!(latest.deadline.as_deref(), Some("2026-12-09T14:00:00Z"));
-    conversation.seal_window(5, None).unwrap();
+    conversation.seal_window(5, None);
     assert_eq!(conversation.latest_deadline, Some(latest));
 }
 
@@ -1080,14 +1080,14 @@ fn a_cut_carries_only_a_renewal_of_the_newest_deadline() {
     ];
     let mut conversation = fold(&records, false).unwrap();
     assert_eq!(conversation.latest_deadline.as_ref().unwrap().ordinal, 4);
-    conversation.seal_window(6, None).unwrap();
+    conversation.seal_window(6, None);
     assert!(conversation.persistent_notes.is_empty());
 
     // A renewal after B is carried, and still follows B's ordinal.
     let mut renewed = records.clone();
     renewed.insert(5, typed_note(4, Kind::ApiRenewal, ""));
     let mut conversation = fold(&renewed, false).unwrap();
-    conversation.seal_window(6, None).unwrap();
+    conversation.seal_window(6, None);
     let carried: Vec<_> = conversation
         .persistent_notes
         .iter()
@@ -1113,7 +1113,7 @@ fn a_rebuilt_window_keeps_the_notes_a_cut_carried() {
         assistant(&[]),
     ];
     let mut conversation = fold(&below, false).unwrap();
-    conversation.seal_window(3, None).unwrap();
+    conversation.seal_window(3, None);
     for record in &window {
         conversation.apply(record).unwrap();
     }
@@ -1125,4 +1125,48 @@ fn a_rebuilt_window_keeps_the_notes_a_cut_carried() {
         rebuilt.apply(record).unwrap();
     }
     assert_eq!(rebuilt.persistent_notes, notes);
+}
+
+/// A chat is summarized however often its person picked another model: a seal keeps the first run
+/// and the newest changes, and never refuses.
+#[test]
+fn a_cut_keeps_the_first_run_and_the_newest_changes_of_settings() {
+    let changes = SEALED_EPISODES_CAP as u64 + 40;
+    let mut conversation = Conversation::new(false);
+    for run in 0..changes {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&run.to_le_bytes());
+        conversation.episodes.push(Episode {
+            run_id: format!("run-{run}"),
+            start: run + 1,
+            first_user: Some(run + 1),
+            render_config: None,
+            render_key: Some(crate::codec::Digest(key)),
+            first_model_answer: None,
+        });
+        // Two runs under the same settings are one change.
+        if run % 2 == 0 {
+            let mut again = conversation.episodes.last().unwrap().clone();
+            again.run_id.push_str("-again");
+            conversation.episodes.push(again);
+        }
+        if run % 9 == 0 {
+            // The next run starts exactly at the cut, so no run stays in the window.
+            conversation.seal_window(run + 2, Some("next"));
+            assert!(conversation.episodes.is_empty());
+        }
+    }
+    conversation.seal_window(changes + 1, Some("next"));
+
+    let kept: Vec<_> = conversation
+        .sealed_episodes
+        .iter()
+        .map(|episode| episode.run_id.as_str())
+        .collect();
+    assert_eq!(kept.len(), SEALED_EPISODES_CAP + 1);
+    assert_eq!(kept[0], "run-0");
+    let newest: Vec<_> = (changes - SEALED_EPISODES_CAP as u64..changes)
+        .map(|run| format!("run-{run}"))
+        .collect();
+    assert_eq!(kept[1..], newest);
 }

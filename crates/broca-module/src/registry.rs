@@ -1328,6 +1328,11 @@ impl LineageRegistry {
         self.inner.spending_card_startup.get()
     }
 
+    /// Waits for the deployment keys right after the module's start, if `key` needs one.
+    pub(crate) async fn first_keys_for(&self, key: &LineageKey) {
+        self.inner.opener.store_slot().first_keys_for(key).await;
+    }
+
     /// The runtime a new session is created through, or the retryable `key_unavailable` while
     /// the deployment key of encrypted sessions still loads.
     pub(crate) fn store_creating(&self) -> Result<Arc<crate::store_open::StoreRuntime>, OpenError> {
@@ -1349,6 +1354,7 @@ impl LineageRegistry {
         run_index: Option<Arc<dyn broca_core::RunEventBodies>>,
         part_folders: &[crate::chat_parts::PartFolder],
     ) -> Self {
+        let cache = Arc::clone(&opener.store_slot().cache);
         Self {
             inner: Arc::new(Inner {
                 session_address_inventory: std::sync::OnceLock::new(),
@@ -1402,7 +1408,7 @@ impl LineageRegistry {
                 restart_resume_generation: watch::channel(0).0,
                 sign_in_waits: Default::default(),
                 routing_hints: Default::default(),
-                cache: crate::cache::CacheTable::default(),
+                cache,
                 packages: Default::default(),
             }),
         }
@@ -2628,22 +2634,7 @@ impl LineageRegistry {
         from: crate::fanout::FromCursor,
         sink: mpsc::Sender<crate::fanout::Delivery>,
     ) -> Result<crate::actor::SubscribeOutcome, OpenError> {
-        self.route_subscribe_inner(key, from, false, false, sink)
-            .await
-    }
-
-    /// [`Self::route_subscribe`] or, when `live`, an attach future-only at the durable head the
-    /// actor's attach barrier selects, for a subscriber that opted in to block order when
-    /// `block_order` is set.
-    pub(crate) async fn route_subscribe_ordered(
-        &self,
-        key: &LineageKey,
-        from: crate::fanout::FromCursor,
-        live: bool,
-        block_order: bool,
-        sink: mpsc::Sender<crate::fanout::Delivery>,
-    ) -> Result<crate::actor::SubscribeOutcome, OpenError> {
-        self.route_subscribe_inner(key, from, live, block_order, sink)
+        self.route_subscribe_mode(key, from, false, crate::fanout::SubscribeMode::Both, sink)
             .await
     }
 
@@ -2654,16 +2645,24 @@ impl LineageRegistry {
         key: &LineageKey,
         sink: mpsc::Sender<crate::fanout::Delivery>,
     ) -> Result<crate::actor::SubscribeOutcome, OpenError> {
-        self.route_subscribe_inner(key, crate::fanout::FromCursor::Start, true, false, sink)
-            .await
+        self.route_subscribe_mode(
+            key,
+            crate::fanout::FromCursor::Start,
+            true,
+            crate::fanout::SubscribeMode::Both,
+            sink,
+        )
+        .await
     }
 
-    async fn route_subscribe_inner(
+    /// Routes an attach with the chosen display mode. A live attach starts with the open step's
+    /// controls rather than a replay of earlier history.
+    pub(crate) async fn route_subscribe_mode(
         &self,
         key: &LineageKey,
         from: crate::fanout::FromCursor,
         live: bool,
-        block_order: bool,
+        mode: crate::fanout::SubscribeMode,
         sink: mpsc::Sender<crate::fanout::Delivery>,
     ) -> Result<crate::actor::SubscribeOutcome, OpenError> {
         use crate::actor::{LineageCmd, SubscribeOutcome};
@@ -2676,7 +2675,7 @@ impl LineageRegistry {
                 Err(OpenError::UnknownSession)
                     if matches!(from, crate::fanout::FromCursor::Start) =>
                 {
-                    self.wait_for_creation(key, sink.clone(), block_order).await;
+                    self.wait_for_creation(key, sink.clone(), mode).await;
                     return Ok(SubscribeOutcome::Attached);
                 }
                 handle => handle?,
@@ -2685,7 +2684,7 @@ impl LineageRegistry {
             let cmd = LineageCmd::Subscribe {
                 from,
                 live,
-                block_order,
+                mode,
                 sink: sink.clone(),
                 reply,
             };
@@ -2700,17 +2699,19 @@ impl LineageRegistry {
         }
     }
 
-    /// Holds `sink` until the session `key` is created, after telling it it's attached: a
-    /// display reset, as every attach starts with. A session that opened meanwhile hands it on
-    /// at once.
+    /// Holds `sink` until the session `key` is created. Display subscribers start with a reset;
+    /// control-only subscribers wait for the first durable event. A session that opened
+    /// meanwhile hands it on at once.
     async fn wait_for_creation(
         &self,
         key: &LineageKey,
         sink: mpsc::Sender<crate::fanout::Delivery>,
-        block_order: bool,
+        mode: crate::fanout::SubscribeMode,
     ) {
-        let reset = Arc::new(broca_protocol::display::DisplayEvent::DisplayReset);
-        let _ = sink.send(crate::fanout::Delivery::Display(reset)).await;
+        if mode != crate::fanout::SubscribeMode::Control {
+            let reset = Arc::new(broca_protocol::display::DisplayEvent::DisplayReset);
+            let _ = sink.send(crate::fanout::Delivery::Display(reset)).await;
+        }
         {
             // A subscriber that left before its session was created leaves nothing behind.
             let mut waiting = self.inner.waiting_subscribers.lock().unwrap();
@@ -2718,10 +2719,7 @@ impl LineageRegistry {
                 sinks.retain(|(held, _)| !held.is_closed());
                 !sinks.is_empty()
             });
-            waiting
-                .entry(key.clone())
-                .or_default()
-                .push((sink, block_order));
+            waiting.entry(key.clone()).or_default().push((sink, mode));
         }
         let open = match self.inner.slots.lock().unwrap().get(key) {
             Some(Entry::Open { handle, .. }) => Some(handle.clone()),
@@ -2743,7 +2741,7 @@ impl LineageRegistry {
             .unwrap()
             .remove(key)
             .unwrap_or_default();
-        for (sink, block_order) in sinks.into_iter().filter(|(sink, _)| !sink.is_closed()) {
+        for (sink, mode) in sinks.into_iter().filter(|(sink, _)| !sink.is_closed()) {
             let handle = handle.clone();
             tokio::spawn(async move {
                 let (reply, _) = tokio::sync::oneshot::channel();
@@ -2751,7 +2749,7 @@ impl LineageRegistry {
                     .send(crate::actor::LineageCmd::Subscribe {
                         from: crate::fanout::FromCursor::Start,
                         live: false,
-                        block_order,
+                        mode,
                         sink,
                         reply,
                     })
@@ -3749,6 +3747,10 @@ impl RegistryHandle {
         self.inner.cache.has_declarer()
     }
 
+    pub(crate) fn cache_table(&self) -> &crate::cache::CacheTable {
+        &self.inner.cache
+    }
+
     /// What `config` declares about its prompt cache; `None` without an installed declarer.
     pub(crate) fn cache_declaration(
         &self,
@@ -4301,7 +4303,10 @@ impl RegistryHandle {
 
 /// A subscriber waiting for its session to be created: its sink, and whether it opted in to
 /// block order.
-type WaitingSubscriber = (mpsc::Sender<crate::fanout::Delivery>, bool);
+type WaitingSubscriber = (
+    mpsc::Sender<crate::fanout::Delivery>,
+    crate::fanout::SubscribeMode,
+);
 
 struct Inner {
     /// The sessions a move into the session store holds (see `store_move`), by address, and the
@@ -4381,7 +4386,7 @@ struct Inner {
     routing_hints: watch::Sender<()>,
     /// Every session's prompt-cache facts. Kept here rather than in the actor so they outlive
     /// the actor's idle close: a caller warms a session minutes after its last round.
-    cache: crate::cache::CacheTable,
+    cache: Arc<crate::cache::CacheTable>,
     /// The packages of frozen sessions that another runner is reading.
     packages: Arc<crate::move_package::Packages>,
 }

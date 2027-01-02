@@ -214,6 +214,7 @@ async fn harness_freeze_keeps_a_run_cut_by_a_restart_while_a_call_waits_for_a_pe
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             }),
             Record::Resumed(Resumed {

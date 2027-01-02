@@ -468,6 +468,20 @@ impl Loading {
 }
 
 impl MediaState {
+    /// The state a reader of the session needs: nothing that waits to be taken, and no source for
+    /// an index, which only a writer saves.
+    pub(super) fn for_reading(&self) -> Self {
+        Self {
+            fold: self.fold.clone(),
+            named: self.named.clone(),
+            digest: self.digest,
+            changed: self.changed,
+            queue: None,
+            loaded: None,
+            source: None,
+        }
+    }
+
     /// Takes what an append's records handed over.
     pub(super) fn handed(&mut self, feed: MediaFeed) {
         if feed.is_empty() {

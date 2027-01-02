@@ -865,7 +865,13 @@ async fn forgetting_a_release_restarts_counts_with_a_fresh_first_message_id(ciph
     let resumed = rig
         .module
         .registry
-        .route_subscribe_ordered(key, resume(), false, false, sink)
+        .route_subscribe_mode(
+            key,
+            resume(),
+            false,
+            crate::fanout::SubscribeMode::Both,
+            sink,
+        )
         .await;
     assert!(
         matches!(resumed, Err(crate::registry::OpenError::UnknownSession)),

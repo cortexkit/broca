@@ -224,13 +224,25 @@ impl Alphabet {
         }
     }
 
-    /// Whether `c` is one of this alphabet's 64 characters.
+    /// Whether `c` is one of this alphabet's 64 characters. Reads ask this of every character of a
+    /// signature or an encrypted thought, so it's a lookup.
     fn contains(self, c: u8) -> bool {
-        c.is_ascii_alphanumeric()
-            || match self {
-                Alphabet::Standard => c == b'+' || c == b'/',
-                Alphabet::UrlSafe => c == b'-' || c == b'_',
+        const fn members(extra: [u8; 2]) -> [bool; 256] {
+            let mut members = [false; 256];
+            let mut c = 0;
+            while c < 256 {
+                let byte = c as u8;
+                members[c] = byte.is_ascii_alphanumeric() || byte == extra[0] || byte == extra[1];
+                c += 1;
             }
+            members
+        }
+        static STANDARD: [bool; 256] = members(*b"+/");
+        static URL_SAFE: [bool; 256] = members(*b"-_");
+        match self {
+            Alphabet::Standard => STANDARD[usize::from(c)],
+            Alphabet::UrlSafe => URL_SAFE[usize::from(c)],
+        }
     }
 
     /// The alphabet a run is checked against besides this one.

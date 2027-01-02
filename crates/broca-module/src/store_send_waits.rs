@@ -37,6 +37,7 @@ pub(crate) struct PendingWaits<'a> {
     pub(crate) promoted_into: Option<&'a str>,
     pub(crate) services: ServiceWaits,
     pub(crate) account_wait: Option<&'a AccountWaitState>,
+    pub(crate) unsettled: Option<(u64, u64)>,
 }
 
 impl<'a> From<&'a Pending> for PendingWaits<'a> {
@@ -47,6 +48,10 @@ impl<'a> From<&'a Pending> for PendingWaits<'a> {
             promoted_into: pending.promoted_into.as_deref(),
             services: ServiceWaits::from(pending),
             account_wait: pending.account_wait.as_deref(),
+            unsettled: pending
+                .spend_retry
+                .as_ref()
+                .map(|retry| (retry.first_wait_ms(), retry.deadline_ms())),
         }
     }
 }
@@ -62,7 +67,8 @@ impl<'a> WaitContext<'a> {
     /// Only sends that might start a run need their mode list to distinguish an idle-only
     /// order from one that can also join a going run.
     pub(crate) fn needs_order(&self, pending: &PendingWaits<'_>) -> bool {
-        self.going_run.is_some()
+        pending.unsettled.is_none()
+            && self.going_run.is_some()
             && pending.ordered
             && pending.promoted_into.is_none()
             && !pending.waits_for_run
@@ -83,6 +89,9 @@ impl<'a> WaitContext<'a> {
     where
         'a: 'b,
     {
+        if let Some((since, deadline)) = pending.unsettled {
+            return Some(ActiveWait::Unsettled(since, deadline));
+        }
         let joins = self
             .going_run
             .is_some_and(|run| match pending.promoted_into {
@@ -123,6 +132,7 @@ pub(crate) enum ActiveWait<'a> {
     Hold(u64, Option<&'a str>),
     Vault(u64),
     Spending(u64),
+    Unsettled(u64, u64),
     Restart(&'a RunAwaits),
 }
 
@@ -142,6 +152,9 @@ impl ActiveWait<'_> {
                 wait.reason = Some("spend_check".to_owned().into());
                 wait.deadline_ms = Some(since.saturating_add(SPEND_CHECK_WAIT_MS));
                 return wait;
+            }
+            Self::Unsettled(since, deadline) => {
+                return crate::store_awaits::spending_unsettled(since, deadline)
             }
             Self::Restart(awaits) => return awaits.clone(),
         };

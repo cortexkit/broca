@@ -59,6 +59,24 @@ pub(super) fn source_payer(
     (payer != WarmPayer::from_selection(current.auth_selection.as_ref())).then(|| Box::new(payer))
 }
 
+/// A refresh may repeat an older request. If the run has a caller's routing decision, it cannot
+/// use an account that Routing replaced. Re-authentication alone does not change the account.
+pub(super) fn keeps_granted_warm_account(
+    source: &broca_records::record::RunConfig,
+    current: &broca_records::record::RunConfig,
+) -> bool {
+    current.route_decision_id.is_none()
+        || source.route_decision_id == current.route_decision_id
+            && source
+                .auth_selection
+                .as_ref()
+                .zip(current.auth_selection.as_ref())
+                .is_some_and(|(source, current)| {
+                    source.resolved_credential_id == current.resolved_credential_id
+                        && source.account_ref == current.account_ref
+                })
+}
+
 pub(super) fn insert_billing_details(
     details: &mut serde_json::Map<String, serde_json::Value>,
     credits: PaidCreditDetails,
@@ -384,6 +402,11 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             Some(request) => request,
             None => rebuild().await.map_err(warm_rebuild_failure)?,
         };
+        if !keeps_granted_warm_account(&request.config, &config) {
+            return refuse(Refusal::WarmUnsupported {
+                reason: "the cached request's grant was replaced".into(),
+            });
+        }
         if idle_auto {
             let records = self.idle_warm_records().await.map_err(unavailable)?;
             let headers = records

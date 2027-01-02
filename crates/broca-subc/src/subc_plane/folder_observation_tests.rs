@@ -18,7 +18,9 @@ use subc_protocol::{
 use tokio::sync::oneshot;
 
 use crate::scope_follow_test_support::{ended, live, scope};
-use crate::{DescribedScope, ScopeDescriber, SubcConnection, SubcPlanAdmitter};
+use crate::{
+    DescribedScope, ModuleScopeDescriber, ScopeDescriber, SubcConnection, SubcPlanAdmitter,
+};
 
 const UNAVAILABLE: FolderObservation = FolderObservation::Unavailable { ended_epoch: None };
 const OLD_OWNER: &str = "prefrontal-core";
@@ -148,6 +150,68 @@ async fn no_describer_or_failed_lookup_is_unavailable() {
         UNAVAILABLE,
         "lookup failed",
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_folder_observation_keeps_an_end_while_the_renamed_owner_is_silent() {
+    use std::time::Duration;
+    let mut frozen = scope(3);
+    frozen.owner = BindPrincipal::Reserved {
+        module_id: OLD_OWNER.into(),
+    };
+    let describer = Arc::new(ScriptedDescriber::new(&frozen));
+    let first = describer.expect_lookup(OLD_OWNER);
+    let _silent = describer.expect_lookup(NEW_OWNER);
+    let admitter = admitter().with_scope_describer(describer.clone());
+    let mut observation = pin!(admitter.observe_folder_within(&frozen, Duration::from_secs(1)));
+    assert!(futures::poll!(&mut observation).is_pending());
+    tokio::time::advance(Duration::from_millis(700)).await;
+    first.send(Ok(ended(4))).unwrap();
+    assert!(futures::poll!(&mut observation).is_pending());
+    tokio::time::advance(Duration::from_millis(300)).await;
+    let std::task::Poll::Ready(answer) = futures::poll!(&mut observation) else {
+        panic!("the renamed owner got its own deadline");
+    };
+    assert_observation(
+        answer,
+        FolderObservation::Ended { epoch: Some(4) },
+        "silent rename",
+    );
+    describer.assert_finished();
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_folder_observation_on_a_silent_registered_connection() {
+    use std::time::Duration;
+    let describer = Arc::new(ModuleScopeDescriber::new());
+    let (writer, mut peer) = tokio::sync::mpsc::channel(1);
+    describer.attach(writer);
+    let admitter = admitter().with_scope_describer(describer);
+    let scope = scope(3);
+    let shortened = Duration::from_secs(1);
+    for (bounded, expected) in [(true, shortened), (false, Duration::from_secs(10))] {
+        let started = tokio::time::Instant::now();
+        let mut observe = pin!(async {
+            if bounded {
+                admitter.observe_folder_within(&scope, shortened).await
+            } else {
+                admitter.observe_folder(&scope).await
+            }
+        });
+        let request = tokio::select! {
+            reply = &mut observe => panic!("the silent peer was not asked: {reply:?}"),
+            request = peer.recv() => request.unwrap(),
+        };
+        assert_eq!(request.header.ty, subc_protocol::FrameType::Request);
+        use subc_protocol::session::ModuleControlRequestFromModule;
+        let question: ModuleControlRequestFromModule =
+            serde_json::from_slice(&request.body).unwrap();
+        assert!(
+            matches!(question, ModuleControlRequestFromModule::ScopeDescribe {scope_ref, ..} if scope_ref == scope.scope_ref)
+        );
+        assert_observation(observe.await, UNAVAILABLE, "registered peer did not answer");
+        assert_eq!(started.elapsed(), expected);
+    }
 }
 
 #[tokio::test]

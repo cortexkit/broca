@@ -3,6 +3,7 @@ use std::io;
 use std::path::Path;
 
 use broca_records::session_storage::session_storage_head;
+use broca_session_loop::note_owner_bind;
 use broca_session_loop::writer::Writer;
 use broca_session_store::backend::{LocalBackend, SessionAddr, SessionBackend};
 use broca_session_store::head::{self, Head, Residence, SessionTriple};
@@ -49,6 +50,7 @@ impl HeadProof {
         stored: &ClosedOwnerSession,
     ) -> Option<Self> {
         if runtime.class_of(key).ok()? != Some(stored.class()) {
+            note_owner_bind!("closed head proof", "storage class changed",);
             return None;
         }
         let backend = runtime.backend(stored.class());
@@ -59,6 +61,7 @@ impl HeadProof {
         if head.billing_uncertain == Some(true)
             && !stored.binding().is_some_and(BillingBinding::changed)
         {
+            note_owner_bind!("closed head proof", "head billing flag without stored lock",);
             return None;
         }
         Some(Self {
@@ -102,7 +105,7 @@ impl HeadProof {
         stored: &ClosedOwnerSession,
         binding: BillingBinding,
         slot: Slot,
-        retention_allows: impl FnOnce() -> bool,
+        retention_allows: impl FnOnce() -> Result<(), OwnerPayerReply>,
     ) -> Result<(), OwnerPayerReply> {
         #[cfg(all(test, feature = "test-clock"))]
         runtime.closed_payer_test.probe(Probe::TailView);
@@ -126,9 +129,7 @@ impl HeadProof {
         checked_head(&self.backend, runtime, &self.addr, &self.triple, stored)
             .await
             .ok_or(OwnerPayerReply::Refused)?;
-        if !retention_allows() {
-            return Err(OwnerPayerReply::Refused);
-        }
+        retention_allows()?;
 
         #[cfg(all(test, feature = "test-clock"))]
         runtime.closed_payer_test.probe(Probe::LoadWriter);
@@ -192,20 +193,43 @@ async fn checked_head(
     let position = stored.position();
     #[cfg(all(test, feature = "test-clock"))]
     runtime.closed_payer_test.probe(Probe::BeforeHeadRead);
-    let (sealed, version) = backend.read_head(addr).await.ok()??;
-    let (head, _) = head::open(&sealed, runtime.deployment()).ok()?;
-    if version != position.version
-        || &head.triple != triple
+    let (sealed, version) = backend
+        .read_head(addr)
+        .await
+        .ok()
+        .flatten()
+        .or_else(|| head_refusal("head unavailable"))?;
+    let (head, _) = head::open(&sealed, runtime.deployment())
+        .ok()
+        .or_else(|| head_refusal("head did not open"))?;
+    let mismatch = if version != position.version {
+        Some("version")
+    } else if &head.triple != triple
         || head.session_id != stored.session_id()
         || head.incarnation != stored.incarnation()
-        || !matches!(head.residence, Residence::Local(()))
-        || head.open_log.as_ref().map(|open| open.change) != Some(position.log)
     {
-        return None;
+        Some("recorded identity")
+    } else if !matches!(head.residence, Residence::Local(())) {
+        Some("local residence")
+    } else if head.open_log.as_ref().map(|open| open.change) != Some(position.log) {
+        Some("open log")
+    } else {
+        None
+    };
+    if let Some(mismatch) = mismatch {
+        return head_refusal(mismatch);
     }
     #[cfg(all(test, feature = "test-clock"))]
     runtime.closed_payer_test.probe(Probe::LogEnd);
-    (backend.log_end(addr, &position.log).await.ok() == Some(position.len)).then_some(head)
+    if backend.log_end(addr, &position.log).await.ok() != Some(position.len) {
+        return head_refusal("log length");
+    }
+    Some(head)
+}
+
+fn head_refusal<T>(check: &'static str) -> Option<T> {
+    note_owner_bind!("closed head proof", check);
+    None
 }
 
 #[cfg(unix)]

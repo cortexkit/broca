@@ -516,7 +516,7 @@ async fn a_failed_parked_drain_retains_its_subscribers_for_the_failed_write_exit
     let parked = crate::store_fanout::ParkedSubscription {
         sink,
         from: crate::fanout::AttachFrom::Live,
-        block_order: true,
+        mode: crate::fanout::SubscribeMode::BlockOrder,
     };
     actor.session.backend().fail_once(0);
     let exit =
@@ -525,7 +525,7 @@ async fn a_failed_parked_drain_retains_its_subscribers_for_the_failed_write_exit
         panic!("a poisoned parked writer must reopen as failed")
     };
     assert_eq!(parked.len(), 1);
-    assert!(parked[0].block_order);
+    assert_eq!(parked[0].mode, crate::fanout::SubscribeMode::BlockOrder);
     assert!(!deliveries.is_closed());
     assert_eq!(first.await.unwrap(), OwnerPayerReply::LocalFailure);
     drop(commands);

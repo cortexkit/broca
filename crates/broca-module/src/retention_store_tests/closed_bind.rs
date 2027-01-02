@@ -887,10 +887,9 @@ async fn closed_bind_full_view_keeps_owner_rows_but_cannot_confirm_a_torn_tail()
     }
 }
 
-/// The source of a finished switch waits for its move. Nothing may open it, not even to repair it,
-/// and without an owner it gives nobody a route.
+/// The source of a finished switch waits for its move. A bind may not open it, not even to repair it.
 #[tokio::test]
-async fn closed_bind_neither_repairs_a_frozen_chat_nor_calls_it_free() {
+async fn closed_bind_never_repairs_a_frozen_chat() {
     use super::ledger_deadline::kept;
     use cortexkit_role_llm_runner::session_retention::Keep;
 
@@ -899,12 +898,7 @@ async fn closed_bind_neither_repairs_a_frozen_chat_nor_calls_it_free() {
     let owner = stamped("owner");
     for (name, stamp, torn, expected) in [
         ("torn", Some(&owner), true, ClosedOwnerRead::SameOwner),
-        (
-            "unowned",
-            None,
-            false,
-            ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::Inconclusive),
-        ),
+        ("unowned", None, false, ClosedOwnerRead::NoScope),
     ] {
         let key = rig.key(name);
         let mut session = Session::create(

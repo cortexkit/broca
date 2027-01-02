@@ -19,7 +19,9 @@ impl BrocaSubject {
             .as_array()
             .expect("role.describe capabilities");
         let declares = |capability: &str| groups.iter().any(|group| group == capability);
-        use cortexkit_role_llm_runner::capabilities::{BILLING_OWNER, SELECTED_TURN};
+        use cortexkit_role_llm_runner::capabilities::{
+            BILLING_OWNER, FOLLOWS_FOLDER, SELECTED_TURN,
+        };
         self.shared
             .billing_owner
             .set(declares(BILLING_OWNER))
@@ -27,6 +29,10 @@ impl BrocaSubject {
         self.shared
             .selected_turn_advertised
             .set(declares(SELECTED_TURN))
+            .unwrap();
+        self.shared
+            .follows_folder_advertised
+            .set(declares(FOLLOWS_FOLDER))
             .unwrap();
         if declares(BILLING_OWNER) {
             let (handle, serve) = subc_client_rs::serve_with_handle(

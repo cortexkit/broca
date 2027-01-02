@@ -5,8 +5,11 @@ use crate::writer::StepBoundary;
 use broca_core::compaction_v2::request::AfterApply;
 
 mod route_recovery;
+mod staged_model;
 use broca_records::record::PlanManifest;
 pub(super) use route_recovery::{first_route, FirstRoute};
+pub use staged_model::model_riding_point;
+pub(super) use staged_model::stage_model_plan;
 use std::collections::BTreeSet;
 
 pub(super) fn declared(operations: &broca_session_store::fold::operations::Operations) -> bool {
@@ -184,6 +187,17 @@ pub(super) async fn recovery_ride<W: Writer>(
         return Ok(AfterApply::None);
     }
     let run_id = &admission.run_id;
+    if writer.records_model_request_facts()
+        && run_state(writer).model_change().is_some_and(|change| {
+            change.step_id == step
+                && change.phase == broca_session_store::record::ModelChangePhase::Done
+        })
+    {
+        let records = writer.open_log_records().await?;
+        if staged_model::ride_already_taken(&records, run_id, step) {
+            return Ok(AfterApply::RideSettled);
+        }
+    }
     if !admission.mid_run.replay.is_empty() {
         let records = writer.open_run_tail(run_id, 0).await?;
         let owed = recovery_ride_in(&records, run_id, step);
@@ -241,6 +255,15 @@ fn recovery_ride_in(records: &[(u64, Record)], run_id: &str, step: u64) -> After
     let mut owed = AfterApply::None;
     for (_, record) in records {
         match record {
+            // The new model's plan is saved after rendering, so recording it does
+            // not open another request to the compaction provider for a view.
+            Record::ModelChange(change)
+                if change.run_id == run_id
+                    && change.step_id == step
+                    && change.phase == broca_session_store::record::ModelChangePhase::Done =>
+            {
+                owed = AfterApply::None;
+            }
             Record::RefreshApplied(apply) if apply.at_step == Some(step) => {
                 owed = AfterApply::SurfaceChange
             }
@@ -460,6 +483,7 @@ pub(crate) struct State {
     pub(super) replay: Replay,
     pub(super) removed_tools: BTreeSet<String>,
     pub(super) signed_floor: Option<StepBoundary>,
+    pub(super) staged_generation: Option<u64>,
 }
 
 pub(super) fn has_applied_change<W: Writer>(writer: &W) -> bool {

@@ -55,14 +55,28 @@ impl Peers {
         }
     }
 
-    async fn runner(&self, root: &Path, cipher: Cipher, scope: Option<ScopeStamp>) -> TierServeRig {
-        let retention = Arc::new(
+    fn retention(root: &Path) -> Arc<broca_module::retention::RetentionService> {
+        Arc::new(
             broca_module::retention::RetentionService::new(
                 root,
                 Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
             )
             .unwrap(),
-        );
+        )
+    }
+
+    async fn runner(&self, root: &Path, cipher: Cipher, scope: Option<ScopeStamp>) -> TierServeRig {
+        self.runner_with_retention(root, cipher, scope, Self::retention(root))
+            .await
+    }
+
+    async fn runner_with_retention(
+        &self,
+        root: &Path,
+        cipher: Cipher,
+        scope: Option<ScopeStamp>,
+        retention: Arc<broca_module::retention::RetentionService>,
+    ) -> TierServeRig {
         let executor = alias_executor(
             root,
             &self.vault,
@@ -76,7 +90,8 @@ impl Peers {
                 Default::default(),
             ),
         ))
-        .with_spend_budget(self.budget.client.clone());
+        .with_spend_budget(self.budget.client.clone())
+        .with_clock(retention.clock.clone());
         let service = Service {
             cipher,
             ..self.service.clone()
@@ -497,13 +512,18 @@ async fn billing_owner_unscoped_release_keeps_active_run_guard() {
     broca_test_support::remove_rig_dir(&root);
 }
 
+#[cfg(all(debug_assertions, feature = "test-hooks", feature = "test-clock"))]
 #[tokio::test]
 async fn billing_owner_unscoped_recovery_does_not_repeat_paid_step() {
     const CRASH_ROOT: &str = "BROCA_TEST_ENDED_LINK_CRASH_ROOT";
     let name = format!("{CASE}billing_owner_unscoped_recovery_does_not_repeat_paid_step");
-    if !run_catalog_drift_child(&name) || !broca_module::billing_owner::bills_linked_chats() {
+    if !run_catalog_drift_child_with(&name, |child| {
+        child.env("BROCA_TEST_HOOKS_BILLING_OWNER_V1", "1");
+        child.env("BROCA_TEST_HOOKS_SPEND_WAIT_V1", "1");
+    }) {
         return;
     }
+    assert!(broca_module::billing_owner::bills_linked_chats());
     let _catalog = install_queued_ultrafast_catalog();
     if let Some(root) = std::env::var_os(CRASH_ROOT) {
         let root = Path::new(&root);
@@ -553,7 +573,20 @@ async fn billing_owner_unscoped_recovery_does_not_repeat_paid_step() {
     let peer_root = fresh_vault_root("ended-link-recovery-peers");
     let peers = Peers::start(&peer_root, None).await;
     peers.parent_state(ParentState::Ended);
-    let mut rig = peers.runner(&root, Cipher::None, None).await;
+    let now = broca_core::clock::epoch_millis().unwrap();
+    let set_clock = |elapsed| {
+        std::fs::write(
+            root.join("test-clock"),
+            json!({"now_ms": now + elapsed}).to_string(),
+        )
+        .unwrap();
+    };
+    set_clock(0);
+    let retention = Peers::retention(&root);
+    let clock = retention.clock.clone();
+    let mut rig = peers
+        .runner_with_retention(&root, Cipher::None, None, retention)
+        .await;
     rig.bind_session(OWNER, "session", Some(peers.child_owner()), None)
         .await;
     refused(
@@ -563,6 +596,27 @@ async fn billing_owner_unscoped_recovery_does_not_repeat_paid_step() {
     assert_eq!(rig.registry.slot_state(&rig.session), None);
     let opens = broca_module::registry::actor_opens();
     let rig = tokio::sync::Mutex::new(rig);
+    let before = peers.service.seen.load(Ordering::SeqCst);
+    // The second recovery observation can only be sent after the first started the ended-scope
+    // wait. Drive the wire while waiting so the service's answers reach the recovering actor.
+    broca_test_support::wait_until("the recovering run rechecks the ended scope", || async {
+        let frame = request(
+            &mut *rig.lock().await,
+            OWNER,
+            "run.result",
+            json!({"run_id": run}),
+        )
+        .await;
+        if peers.service.seen.load(Ordering::SeqCst) < before + 2 {
+            return Err(tier_reply(&frame).to_string());
+        }
+        assert_eq!(frame.header.ty, FrameType::Error, "{}", tier_reply(&frame));
+        Ok(())
+    })
+    .await;
+    assert_eq!(peers.counts(), [0, 0, 0]);
+    set_clock(60_000);
+    clock.refresh().unwrap();
     broca_test_support::wait_until("the ended link settles the interrupted run", || async {
         let frame = request(
             &mut *rig.lock().await,

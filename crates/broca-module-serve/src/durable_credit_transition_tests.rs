@@ -83,7 +83,12 @@ pub(super) async fn offer_and_back() -> RecordedCase {
     assert_eq!(recorder.call_counts(), counts);
     assert_eq!(live.lock().unwrap().len(), 3);
     assert_recorded_admission(&records, &BASE);
-    assert!(recorder.releases.0.lock().unwrap().is_empty());
+    // The step on bought credit is asked about, and its hold goes back at the turn's end.
+    let releases: Vec<_> = broca_session_loop::paid_extras::enabled()
+        .then(|| (BASE.run.to_owned(), super::STEP_HOLD.to_owned()))
+        .into_iter()
+        .collect();
+    assert_eq!(*recorder.releases.0.lock().unwrap(), releases);
     assert!(recorder.routing.pending.lock().unwrap().is_empty());
 
     let attempts = attempts(&rows);

@@ -6,13 +6,19 @@ use std::sync::Arc;
 use super::extra_spend::{self, Blocked};
 use broca_catalog::live::WireFamilyId;
 use broca_module::{WarmError, WarmJob};
-use broca_protocol::spend_budget::MAX_NANOS;
+use broca_protocol::{spend_budget::MAX_NANOS, Usage};
+use broca_session_loop::paid_extras::{self, CreditRequest};
 use broca_session_loop::spend_limit::{accelerated_tier, BudgetOwner, Reservation};
 
 /// Quote one refresh of the measured prefix. Responses also allows 16 output tokens. Rates are
 /// dollars per million tokens, the tracker takes nanodollars. A missing input count, an unknown
 /// tariff, or an estimate rounded to zero must not turn this into a zero-cost hold lookup.
-fn estimate(owner: &dyn BudgetOwner, job: &WarmJob, family: WireFamilyId) -> Option<u64> {
+fn estimate(
+    owner: &dyn BudgetOwner,
+    job: &WarmJob,
+    family: WireFamilyId,
+    at_ms: u64,
+) -> Option<u64> {
     let tokens = job.prefix_tokens.filter(|count| *count > 0)?;
     let config = &job.config;
     let provider = config.billed_provider();
@@ -25,6 +31,40 @@ fn estimate(owner: &dyn BudgetOwner, job: &WarmJob, family: WireFamilyId) -> Opt
     } else {
         (&config.frozen_render_config, config.model.model_id.as_str())
     };
+    if let Some(selection) = config
+        .auth_selection
+        .as_ref()
+        .filter(|selection| paid_extras::marked(selection))
+    {
+        let output = match family {
+            WireFamilyId::AnthropicMessages => 0,
+            WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt => 16,
+            _ => return None,
+        };
+        let usage = Usage {
+            input_tokens: Some(0),
+            cached_input_tokens: Some(tokens),
+            output_tokens: Some(output),
+            ..Usage::default()
+        };
+        let mut request = CreditRequest::new(
+            provider,
+            model,
+            selection.auth_method.as_deref(),
+            render,
+            at_ms,
+            usage,
+        );
+        if output != 0 {
+            // A prompt cache key is only a hint, so the refresh may pay for a cache miss.
+            request.alternative = Some(Usage {
+                input_tokens: Some(tokens),
+                cached_input_tokens: None,
+                ..usage
+            });
+        }
+        return owner.credit_price(request);
+    }
     let prices = if accelerated_tier(render).is_some() {
         owner.accelerated_rates(provider, model, render, tokens)?
     } else {
@@ -70,11 +110,26 @@ pub(super) async fn reserve(
     job: &WarmJob,
     family: WireFamilyId,
     resolution: &super::AuthResolution,
+    at_ms: u64,
 ) -> Result<Option<Reservation>, WarmError> {
-    let (Some(owner), Some(selection)) = (owner, resolution.selection.as_ref()) else {
+    let credits = job
+        .config
+        .auth_selection
+        .as_ref()
+        .is_some_and(paid_extras::marked);
+    let Some(owner) = owner else {
         return Ok(None);
     };
-    if !owner.needs_check(selection) {
+    let Some(selection) = resolution.selection.as_ref() else {
+        return if credits {
+            Err(WarmError::Unavailable(
+                "no resolved account for this refresh".into(),
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if !credits && !owner.needs_check(selection) {
         return Ok(None);
     }
     let id = broca_core::attempt_id::mint_attempt_id()
@@ -89,7 +144,7 @@ pub(super) async fn reserve(
         job.scope.as_ref(),
         format!("warm-{}", id.as_str()),
         credential,
-        estimate(owner.as_ref(), job, family),
+        (estimate(owner.as_ref(), job, family, at_ms), credits),
         true,
     )
     .await

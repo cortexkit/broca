@@ -24,7 +24,7 @@ use crate::head::Head;
 use crate::record::{ChangeKind, InputMedia, MediaObject, Placement, Record, SendMedia};
 
 /// Attempt evidence from records at or after the open log's checkpoint.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct AttemptTail {
     /// Next seq at the checkpoint, excluding older transcript records carried into this log.
     tail_start: u64,
@@ -63,7 +63,7 @@ impl AttemptTail {
 
 /// What the session keeps about the open log's records, rebuilt whenever the open log is
 /// replaced and kept current on every append.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct OpenLogIndex {
     pub(super) attempts: AttemptTail,
     /// The log supplies `EntryFacts` in sequence order. Keep the sequence and ordinal pairs

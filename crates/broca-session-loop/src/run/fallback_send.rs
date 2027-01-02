@@ -6,6 +6,7 @@
 //! sending as they always did.
 
 use super::*;
+mod paid_extras;
 use crate::account_move::Sending;
 use broca_core::provider::BeforeAttempt;
 
@@ -74,7 +75,9 @@ pub(super) async fn blocked<W: Writer, P, T>(
         })
         .collect();
     let mut blocked = Vec::new();
-    if let Some((budget, _)) = spending(seams, admission, budget) {
+    if let Some((budget, _)) = spending(seams, admission, budget)
+        .filter(|(_, selection)| !crate::paid_extras::marked(selection))
+    {
         let unpriced = crate::refusal::frozen_fallbacks(&admission.render_config)
             .filter(|(_, render)| broca_protocol::frozen_applied_service_tier(render).is_some())
             .filter(|(model, render)| {
@@ -166,12 +169,13 @@ impl FallbackSend<'_> {
         if !spend_limit::usable_placement(writer, budget) {
             return false;
         }
-        let Some(render) = fallback_render(admission, self.model)
-            .filter(|render| broca_protocol::frozen_applied_service_tier(render).is_some())
-        else {
+        let selection = run_selection(seams, admission);
+        let credits = selection.is_some_and(crate::paid_extras::marked);
+        let Some(render) = fallback_render(admission, self.model).filter(|render| {
+            credits || broca_protocol::frozen_applied_service_tier(render).is_some()
+        }) else {
             return true;
         };
-        let selection = run_selection(seams, admission);
         let refuse = |why: &str| {
             tracing::info!(target: "broca::refusal_fallback", run_id = %admission.run_id,
                 fallback = %self.model.model_id, why,
@@ -190,12 +194,17 @@ impl FallbackSend<'_> {
         let output = last
             .and_then(|usage| usage.output_tokens)
             .unwrap_or_else(|| spend_limit::output_estimate(seams.provider, opts));
-        let priced = spend_limit::Priced::fallback(admission, self.model, render);
-        let Some(estimate) =
-            priced.first_send(budget, self.prompt_tokens, output, self.credited, last)
-        else {
+        let estimate = self.estimate(
+            admission,
+            render,
+            budget,
+            selection,
+            (seams.now_ms)(),
+            (output, last),
+        );
+        if estimate.is_none() && !credits {
             return budget.owner_removed().await || refuse("its model has no usable price");
-        };
+        }
         budget
             .reserve_fallback(
                 admission.send.scope.as_ref(),

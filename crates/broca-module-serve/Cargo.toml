@@ -121,6 +121,7 @@ libc = "0.2"
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
+broca-module = { path = "../broca-module", features = ["test-clock"] }
 broca-session-store = { path = "../broca-session-store", features = ["synthetic"] }
 ck-session-import = { path = "../ck-session-import" }
 broca-subc = { path = "../broca-subc", features = ["test-clock", "test-refusals"] }

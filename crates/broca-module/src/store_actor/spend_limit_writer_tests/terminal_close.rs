@@ -690,6 +690,7 @@ fn pause() -> Pause {
             request_id: QUESTION.into(),
             question: SpendLimitQuestion::BudgetOwner,
         })),
+        unsettled: None,
         routing_admission: None,
     }
 }

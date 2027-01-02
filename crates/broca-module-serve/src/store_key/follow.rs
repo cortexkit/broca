@@ -56,6 +56,14 @@ impl KeyLoader {
                         listed = source.list() => listed,
                     };
                     locked = matches!(listed, Err(broca_subc::VaultError::VaultLocked));
+                    if locked
+                        || matches!(
+                            listed,
+                            Err(broca_subc::VaultError::NoConsumerIdentity { .. })
+                        )
+                    {
+                        self.slot.first_keys_settled();
+                    }
                     match listed {
                         Ok(listed) => {
                             listing.store_listed(ticket, listed);
@@ -132,6 +140,7 @@ impl KeyLoader {
                 .map_or_else(BTreeSet::new, |(rows, _)| granted_keys(rows));
             if current.is_some() {
                 if granted.is_empty() {
+                    self.slot.first_keys_settled();
                     // No read follows that could say whether the vault is still locked.
                     self.slot.set_vault_locked(false);
                     if !warned_no_grants {
@@ -161,6 +170,7 @@ impl KeyLoader {
                 .map(|id| async move { (id, read_key(source, id).await) })
                 .buffer_unordered(4));
             let mut loaded = false;
+            let mut answered = false;
             let mut listing_changed = false;
             while let Some((id, result)) = tokio::select! {
                 biased;
@@ -179,6 +189,7 @@ impl KeyLoader {
                         .map_err(|_| KeyUnavailable::Open),
                     Err(error) => Err(error),
                 };
+                answered |= !matches!(result, Err(KeyUnavailable::Unreachable));
                 self.slot
                     .set_vault_locked(matches!(result, Err(KeyUnavailable::Locked)));
                 match result {
@@ -205,6 +216,9 @@ impl KeyLoader {
                         retry.insert(id, (Instant::now() + wait, wait));
                     }
                 }
+            }
+            if answered {
+                self.slot.first_keys_settled();
             }
             if loaded {
                 if let Some(pass) = first.take() {

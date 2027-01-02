@@ -132,13 +132,16 @@ pub(super) fn send_fields(
     peer: &RecordingRoutingPeer,
 ) -> Map<String, Value> {
     let mut fields = json!({"model":{"provider":peer.fixture()["provider"],"model":format!("{PLAN_MODEL_PREFIX}{session}")},
-        "auth":{"method":peer.method()},"cache":{"key":session}});
+        "auth":{"method":peer.method()}});
     if peer.method() == "apikey" {
         fields["auth"]["pool"] = json!("fixture-key-pool");
     }
     if first {
+        fields["cache"] = json!({"key":session});
         fields["system"] = json!(format!("{SESSION_MARKER}{session}"));
-        if refusal_fixture(session) && session.starts_with("cf-on_spend_limit_refuse_mid_run-") {
+        if session.starts_with("cf-on_spend_limit_refuse_mid_run-")
+            || session.starts_with("cf-spend_declined_mid_run-")
+        {
             fields["tools"] = json!([{
                 "name": SCRIPTED_TOOL,
                 "description": "Answers each call with its scripted result.",
@@ -225,6 +228,10 @@ pub(super) async fn session_live(
 /// step-event fixtures use the native provider and its test vault, and the fork cases that route
 /// the head's account install a routing peer on their head.
 pub(super) fn needs_vault_runner(session: &str) -> bool {
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    if key_search::is_fixture(session) {
+        return true;
+    }
     session.contains("routed-account")
         || session.contains("account_route")
         || step_events::fixture_session(session)
@@ -327,6 +334,13 @@ pub(super) fn seed_catalog(
             // The HTTP stand-in serves Chat Completions SSE, not Responses SSE. ChatGPT
             // still selects its separate Responses family and WebSocket fixture by method.
             value["models"][&model]["wire.shape"] = json!({"value":"completions","from":"fixture"});
+            #[cfg(all(debug_assertions, feature = "test-hooks"))]
+            if key_search::is_fixture(session) {
+                for field in ["rate.input", "rate.output"] {
+                    value["models"][&model][field] = json!({"currency":"USD","exponent":9,
+                        "state":"priced","units":2_000_000_000_u64});
+                }
+            }
         }
     }
     // Antigravity signs in to Google Code Assist, which names its backend model per reasoning
@@ -371,11 +385,10 @@ pub(super) fn configure_native(
         .remove("BROCA_PROVIDER_BASE_URL");
     let methods = root.join("routed-auth-methods.json");
     let selected = session.filter(|session| selected_turn::session(session));
-    let openai = if selected.is_some() {
-        "apikey"
-    } else {
-        "chatgpt"
-    };
+    let api_key_fixture = selected.is_some();
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    let api_key_fixture = api_key_fixture || session.is_some_and(key_search::is_fixture);
+    let openai = if api_key_fixture { "apikey" } else { "chatgpt" };
     std::fs::write(
         &methods,
         json!({"defaults":{"anthropic":"oauth","openai":openai,"google":"antigravity"}})
@@ -491,6 +504,10 @@ impl Router {
             return Err(HarnessError::new(
                 "runner is not declared to follow account choices",
             ));
+        }
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        if let Some(answer) = key_search::reply(&self.shared, &self.session, request) {
+            return Ok(answer);
         }
         let card = card_withdrawal::routing_session(&self.session);
         if request["method"] == "role.describe" && !card {
@@ -623,6 +640,22 @@ impl subc_client_rs::ModuleHandler for Router {
                 Ok((request, answer))
             });
         match result {
+            Ok((_, answer)) if answer.get("error").is_some() && self.native_refusals() => {
+                let error = &answer["error"];
+                let code = error["code"].as_str().expect("fixture refusal code").into();
+                let message = error["message"]
+                    .as_str()
+                    .expect("fixture refusal message")
+                    .into();
+                match error.get("detail") {
+                    Some(detail) => subc_client_rs::HandlerOutcome::ErrorWithDetail {
+                        code,
+                        message,
+                        detail: detail.clone(),
+                    },
+                    None => subc_client_rs::HandlerOutcome::Error { code, message },
+                }
+            }
             Ok((request, answer)) => {
                 if let Some(refusal) =
                     spend_refuse::routing_answer(&self.shared, &self.session, &request)
@@ -633,6 +666,16 @@ impl subc_client_rs::ModuleHandler for Router {
             }
             Err(error) => self.reply(Err(error)),
         }
+    }
+}
+
+impl Router {
+    fn native_refusals(&self) -> bool {
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        if key_search::is_fixture(&self.session) {
+            return true;
+        }
+        selected_turn::session(&self.session)
     }
 }
 
@@ -689,7 +732,12 @@ pub(super) fn http_request_evidence(headers: &str) -> HttpRequestEvidence {
         .lines()
         .find_map(|line| line.strip_prefix("authorization:"))
         .map(str::trim);
-    let credential_id = credentials().into_iter().find_map(|row| {
+    let rows = credentials().into_iter();
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    let mut rows = rows.chain(key_search::credentials());
+    #[cfg(not(all(debug_assertions, feature = "test-hooks")))]
+    let mut rows = rows;
+    let credential_id = rows.find_map(|row| {
         let id = row["id"].as_str()?;
         let expected = format!("bearer {}", String::from_utf8(credential_payload(id)).ok()?);
         (authorization == Some(expected.as_str())).then(|| id.to_owned())
@@ -813,6 +861,10 @@ pub(super) async fn register(
         .await?,
     );
     let mut vault = Vault::new(model_url);
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    if key_search::is_fixture(session) {
+        vault.rows = key_search::credentials().into_iter().collect();
+    }
     if selected_turn::session(session) {
         // The selected send leaves authentication to the runner. Offer only API keys so a
         // subscription credential cannot take precedence over the account the peer serves.
@@ -830,7 +882,10 @@ fn router_manifest(session: &str) -> subc_protocol::manifest::ModuleManifest {
         "route.account_for",
         "route.account_observe",
     ];
-    if card_withdrawal::routing_session(session) {
+    let releases = card_withdrawal::routing_session(session);
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    let releases = releases || key_search::is_fixture(session);
+    if releases {
         ops.push("route.account_release");
     }
     manifest(ROUTER, &ops)

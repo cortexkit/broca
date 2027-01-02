@@ -45,6 +45,7 @@ pub(in crate::session) fn pause(run_id: &str, reason: PauseReason) -> Record {
         ts_ms: Some(50),
         error: None,
         account_limit: None,
+        unsettled: None,
         routing_admission: None,
         spend_limit,
     })

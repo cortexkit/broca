@@ -91,7 +91,7 @@ async fn closed_bind_operation_rejects_slotless_replacement_deletion_and_positio
 }
 
 #[tokio::test]
-async fn closed_bind_operation_due_without_clock_judgment_and_unknown_deadline_refuse() {
+async fn closed_bind_operation_reports_expiry_without_accepting_an_unknown_deadline() {
     let rig = Rig::new("closed-bind-recheck-deadline", Duration::from_secs(600)).await;
     let scope = stamped("owner");
     let class = StorageClass::Ephemeral;
@@ -122,7 +122,9 @@ async fn closed_bind_operation_due_without_clock_judgment_and_unknown_deadline_r
     rig.service.clock.refresh().unwrap();
     assert_eq!(
         submit(&rig.registry, auth, &scope, ordinary()).await.err(),
-        Some(OwnerPayerReply::Refused)
+        Some(OwnerPayerReply::Expired {
+            expired_at_ms: DEADLINE_MS,
+        })
     );
     let probes = rig.runtime.closed_payer_test.take_probes();
     assert!(probes.contains(&Probe::LogEnd));

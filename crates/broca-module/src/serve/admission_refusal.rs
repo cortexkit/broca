@@ -461,7 +461,13 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
                 }),
             )
         }
-        AdmissionRefusal::RoutingUnavailable(body) => (body.code, body.message, None, None, None),
+        AdmissionRefusal::RoutingUnavailable(body) => (
+            body.code,
+            body.message,
+            Some(body.detail.retry_after_secs),
+            None,
+            Some(json!({"reason": body.detail.reason})),
+        ),
         AdmissionRefusal::Other(body)
             if matches!(
                 served,
@@ -502,6 +508,30 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A caller reads the same wait and reason from a refused send and from a queued message's run.
+    #[test]
+    fn a_queued_message_names_routings_silence_as_a_direct_send_does() {
+        for silence in [
+            broca_core::RoutingUnavailable::unreachable(),
+            broca_core::RoutingUnavailable::no_decision_within_budget(1500),
+            broca_core::RoutingUnavailable::invalid_pick(),
+        ] {
+            let Some(AdmissionRefusal::RoutingUnavailable(direct)) =
+                admission_refusal(&ServeError::RoutingUnavailable(silence.clone()))
+            else {
+                panic!("routing's silence refuses a send");
+            };
+            let (queued, detail) = queued_admission_error(RunError::RoutingUnavailable(silence));
+            assert_eq!(direct.code, "account_selection_refused");
+            assert_eq!(queued.provider_code.as_deref(), Some(&*direct.code));
+            assert_eq!(queued.class, ErrorClass::Transient);
+            assert_eq!(queued.retry_after_secs, Some(5.0));
+            assert_eq!(direct.detail.retry_after_secs, 5.0);
+            assert_eq!(queued.resets_at_ms, None);
+            assert_eq!(detail, Some(json!({"reason": direct.detail.reason})));
+        }
+    }
 
     #[test]
     fn full_upload_staging_uses_the_retryable_runner_code() {

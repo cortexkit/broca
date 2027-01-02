@@ -12,6 +12,7 @@ use super::{
 };
 use crate::registry::OpenError;
 use crate::serve::ServeError;
+use crate::session_cmd::OwnerPayerReply;
 use crate::store_authorization::{OwnershipChecks, PayerFacts};
 use crate::store_open::{DeadlineDecision, OwnershipProbe};
 use crate::store_reads::query;
@@ -35,6 +36,8 @@ pub enum ClosedOwnerRead {
     Expired,
     PolicyDeleted,
     DifferentOwner,
+    /// The stored owner binds, and nothing of this chat can go to another payer by it.
+    NothingToCompare,
     SameOwner,
     Unavailable(ClosedOwnerUnavailable),
 }
@@ -51,6 +54,7 @@ impl ClosedOwnerRead {
                 | Self::Expired
                 | Self::PolicyDeleted
                 | Self::DifferentOwner
+                | Self::NothingToCompare
         )
     }
 }
@@ -83,6 +87,27 @@ impl ClosedBindAuthorization {
     #[doc(hidden)]
     pub fn stored(&self) -> Option<&ClosedOwnerSession> {
         self.stored.as_ref()
+    }
+
+    /// For the stored owner's bind that can't change the payer now: the comparison found nothing to
+    /// compare, or the chat is frozen.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_nothing_to_compare(mut self) -> Self {
+        if self.read == ClosedOwnerRead::SameOwner {
+            self.read = ClosedOwnerRead::NothingToCompare;
+        }
+        self
+    }
+
+    /// The closed proof cannot settle retention here. Let the ordinary opener judge it,
+    /// but only for the authenticated stored owner of a locally held, unfrozen chat.
+    #[doc(hidden)]
+    pub fn needs_retention_open(&self) -> bool {
+        self.read == ClosedOwnerRead::SameOwner
+            && self.stored.as_ref().is_some_and(|stored| {
+                stored.deadline == RetentionDeadline::Unknown && !stored.frozen()
+            })
     }
 
     #[cfg(all(test, feature = "test-clock"))]
@@ -173,6 +198,14 @@ impl ClosedOwnerSession {
     #[doc(hidden)]
     pub fn retention_clock_believed(&self) -> Option<bool> {
         self.clock_believed
+    }
+
+    pub(super) fn retention_expiry_reply(&self, expired_at_ms: u64) -> OwnerPayerReply {
+        if self.facts.has_policy || self.facts.released {
+            OwnerPayerReply::PolicyDeleted
+        } else {
+            OwnerPayerReply::Expired { expired_at_ms }
+        }
     }
 
     /// A view can answer ownership while ignoring a torn suffix. A payer match or an existing
@@ -316,9 +349,8 @@ impl LineageRegistry {
             } else if !at.facts.frozen && (!at.complete_tail || at.facts.open_change) {
                 repair_dependent()
             } else {
-                let admission_decided = left == Ok(Some(false))
-                    && !at.facts.frozen
-                    && deadline != RetentionDeadline::Unknown;
+                let admission_decided =
+                    left == Ok(Some(false)) && deadline != RetentionDeadline::Unknown;
                 match owner {
                     StoredScopeOwner::Different => ClosedOwnerRead::DifferentOwner,
                     // A first-admission route may bind, but a send still refuses linked

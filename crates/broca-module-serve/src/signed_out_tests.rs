@@ -85,6 +85,12 @@ impl broca_module_serve::account_routing::RoutingTransport for SignedOutRouting 
                 "account": {"provider":"openai","method":"chatgpt","account_id":account,"credential_id":credential},
                 "reason": {"decision_id":decision}
             }});
+            if request["params"]["decision_id"].is_string() {
+                reply["result"]["admission"] = json!({
+                    "id": request["params"]["admission_id"], "state": "admitted"
+                });
+                reply["result"]["pin"] = json!({"admission_valid_until_ms": now_ms() + 60_000});
+            }
             if let Some(limits) = self.admission_limits.lock().unwrap().as_ref() {
                 reply["result"]["limits"] = limits.clone();
             }
@@ -940,6 +946,66 @@ async fn signed_out_refuse_unreachable_and_missing_capabilities_stay_paused() {
         );
         assert_eq!(session.operations().run.as_ref().unwrap().finished, None);
         assert!(rig.sent.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn decision_accounts_only_blocks_unauthorized_sign_in_continuations() {
+    for (name, reply, expected) in [
+        (
+            "unreachable",
+            Err("routing transport unavailable".into()),
+            None,
+        ),
+        ("unreadable", Ok(Ok(b"not a routing reply".to_vec())), None),
+        (
+            "predecessor",
+            answer(json!({"kind":"offer", "credential_id":CRED_B, "account":B,
+            "decision_id":"decision-a", "valid_until_ms":now_ms() + 60_000})),
+            None,
+        ),
+        ("granted", offer(), Some(B)),
+    ] {
+        let rig =
+            SignedOutRig::new(&format!("decision-sign-in-{name}"), true, None, vec![reply]).await;
+        let (_, session) = rig.session().await;
+        let (commands, task) = rig.actor(session);
+        assert!(matches!(
+            send_account_request(
+                &commands,
+                "caller-decided",
+                json!({
+                    "model":{"provider_module_id":"openai","model_id":"gpt-5"},
+                    "input":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
+                    "tools":[], "stop_when":[{"type":"step_count","n":1}],
+                    "route_decision_id":"decision-a",
+                }),
+                None
+            )
+            .await,
+            broca_module::actor::SendOutcome::Active { .. }
+        ));
+        actor_idle(&commands).await;
+        drop(commands);
+        let session = task.await.unwrap();
+        assert_eq!(
+            session.operations().run.as_ref().unwrap().paused,
+            expected
+                .is_none()
+                .then_some(broca_protocol::PauseReason::AuthRequired),
+            "{name}"
+        );
+        assert_eq!(
+            rig.sent.lock().unwrap().as_slice(),
+            expected.as_slice(),
+            "{name}"
+        );
+        let questions = rig.routing.questions();
+        assert_eq!(questions.len(), 1, "{name}");
+        assert_eq!(
+            questions[0].1["params"]["previous_decision_id"],
+            "decision-a"
+        );
     }
 }
 

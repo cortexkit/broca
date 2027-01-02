@@ -1078,6 +1078,25 @@ impl Drop for FailureDiagnostics {
     }
 }
 
+/// What a rig has beyond the plain one.
+struct With {
+    index_name: &'static str,
+    run_events: bool,
+    report_waits: bool,
+    folders: bool,
+}
+
+impl Default for With {
+    fn default() -> Self {
+        Self {
+            index_name: "store.db",
+            run_events: false,
+            report_waits: false,
+            folders: false,
+        }
+    }
+}
+
 impl Rig {
     /// The module and model provider run in-process, so daemon stdio cannot report their errors.
     pub fn failure_diagnostics(&self) -> FailureDiagnostics {
@@ -1120,9 +1139,10 @@ impl Rig {
             broca_module::actor::IDLE_TTL,
             false,
             "runner",
-            false,
-            "run-index.db",
-            false,
+            With {
+                index_name: "run-index.db",
+                ..With::default()
+            },
         )
         .await;
         rig.enable_retention();
@@ -1180,14 +1200,24 @@ impl Rig {
         daemon_scopes: bool,
         harness: &str,
     ) -> Self {
+        Self::open_with_run_events(dir, idle_ttl, daemon_scopes, harness, With::default()).await
+    }
+
+    /// A rig whose chats follow their folders. Its plan admitter has to answer about them.
+    #[allow(dead_code)]
+    pub async fn start_following_folders(tag: &str, daemon_scopes: bool) -> Self {
+        let dir = broca_test_support::scratch_root()
+            .join(format!("follows-folder-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
         Self::open_with_run_events(
             dir,
-            idle_ttl,
+            broca_module::actor::IDLE_TTL,
             daemon_scopes,
-            harness,
-            false,
-            "store.db",
-            false,
+            "runner",
+            With {
+                folders: true,
+                ..With::default()
+            },
         )
         .await
     }
@@ -1200,9 +1230,10 @@ impl Rig {
             broca_module::actor::IDLE_TTL,
             false,
             "broca",
-            true,
-            "store.db",
-            false,
+            With {
+                run_events: true,
+                ..With::default()
+            },
         )
         .await
     }
@@ -1216,9 +1247,10 @@ impl Rig {
             broca_module::actor::IDLE_TTL,
             false,
             "runner",
-            false,
-            "store.db",
-            true,
+            With {
+                report_waits: true,
+                ..With::default()
+            },
         )
         .await
     }
@@ -1239,10 +1271,9 @@ impl Rig {
         idle_ttl: Duration,
         daemon_scopes: bool,
         harness: &str,
-        run_events: bool,
-        index_name: &str,
-        report_waits: bool,
+        with: With,
     ) -> Self {
+        let index_name = with.index_name;
         let store = Arc::new(broca_store::SqliteStore::open(dir.join(index_name)).unwrap());
         broca_store::session_refs::migrate(
             &dir.join(index_name),
@@ -1267,7 +1298,12 @@ impl Rig {
         .with_billing(broca_module::store_billing::StoreBilling {
             index: store.clone() as Arc<dyn broca_core::ExportIndex>,
         });
-        let runtime = Arc::new(if run_events {
+        let runtime = if with.folders {
+            runtime.with_run_index_for_test()
+        } else {
+            runtime
+        };
+        let runtime = Arc::new(if with.run_events {
             store.enable_bus_events("box_sample").unwrap();
             runtime.with_run_events(Arc::new(SampleOutbox(store.clone())))
         } else {
@@ -1314,7 +1350,10 @@ impl Rig {
                     subc_protocol::session::ACCEPTING_DRAIN_CAPABILITY,
                 )
                 .chain(daemon_scopes.then_some(subc_protocol::scope::CAP_SCOPES_V1))
-                .chain(report_waits.then_some(subc_protocol::session::DRAIN_WAITING_CAPABILITY))
+                .chain(
+                    with.report_waits
+                        .then_some(subc_protocol::session::DRAIN_WAITING_CAPABILITY),
+                )
                 .map(str::to_owned)
                 .collect(),
                 storage: None,

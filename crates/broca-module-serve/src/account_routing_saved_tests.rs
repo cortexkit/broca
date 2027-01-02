@@ -148,6 +148,7 @@ fn saved_request(
             request_id: admission_id.into(),
             question: SpendLimitQuestion::RoutingAdmission,
         })),
+        unsettled: None,
         routing_admission: Some(Box::new(
             RoutingAdmission::from_json(envelope, admission_id, false).unwrap(),
         )),
@@ -173,6 +174,214 @@ async fn replay_listed(
     let cache = ListingCache::default();
     cache.store(listing.clone());
     replay_saved_admission(&client, saved, &cache, &|_| false, None).await
+}
+
+#[tokio::test]
+async fn waiting_repeat_sends_exact_routing_params_and_keeps_same_card_quiet() {
+    let stop = tokio_util::sync::CancellationToken::new();
+    for (prior, returned, same) in [
+        (Some("original"), Some("original"), true),
+        (Some("original"), Some("replacement"), false),
+        (Some("original"), None, false),
+        (None, None, true),
+    ] {
+        let (params, saved) = saved(json!({"service_tier":"ultrafast"}));
+        let detail =
+            broca_protocol::SpendLimitReached::new(broca_protocol::spend_budget::SpendLimit::new(
+                broca_protocol::spend_budget::Scope::Overall,
+                broca_protocol::spend_budget::Period::Day,
+                20,
+                21,
+                100,
+            ));
+        let mut baseline = detail.clone();
+        baseline.card_id = prior.map(str::to_owned);
+        let mut detail = serde_json::to_value(detail).unwrap();
+        if let Some(id) = returned {
+            detail["card_id"] = json!(id);
+        }
+        let error = json!({"code":SPEND_LIMIT_REACHED, "detail": detail});
+        let router = Router::with_reply(false, Some(Err(serde_json::to_vec(&error).unwrap())));
+        let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+        let question = WaitingAdmission {
+            saved,
+            started_scope: None,
+            scope: None,
+            baseline,
+        };
+        let logs = broca_test_support::LogCapture::new();
+        let answer = logs
+            .scope_future(client.repeat_waiting_admission(&question, &stop))
+            .await;
+        assert!(if same {
+            matches!(answer, AdmissionRepeat::SameLimit)
+        } else {
+            matches!(answer, AdmissionRepeat::Changed)
+        });
+        assert!(
+            logs.events().is_empty(),
+            "the probe does not log the refusal"
+        );
+        assert_eq!(*router.sent.lock().unwrap(), vec![params.clone()]);
+        assert_eq!(router.discovery.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn waiting_repeat_recognizes_only_the_matching_routing_decline() {
+    let stop = tokio_util::sync::CancellationToken::new();
+    for (returned, matches) in [(Some("old"), true), (Some("other"), false), (None, false)] {
+        let (params, saved) = saved(json!({}));
+        let baseline = serde_json::from_value(json!({"limit": {
+            "scope": "overall", "period": "day", "limit_nanos": 20, "spent_nanos": 21, "resets_at_ms": 100
+        }, "card_id": "old"})).unwrap();
+        let mut detail = json!({"limit": {
+            "scope": "overall", "period": "day", "limit_nanos": 20, "spent_nanos": 21, "resets_at_ms": 100,
+            "reason": "declined"
+        }});
+        if let Some(card) = returned {
+            detail["card_id"] = json!(card);
+        }
+        let reply =
+            serde_json::to_vec(&json!({"code": SPEND_LIMIT_REACHED, "detail": detail})).unwrap();
+        let router = Router::with_reply(false, Some(Err(reply.clone())));
+        let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+        let question = WaitingAdmission {
+            saved,
+            started_scope: None,
+            scope: None,
+            baseline,
+        };
+        match client.repeat_waiting_admission(&question, &stop).await {
+            AdmissionRepeat::Declined(raw) if matches => assert_eq!(raw, reply),
+            AdmissionRepeat::Changed if !matches => {}
+            _ => panic!("the reply must match the waiting card to hand off a decline"),
+        }
+        assert_eq!(*router.sent.lock().unwrap(), vec![params]);
+    }
+}
+
+#[tokio::test]
+async fn waiting_repeat_recognizes_routing_grants_and_leaves_the_account_for_replay() {
+    let (params, saved) = saved(json!({}));
+    let question = WaitingAdmission {
+        saved,
+        started_scope: None,
+        scope: None,
+        baseline: serde_json::from_value(json!({"limit": {"scope": "overall", "period": "day", "limit_nanos": 20, "spent_nanos": 21, "resets_at_ms": 100}, "card_id": "original"})).unwrap(),
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let mut reply = chosen("apikey:a", None);
+    reply["result"]["budget_hold"] = json!({"hold_id":"example-hold", "expires_at_ms":30});
+    let router = Router::new(false, reply);
+    let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+    assert!(matches!(
+        client.repeat_waiting_admission(&question, &stop).await,
+        AdmissionRepeat::Granted
+    ));
+    assert_eq!(client.counters.get("routed"), 0);
+    let choice = replay(&router, &question.saved, &["apikey:a"])
+        .await
+        .unwrap();
+    assert!(
+        matches!(choice, AccountChoice::Routed { budget_hold: Some(hold), .. } if hold.hold_id == "example-hold")
+    );
+    assert_eq!(*router.sent.lock().unwrap(), vec![params; 2]);
+}
+
+/// What a repeated question makes of an answer that isn't a limit: only a whole yes to this
+/// admission is a grant, and a question that never reached Routing leaves the turn asleep.
+#[tokio::test]
+async fn waiting_repeat_sorts_every_other_routing_answer() {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let granted = chosen("apikey:a", None);
+    let mut another = granted.clone();
+    another["result"]["admission"]["id"] = json!("another-run");
+    let mut no_account = granted.clone();
+    no_account["result"]
+        .as_object_mut()
+        .unwrap()
+        .remove("account");
+    let code = |code: &str| Err(serde_json::to_vec(&json!({"code": code})).unwrap());
+    let ok = |body: Value| Ok(serde_json::to_vec(&body).unwrap());
+    for (name, reply, expected) in [
+        ("granted", ok(granted), "granted"),
+        ("another admission", ok(another), "changed"),
+        ("no account", ok(no_account), "changed"),
+        ("unreadable", Err(b"[".to_vec()), "changed"),
+        ("routing's own refusal", code("no_account"), "changed"),
+        ("restarting", code("module_reloading"), "unanswered"),
+        ("not installed", code("unknown_module"), "unanswered"),
+    ] {
+        let (_, saved) = saved(json!({}));
+        let question = WaitingAdmission {
+            saved,
+            started_scope: None,
+            scope: None,
+            baseline: example_baseline(),
+        };
+        let router = Router::with_reply(false, Some(reply));
+        let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+        let answer = match client.repeat_waiting_admission(&question, &stop).await {
+            AdmissionRepeat::Unanswered => "unanswered",
+            AdmissionRepeat::SameLimit => "same limit",
+            AdmissionRepeat::Changed => "changed",
+            AdmissionRepeat::Granted => "granted",
+            AdmissionRepeat::Declined(_) => "declined",
+        };
+        assert_eq!(answer, expected, "{name}");
+    }
+}
+
+fn example_baseline() -> broca_protocol::SpendLimitReached {
+    serde_json::from_value(json!({"limit": {"scope": "overall", "period": "day",
+        "limit_nanos": 20, "spent_nanos": 21, "resets_at_ms": 100}, "card_id": "original"}))
+    .unwrap()
+}
+
+/// Routing is asked again only for the owner whose turn waits, also after its epoch rose.
+#[tokio::test]
+async fn waiting_repeat_asks_routing_only_under_the_scope_that_started_the_turn() {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let scope = |scope_ref: &str, scope_epoch: u64| -> broca_protocol::SessionScope {
+        serde_json::from_value(json!({
+            "owner": broca_protocol::BindPrincipal::Reserved { module_id: "prefrontal".into() },
+            "ref": scope_ref,
+            "scope_epoch": scope_epoch,
+        }))
+        .unwrap()
+    };
+    for (name, started, now, asked) in [
+        ("none", None, None, true),
+        ("the same", Some(("head", 3)), Some(("head", 3)), true),
+        ("a later epoch", Some(("head", 3)), Some(("head", 4)), true),
+        (
+            "an earlier epoch",
+            Some(("head", 3)),
+            Some(("head", 2)),
+            false,
+        ),
+        ("another chat", Some(("head", 3)), Some(("other", 3)), false),
+        ("gone", Some(("head", 3)), None, false),
+        ("new", None, Some(("head", 3)), false),
+    ] {
+        let (_, saved) = saved(json!({}));
+        let question = WaitingAdmission {
+            saved,
+            started_scope: started.map(|(name, epoch)| scope(name, epoch)),
+            scope: now.map(|(name, epoch)| scope(name, epoch)),
+            baseline: example_baseline(),
+        };
+        let router = Router::new(false, chosen("apikey:a", None));
+        let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+        let answer = client.repeat_waiting_admission(&question, &stop).await;
+        assert_eq!(matches!(answer, AdmissionRepeat::Granted), asked, "{name}");
+        assert_eq!(
+            router.sent.lock().unwrap().len(),
+            usize::from(asked),
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]

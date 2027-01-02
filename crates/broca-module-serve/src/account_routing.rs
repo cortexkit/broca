@@ -15,8 +15,8 @@
 //!
 //! * an account: the run reads and uses exactly that credential;
 //! * no answer (including no decision within [`ADMISSION_BUDGET`]): the run uses the session's
-//!   previous account if it is still usable, otherwise the send is refused `routing_unavailable`;
-//! * a pick of a credential broca did not offer: the send is refused `routing_unavailable`;
+//!   previous account if it is still usable, otherwise the send is refused `account_selection_refused`;
+//! * a pick of a credential broca did not offer: the send is refused `account_selection_refused`;
 //! * `auth_required`: the run admits on the static pick and pauses for a fresh login, the same
 //!   path a credential the vault reports as needing re-login takes;
 //! * `catalog_withdrawn`: routing's model list isn't trusted now. Where this runner checks its own
@@ -95,11 +95,21 @@ use admission_ids::{AsksFor, NewAdmissionIds};
 use broca_records::admission_id::is_of_run;
 #[path = "account_routing_saved.rs"]
 mod account_routing_saved;
-pub use account_routing_saved::replay_saved_admission;
+pub use account_routing_saved::{
+    replay_saved_admission, replay_saved_admission_with_end, same_scope,
+    take_saved_admission_decline,
+};
+
+/// A separate placement for a run that already has an admission.
+pub fn new_model_admission_id(run_id: &str) -> String {
+    admission_ids::new_id(run_id)
+}
 #[path = "account_routing_refused.rs"]
 mod account_routing_refused;
 pub use account_routing_refused::RefusedAdmission;
+mod key_search;
 mod reply_refusal;
+pub use key_search::{other_key_question, OtherKeyAnswer};
 mod spend_refuse;
 pub(crate) use spend_refuse::direct_spending_refusal;
 #[path = "account_routing_tier.rs"]
@@ -130,7 +140,7 @@ pub const SPEND_LIMIT_REACHED: &str = "spend_limit_reached";
 /// Routing's `route.account_for` is one local store transaction around a pure allocator, so a
 /// healthy answer takes milliseconds and this budget only matters when routing is slow or gone.
 /// If routing does not answer within it, a send can use the session's previous account if
-/// still usable; otherwise it is refused `routing_unavailable` (transient). The bound it has to
+/// still usable; otherwise it is refused `account_selection_refused` (transient). The bound it has to
 /// fit is the caller's: a `session.send` reply waits for the admission barrier, callers give
 /// that reply 10 s, and the vault read the admission makes next may itself take up to its 5 s
 /// readiness budget. 1.5 s keeps the worst case under the caller's deadline with 3.5 s to
@@ -1018,6 +1028,10 @@ fn receipt_time_ms() -> u64 {
 /// the right to start in epoch milliseconds, or names a rejected field without its value.
 type ApprovalCheck<'a> = dyn Fn(&Value) -> Result<u64, &'static str> + Sync + 'a;
 
+fn account_for_body(params: &Value) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&json!({ "method": ACCOUNT_FOR_OP, "params": params }))
+}
+
 /// [`classify_account_for_reply`] for an exchange whose successful `result` must pass `check`
 /// first. Routing's refusal text is not logged.
 fn checked_account_for_reply(
@@ -1062,11 +1076,11 @@ impl DecisionGrant<'_> {
         // After a confirmed move Routing answers with the serving decision,
         // while the request still names the original selection.
         !self.admission.is_empty()
-            && !self.decision.is_empty()
+            && !self.decision.trim().is_empty()
             && result["admission"]["id"].as_str() == Some(self.admission)
             && result["reason"]["decision_id"]
                 .as_str()
-                .is_some_and(|id| !id.is_empty() && (self.moved || id == self.decision))
+                .is_some_and(|id| !id.trim().is_empty() && (self.moved || id == self.decision))
     }
 }
 
@@ -1657,6 +1671,7 @@ enum AdmissionOptionsError {
 
 /// One `route.account_for` exchange, with what the caller needs beyond its outcome.
 struct Admission {
+    admission_end: Option<u64>,
     outcome: AccountForOutcome,
     /// The exact params sent, after negotiation, only for an ordinary admission that routing
     /// refused at a spending limit, so the run's pause can keep them. They are moved, never
@@ -1670,6 +1685,7 @@ struct Admission {
 impl From<AccountForOutcome> for Admission {
     fn from(outcome: AccountForOutcome) -> Self {
         Self {
+            admission_end: None,
             outcome,
             refused_params: None,
             tier_unnegotiated: false,
@@ -2017,13 +2033,14 @@ impl RoutingClient {
                 return AccountForOutcome::NoDecisionWithinBudget.into();
             }
         }
-        let (outcome, _) = self.send_account_for(&params, deadline, pinned, None).await;
+        let (outcome, admission_end) = self.send_account_for(&params, deadline, pinned, None).await;
         // Only a chat can wait for approval and replay the admission. A completion
         // returns the refusal to its caller, even on a router without card policy.
         let refused_at_spend_limit = call == AccountCall::Turn
             && matches!(&outcome, AccountForOutcome::Refused(refusal)
                 if refusal.routing_code == SPEND_LIMIT_REACHED);
         Admission {
+            admission_end,
             refused_params: refused_at_spend_limit.then(|| Box::new(params)),
             ..outcome.into()
         }
@@ -2042,8 +2059,7 @@ impl RoutingClient {
         caller_checks_tier: bool,
         approval_check: Option<&ApprovalCheck<'_>>,
     ) -> (AccountForOutcome, Option<u64>) {
-        let body = match serde_json::to_vec(&json!({ "method": ACCOUNT_FOR_OP, "params": params }))
-        {
+        let body = match account_for_body(params) {
             Ok(body) => body,
             Err(error) => {
                 return (
@@ -2087,7 +2103,23 @@ impl RoutingClient {
                                     AsksFor::Started { moved: true, .. }
                                 ),
                             });
-                        (classify_reply(reply, receipt_time_ms(), true, grant), None)
+                        if let Some(grant) = grant
+                            .as_ref()
+                            .filter(|_| matches!(self.asks_for, AsksFor::Unstarted { .. }))
+                        {
+                            let check = |result: &Value| {
+                                if !grant.matches(result) {
+                                    return Err("routing did not confirm the requested admission and decision");
+                                }
+                                result["pin"]["admission_valid_until_ms"]
+                                    .as_u64()
+                                    .filter(|end| receipt_time_ms() < *end)
+                                    .ok_or("routing gave no current right to start this run")
+                            };
+                            checked_account_for_reply(reply, &check)
+                        } else {
+                            (classify_reply(reply, receipt_time_ms(), true, grant), None)
+                        }
                     }
                     Some(check) => checked_account_for_reply(reply, check),
                 };
@@ -2168,6 +2200,25 @@ impl RoutingClient {
     /// are not retried.
     pub async fn observe(&self, params: Value) {
         self.offer(params, &mut false).await;
+    }
+
+    /// An admission for the returning model must not race an unacknowledged finish.
+    /// Bus publication alone does not say that routing has processed the finish.
+    pub async fn observe_model_placement_finished(&self, params: Value) -> bool {
+        let body = json!({"method": ACCOUNT_OBSERVE_OP, "params": &params})
+            .to_string()
+            .into_bytes();
+        let answered = matches!(
+            tokio::time::timeout(OBSERVE_BUDGET, self.transport.request(body)).await,
+            Ok(Ok(Ok(_)))
+        );
+        self.publish_route_fact(ACCOUNT_OBSERVE_OP, &params).await;
+        if answered {
+            self.counters.bump("observe_sent");
+        } else {
+            self.counters.bump("observe_failed");
+        }
+        answered
     }
 
     /// Send one report, and again while routing can't take it yet, until [`OBSERVE_AGAIN_FOR`] after
@@ -2467,11 +2518,13 @@ pub enum AccountChoice {
         /// takes the method from here rather than from the id.
         method: AuthMethod,
         decision: AccountDecision,
+        /// The exclusive deadline to start a caller-decided admission, not a running lease.
+        admission_valid_until_ms: Option<u64>,
         /// The digest of the listing the candidates were sent from.
         view_digest: String,
         service_tier_chosen: Option<String>,
         /// Routing's reservation for the run, with the original first-request estimate if it was priced.
-        budget_hold: Option<RoutedBudgetHold>,
+        budget_hold: Option<Box<RoutedBudgetHold>>,
         limits: Option<Box<cortexkit_role_routing::limits::ResolvedLimits>>,
     },
     /// Routing gave no answer; read the previous run's credential, with no routing admission.
@@ -2481,6 +2534,16 @@ pub enum AccountChoice {
 }
 
 impl AccountChoice {
+    pub fn admission_valid_until_ms(&self) -> Option<u64> {
+        match self {
+            Self::Routed {
+                admission_valid_until_ms,
+                ..
+            } => *admission_valid_until_ms,
+            _ => None,
+        }
+    }
+
     pub fn decision(&self) -> Option<&AccountDecision> {
         match self {
             AccountChoice::NotApplicable => None,
@@ -2549,7 +2612,7 @@ fn same_chosen_account(method: AuthMethod, left: &str, right: &str) -> bool {
 }
 
 /// Why a fresh run did not reuse its session's previous account when routing gave no answer.
-/// The `routing_unavailable` warning carries it as the fixed word in its `reuse_declined` field
+/// The refusal's warning carries it as the fixed word in its `reuse_declined` field
 /// ([`ReuseDecline::as_str`]), so the log says which condition kept the run off the previous
 /// account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2968,7 +3031,7 @@ pub fn routed_decision(
 pub enum ChoiceRefusal {
     /// Routing refused; answered as `account_selection_refused`.
     Refused(AccountSelectionRefusal),
-    /// Routing gave no usable answer; answered as `routing_unavailable`, class transient.
+    /// Routing gave no usable answer; answered as `account_selection_refused`, class transient.
     Unavailable(RoutingUnavailable),
     /// The routing route could not open because the run's scope ended or is no longer live
     /// (`code` names which). Routing was never asked, so the session's previous account is not
@@ -3030,7 +3093,7 @@ fn warm_credential<'a>(
 /// Decide how a fresh run's account is chosen, asking routing when there is a choice to make.
 /// `listing` yields broca's latest vault listing; it is awaited under the same `deadline` as
 /// routing's answer. `Err` refuses the send and nothing is written: routing's refusal is
-/// answered as `account_selection_refused`, and no usable answer as `routing_unavailable`.
+/// answered as `account_selection_refused`, and so is no usable answer, with broca's reason.
 pub async fn choose_account<L>(
     client: &RoutingClient,
     inputs: ChoiceInputs<'_>,
@@ -3173,6 +3236,7 @@ where
         admission = new;
     }
     let Admission {
+        admission_end,
         outcome,
         refused_params,
         tier_unnegotiated,
@@ -3263,9 +3327,10 @@ where
                     paid_credits: paid_credits.then_some(PaidCredits),
                     ..decision(ACCOUNT_DECISION_ROUTED, Some(admission), decision_id)
                 },
+                admission_valid_until_ms: admission_end,
                 view_digest: candidates.view_digest,
                 service_tier_chosen,
-                budget_hold,
+                budget_hold: budget_hold.map(Box::new),
                 limits,
             })
         }
@@ -3627,6 +3692,18 @@ pub fn run_finished_body(
     Value::Object(body)
 }
 
+/// Retiring a placement does not finish the run. Its outcome record supplies the
+/// event id, and live and recovered reports use the same header-free body.
+pub fn model_placement_finished_body(event_id: &str, admission_id: &str, run_id: &str) -> Value {
+    run_finished_body(
+        event_id,
+        admission_id,
+        run_id,
+        RunFinishReason::Interrupted,
+        None,
+    )
+}
+
 /// A provider refusal that makes the admitted credential unusable for every runner.
 pub fn credential_refused_body(
     event_id: &str,
@@ -3682,6 +3759,7 @@ enum ReportEvent {
     Finished {
         wal_seq: u64,
         reason: RunFinishReason,
+        completed: Option<tokio::sync::oneshot::Sender<bool>>,
     },
     Backoff {
         wal_seq: u64,
@@ -3695,6 +3773,10 @@ enum ReportEvent {
         wal_seq: u64,
         credential_id: String,
         account: Option<String>,
+    },
+    Replaced {
+        admission_id: String,
+        served: ServedOn,
     },
 }
 
@@ -3769,6 +3851,7 @@ impl RunReporter {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ReportEvent>();
         tokio::spawn(async move {
             let mut view_digest = view_digest;
+            let mut admission_id = admission_id;
             // The credential and account routing knows the run by, which a typed success must
             // name. Known when this process asked routing (the admission's answer, then any
             // move's offer); unknown for a run resumed after a restart, which then names what the
@@ -3784,6 +3867,16 @@ impl RunReporter {
             let mut refused_since: Option<tokio::time::Instant> = None;
             while let Some(event) = rx.recv().await {
                 match event {
+                    ReportEvent::Replaced {
+                        admission_id: replacement,
+                        served,
+                    } => {
+                        admission_id = replacement;
+                        routed = Some(served);
+                        latest_headers = None;
+                        last_failed_attempt_at_ms = None;
+                        proof = None;
+                    }
                     ReportEvent::Admitted {
                         account_id,
                         credential_id,
@@ -3986,10 +4079,26 @@ impl RunReporter {
                                 .await;
                         }
                     }
-                    ReportEvent::Finished { wal_seq, reason } => {
-                        if let Some(id) =
-                            event_id_or_count(&client, store_session.as_deref(), wal_seq)
-                        {
+                    ReportEvent::Finished {
+                        wal_seq,
+                        reason,
+                        completed,
+                    } => {
+                        let id = event_id_or_count(&client, store_session.as_deref(), wal_seq);
+                        if let Some(completed) = completed {
+                            let acknowledged = if let Some(id) = id {
+                                // This end can be replayed during recovery under the same id,
+                                // so it cannot carry quota headers known only in memory.
+                                client
+                                    .observe_model_placement_finished(
+                                        model_placement_finished_body(&id, &admission_id, &run_id),
+                                    )
+                                    .await
+                            } else {
+                                false
+                            };
+                            let _ = completed.send(acknowledged);
+                        } else if let Some(id) = id {
                             client
                                 .observe_until_taken(
                                     run_finished_body(
@@ -4013,7 +4122,23 @@ impl RunReporter {
 
     /// The run's terminal, at `wal_seq`, is durable. Sent after every report already queued.
     pub fn finish(&self, wal_seq: u64, reason: RunFinishReason) {
-        let _ = self.tx.send(ReportEvent::Finished { wal_seq, reason });
+        let _ = self.tx.send(ReportEvent::Finished {
+            wal_seq,
+            reason,
+            completed: None,
+        });
+    }
+
+    /// Wait for the report lane to offer an admission's end before a new
+    /// question competes for the same placement.
+    pub fn finish_placement(&self, wal_seq: u64) -> tokio::sync::oneshot::Receiver<bool> {
+        let (completed, result) = tokio::sync::oneshot::channel();
+        let _ = self.tx.send(ReportEvent::Finished {
+            wal_seq,
+            reason: RunFinishReason::Interrupted,
+            completed: Some(completed),
+        });
+        result
     }
 
     /// The run moved, at a quota wall, to the account routing offered; the record naming it, at

@@ -1,5 +1,5 @@
 {
-  "requires_core": "0.25.47",
+  "requires_core": "0.25.60",
   "windows": {
     "status": "complete",
     "native_suite_passed": true
@@ -11,6 +11,6 @@
     "system-one.db": 1
   },
   "formats": {
-    "sessions": 46
+    "sessions": 47
   }
 }

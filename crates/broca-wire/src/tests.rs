@@ -74,6 +74,38 @@ fn moved_request_types_round_trip_without_shape_drift() {
 }
 
 #[test]
+fn subscribe_lanes_accept_only_the_supported_lane_sets() {
+    use serde_json::json;
+
+    assert_json_round_trip::<SubscribeParams>(json!({}));
+    assert_json_round_trip::<SubscribeParams>(json!({"lanes": ["control"]}));
+    assert_json_round_trip::<SubscribeParams>(json!({"lanes": ["control", "display"]}));
+    let reversed: SubscribeParams =
+        serde_json::from_value(json!({"lanes": ["display", "control"]})).unwrap();
+    assert_eq!(reversed.lanes, Some(SubscribeLanes::Both));
+
+    for bad in [
+        json!([]),
+        json!(["display"]),
+        json!(["control", "control"]),
+        json!(["control", "display", "display"]),
+        json!(["control", "other"]),
+        json!(["control", 42]),
+        json!("control"),
+        json!({"control": true}),
+        json!(true),
+        json!(null),
+    ] {
+        let params = json!({"from": "start", "lanes": bad});
+        let error = serde_json::from_value::<SubscribeParams>(params.clone()).unwrap_err();
+        assert_eq!(
+            failing_field::<SubscribeParams>(&params, &error).as_deref(),
+            Some("lanes")
+        );
+    }
+}
+
+#[test]
 fn conversation_key_values_are_strict() {
     for key in [
         serde_json::json!(""),

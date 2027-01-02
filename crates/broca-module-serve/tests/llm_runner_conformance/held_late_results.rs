@@ -1296,7 +1296,7 @@ async fn restored_reply(name: &'static str, rebuild: bool, reply_epoch: u64, acc
         })
         .unwrap();
     assert_eq!(start["scope_epoch"], 1);
-    let mut scopes = scope_fixture_records();
+    let mut scopes = scope_fixture_records_in(&subject.project_root);
     scopes[0]["scope_epoch"] = json!(3);
     publish_scope_round(
         &case.root.join("owner-scopes.json"),

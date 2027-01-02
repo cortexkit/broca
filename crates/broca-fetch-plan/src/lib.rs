@@ -28,9 +28,9 @@ mod compaction_tests;
 mod not_returning_tests;
 
 pub use admit::{
-    admit, baseline_facts, baseline_facts_from_plan, compose, join_system_texts, Admitted,
-    BaselineFacts, DescribeAnswer, FetchError, Fetcher, PlanAdmitter, ScopeFolder,
-    ADMISSION_DEADLINE, CATALOG_OP, DECLARE_OP, JOIN_SEPARATOR, JOIN_VERSION,
+    admit, admit_over, baseline_facts, baseline_facts_from_plan, compose, join_system_texts,
+    Admitted, BaselineFacts, DescribeAnswer, Earlier, FetchError, Fetcher, PlanAdmitter,
+    ScopeFolder, ADMISSION_DEADLINE, CATALOG_OP, DECLARE_OP, JOIN_SEPARATOR, JOIN_VERSION,
 };
 pub use folder::{
     is_malformed_workdir, probe_folder, select_folder, FolderDecision, FolderHistory,

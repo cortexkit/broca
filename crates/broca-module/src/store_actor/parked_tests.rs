@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use super::new_heads_tests::{module, send, Module, IDLE};
 use super::tests::{request, text_step};
 use crate::actor::{SendOutcome, SubscribeOutcome};
-use crate::fanout::{ControlEvent, Delivery, FromCursor};
+use crate::fanout::{ControlEvent, Delivery, FromCursor, SubscribeMode};
 use crate::registry::HEAD_SESSION_CLASS;
 
 // Keep the expected delay independent of the actor's implementation.
@@ -284,6 +284,41 @@ async fn reopening_send_delivers_the_exact_control_suffix_to_the_parked_subscrib
             }
         }
     }
+}
+
+/// A subscriber that asked for no live words still gets none after the chat rested and woke.
+#[tokio::test]
+async fn a_subscriber_without_live_words_gets_none_after_the_chat_rested() {
+    let (module, mut words) = subscribed_head(None).await;
+    controls_through_run(&mut words, "r1").await;
+    let (sink, mut quiet) = mpsc::channel(64);
+    let attached = module.registry.route_subscribe_mode(
+        &module.key,
+        FromCursor::Start,
+        false,
+        SubscribeMode::Control,
+        sink,
+    );
+    assert_eq!(attached.await.unwrap(), SubscribeOutcome::Attached);
+    park(&module).await;
+    send_turn(&module, "r2", None).await;
+    controls_through_run(&mut words, "r2").await;
+    loop {
+        match receive(&mut quiet).await {
+            Delivery::Control(event) => {
+                if matches!(&event.1, Some(ControlUnit::RunFinished { run_id: Some(id), .. }) if id.0 == "r2")
+                {
+                    break;
+                }
+            }
+            other => panic!("only controls were asked for: {other:?}"),
+        }
+    }
+    let later = quiet.try_recv();
+    assert!(
+        matches!(later, Err(mpsc::error::TryRecvError::Empty)),
+        "{later:?}"
+    );
 }
 
 #[tokio::test]

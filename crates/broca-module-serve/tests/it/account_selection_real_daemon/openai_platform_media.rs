@@ -133,6 +133,21 @@ fn image_parts(body: &Value) -> Vec<&Value> {
         .collect()
 }
 
+/// The turn of an accepted message. A message that the chat can't start at that very moment is
+/// answered as waiting, which also happens right after the head shows the end of the turn before it.
+/// Then its status names the turn a moment later.
+async fn run_of(rig: &Rig, send_id: &str, sent: &Value) -> String {
+    let named = |reply: &Value| reply["run_id"].as_str().map(str::to_owned);
+    broca_test_support::wait_until("the accepted message starts its turn", || async {
+        if let Some(run) = named(sent) {
+            return Ok(run);
+        }
+        let status = request(rig, "session.send_status", json!({ "send_id": send_id })).await;
+        named(&status).ok_or_else(|| status.to_string())
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nine_jpegs_reach_responses_on_an_openai_platform_idle_start() {
     let Some(rig) = Rig::start_configured(json!({}), ROUTING, None, |_, vault, upstream| {
@@ -162,8 +177,8 @@ async fn nine_jpegs_reach_responses_on_an_openai_platform_idle_start() {
             .await,
         )
         .await;
-    let first_run = first["run_id"].as_str().expect("text turn started");
-    assert_completed(&rig, first_run).await;
+    let first_run = run_of(&rig, "text-turn", &first).await;
+    assert_completed(&rig, &first_run).await;
     assert!(rig.routing.requests.lock().unwrap().iter().any(|request| {
         request["method"] == "route.account_for"
             && request["params"]["provider"] == PROVIDER
@@ -227,11 +242,9 @@ async fn nine_jpegs_reach_responses_on_an_openai_platform_idle_start() {
             .await,
         )
         .await;
-    let run = sent["run_id"]
-        .as_str()
-        .expect("JPEG follow-up started on idle");
+    let run = run_of(&rig, "jpeg-turn", &sent).await;
     assert_ne!(run, first_run);
-    assert_completed(&rig, run).await;
+    assert_completed(&rig, &run).await;
 
     let capture = rig.upstream.responses.lock().unwrap();
     let [_, (line, body)] = capture.as_ref().unwrap().requests.as_slice() else {

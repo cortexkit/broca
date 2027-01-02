@@ -108,12 +108,20 @@ request for the prior model, routing must admit that request before the run send
 
 `KeySearch` (ledger kind 125) and its open checkpoint state require `record-fields/v40`
 (sessions format 46). This release reads the record but does not start a search. The latest
-search of the open run survives a seal. A new run or that run's next `AuthRefrozen`, `Pause`,
-`Attempt` or `RunEnd` closes it. Starting a search consumes the saved cardless precheck for
+search of the open run survives a seal. A new run or that run's next `AuthRefrozen`, `Attempt`,
+`RunEnd` or a pause other than a spending wait or restart closes it. Starting a search consumes the saved cardless precheck for
 that step, not an ordinary spending question. On recovery this reader leaves any provisional
 grant to expire and checks spending on the run's current key; it does not contact Routing about
 the search. `AuthRefrozen.replaces` is skippable: the replacement evidence does not change the
 newly frozen credentials or require a floor of its own.
+
+A turn waiting for the Spending Tracker to add up earlier spending has pause reason
+`spending_unsettled`. The `unsettled` member of `Pause` stores the start, deadline, and next try of
+the wait and may include a private Routing choice. The choice is not part of run, session, or
+export replies. This member requires `record-fields/v41` (sessions format 47). This release can
+read the pause but does not create it or repeat the question: opening the chat ends the turn with
+a retryable `spending_unsettled` error, preserving work that already finished. Until then, reads
+report the saved start and deadline without reporting a spending limit.
 
 The repetition checkpoint's optional cycle window takes no floor name. A reader that drops it
 loses only the cycle count from before the cut and starts a fresh window. In contrast, the frozen

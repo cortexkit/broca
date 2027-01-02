@@ -115,7 +115,7 @@ async fn pending_conflict_raises_floor_and_same_epoch_restrictions_survive_a_rac
     ] {
         assert_eq!(
             rig.answer(pending(8, &path), Start::Existing).await,
-            Err(Refusal::ParentPending)
+            Ok(Selected::Path(path.clone()))
         );
         let delayed = rig.begin().await;
         rig.record_path(8, &path).await;
@@ -151,20 +151,20 @@ async fn delayed_live_cannot_cross_revocation_even_when_nothing_was_usable() {
     assert_eq!(rig.offline().await, Err(Refusal::Wait));
     rig.record_path(7, &path).await;
 
-    for (barrier, refusal) in [
+    for (barrier, answer) in [
         (
             FolderObservation::Ended { epoch: Some(7) },
-            Refusal::Ended { epoch: Some(7) },
+            Err(Refusal::Ended { epoch: Some(7) }),
         ),
-        (pending(7, &path), Refusal::ParentPending),
+        (pending(7, &path), Ok(Selected::Path(path.clone()))),
     ] {
         assert_eq!(
             rig.answer(pending(7, &path), Start::Existing).await,
-            Err(Refusal::ParentPending)
+            Ok(Selected::Path(path.clone()))
         );
         let delayed = rig.begin().await;
         assert_eq!(delayed.row.as_ref().unwrap().value.minimum_epoch, 7);
-        assert_eq!(rig.answer(barrier, Start::Existing).await, Err(refusal));
+        assert_eq!(rig.answer(barrier, Start::Existing).await, answer);
         assert_ne!(rig.row().await.revision, delayed.revision().unwrap());
         assert_eq!(
             rig.kernel

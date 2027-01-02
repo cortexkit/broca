@@ -20,6 +20,14 @@ impl<B: SessionBackend> Session<B> {
                 continue;
             };
             evidence |= pause.routing_admission.is_some();
+            pause
+                .validate_unsettled()
+                .map_err(SessionError::InvalidUnsettledWait)?;
+            if pause.reason == broca_protocol::PauseReason::SpendingUnsettled {
+                // This reader never replays the saved request. The spend-limit admission
+                // checks require a limit answer, which a wait for earlier spending cannot provide.
+                continue;
+            }
             if marked_close && index + 1 == records.len() {
                 // The start check already matched the closing pause against the saved question.
                 continue;

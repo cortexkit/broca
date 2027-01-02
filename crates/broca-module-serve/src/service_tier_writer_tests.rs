@@ -1463,7 +1463,7 @@ async fn chatgpt_reuse_during_routing_outage_keeps_only_the_confirmed_tier() {
     let refused = rig.serve.call("session.send", send("not-proved", "ultrafast")).await;
     assert_eq!(refused.header.ty, subc_protocol::FrameType::Error);
     let refused = tier_reply(&refused);
-    assert_eq!(refused["code"], "routing_unavailable", "{refused}");
+    assert_eq!(refused["code"], "account_selection_refused", "{refused}");
     assert_eq!(refused["detail"]["reason"], "unreachable", "{refused}");
     assert_eq!(refused["detail"]["class"], "transient", "{refused}");
     assert_eq!(rig.vault.scoped_reads(), reads, "declined reuse reads no credential");

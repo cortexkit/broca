@@ -306,6 +306,7 @@ async fn check_expired_restart_cut(name: &str, before_step: bool) {
             error: None,
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         })],
     )
@@ -564,6 +565,7 @@ async fn cold_restart_pause(name: &str) -> Fixture {
             error: None,
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         })],
     )

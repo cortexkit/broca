@@ -14,12 +14,6 @@ fn linked_without_attribution(project: &str) -> ScopeStamp {
     stamp
 }
 
-fn ordinary(project: &str) -> ScopeStamp {
-    let mut stamp = stamp(project);
-    stamp.billed_to_parent = false;
-    stamp
-}
-
 fn append_lock(original: &BillingBinding) -> Vec<BillingBinding> {
     vec![original.clone(), original.locked_copy().unwrap()]
 }
@@ -232,7 +226,7 @@ async fn lock_bypasses_payer_evidence_but_not_expiry_epoch_or_scope() {
 }
 
 #[tokio::test]
-async fn missing_scope_frozen_and_awaiting_import_refuse_after_one_submission() {
+async fn an_open_chat_binds_before_its_first_admission_and_while_it_is_frozen() {
     for case in ["no-scope", "frozen", "awaiting-import"] {
         let rig = Rig::new(case).await;
         let scope = stored_scope();
@@ -285,7 +279,9 @@ async fn missing_scope_frozen_and_awaiting_import_refuse_after_one_submission() 
         let mut ingress = Ingress::new(&rig);
         ingress.declare(TestTiming::default());
         ingress.bind(1, Input::owner(&rig, stamp("changed"))).await;
-        ingress.check(1, true, 1, Reply::Transient).await;
+        // Like the closed chats in `closed_no_scope_and_waiting_import_admit_the_first_scoped_send`
+        // and `a_closed_frozen_chat_binds_unchanged_and_compares_once_the_move_is_called_off`.
+        ingress.check(1, true, 1, Reply::Ack).await;
         assert!(guarded(rig.registry.stop_and_seal()).await);
         rig.records(&[]).await;
     }

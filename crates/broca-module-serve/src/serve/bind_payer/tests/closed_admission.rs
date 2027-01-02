@@ -146,6 +146,11 @@ async fn closed_no_scope_is_not_authority_even_with_the_owners_reservation() {
     });
     let before = rig.position().await.unwrap();
     let mut ingress = Ingress::new(&rig);
+    install_for_test(
+        &mut ingress.routes,
+        Declarations::default(),
+        TestTiming::default(),
+    );
     ingress.bind(1, Input::owner(&rig, stamp("changed"))).await;
     ingress.check(1, false, 0, Reply::Ack).await;
     ingress.declare(TestTiming::default());

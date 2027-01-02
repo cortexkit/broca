@@ -23,6 +23,9 @@ impl FallbackSend<'_> {
                 }
                 CheckError::PayerWaitInterrupted => Ok(Err(Withheld::Interrupted)),
                 CheckError::Declined(_) => Ok(Err(Withheld::Payer(unconfirmed()))),
+                CheckError::KeySearch(_, _) => {
+                    unreachable!("linked fallback never searches for a key")
+                }
             }
         }
         let budget = seams
@@ -55,12 +58,17 @@ impl FallbackSend<'_> {
         let output = last
             .and_then(|usage| usage.output_tokens)
             .unwrap_or_else(|| spend_limit::output_estimate(seams.provider, opts));
-        let priced = spend_limit::Priced::fallback(admission, self.model, render);
-        let Some(estimate) =
-            priced.first_send(budget, self.prompt_tokens, output, self.credited, last)
-        else {
+        let estimate = self.estimate(
+            admission,
+            render,
+            budget,
+            selection,
+            (seams.now_ms)(),
+            (output, last),
+        );
+        if estimate.is_none() && !crate::paid_extras::marked(selection) {
             return Ok(Ok(false));
-        };
+        }
         // A refusal by the spending service preserves the model's answer. A payer refusal
         // instead ends the run, so no other fallback target can spend under the old identity.
         loop {

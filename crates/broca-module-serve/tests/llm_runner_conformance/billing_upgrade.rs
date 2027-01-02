@@ -49,6 +49,7 @@ pub(super) async fn replace_service(
         (billing_scopes::PARENT_MODULE, "parent"),
     ] {
         upgrade.owner_enabled(live, module, false).await?;
+        billing_scopes::clear_owner_control(root, file)?;
         match std::fs::remove_file(root.join(format!("{file}-scope-events.jsonl"))) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

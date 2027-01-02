@@ -138,6 +138,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Serves `request`, or closes the payer lane without one. Both compare accepted observations
     /// on the same writer. Answers the run when its task only saves the end again.
     async fn serve_run_writer(&mut self, mut request: Option<Request>) -> Option<RunId> {
+        if let Some(Request::ModelBudget { budget, .. }) = &request {
+            self.track_model_budget(budget.clone());
+        }
+        if let Some(Request::ModelSending { sending, .. }) = &mut request {
+            sending.now_ms = (self.now_ms)();
+        }
         let storage_class = self.storage_class();
         let account_start = match &request {
             Some(request) => self.account_start_check(request).await,

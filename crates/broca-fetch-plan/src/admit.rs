@@ -31,13 +31,19 @@ use crate::folder::FolderObservation;
 use crate::plan::{sha256_hex, Item, Plan};
 use crate::refusal::{Refusal, Unanswered};
 
+mod kept;
 mod tool_routes;
+
+use kept::Kept;
 
 #[derive(Debug, Clone)]
 struct FetchMiss {
     unanswered: Unanswered,
     retryable: Option<bool>,
     detail: Option<FetchMissDetail>,
+    /// Whether this says that the provider, or what the plan asks of it, isn't there any more. An
+    /// optional provider then loses its tools; otherwise a refresh keeps its earlier answer.
+    gone: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -96,10 +102,28 @@ impl FetchMiss {
                 None
             }
         };
+        let gone = match &error {
+            FetchError::UnknownModule | FetchError::NotReturning { .. } => true,
+            // The daemon answered in the provider's place, and for good.
+            FetchError::Refused { retryable, .. } => !retryable,
+            FetchError::ProviderRefused { .. } => error.refused_field().is_some_and(item_field),
+            FetchError::Lost(_) => false,
+        };
         Self {
             unanswered: unanswered(error),
             retryable,
             detail,
+            gone,
+        }
+    }
+
+    /// The provider answered with other tools, or for another composition, than the plan names.
+    fn plan_stale() -> Self {
+        Self {
+            unanswered: Unanswered::PlanStale,
+            retryable: None,
+            detail: None,
+            gone: true,
         }
     }
 
@@ -152,6 +176,18 @@ impl FetchMiss {
         }
     }
 
+    fn refusal(&self, provider: &str, op: &str, retryable: bool) -> Refusal {
+        let mut detail = self.provider_detail(op);
+        if retryable {
+            detail.get_or_insert_with(|| json!({"op": op}))["retryable"] = json!(true);
+        }
+        Refusal::FetchUnavailable {
+            provider: provider.to_owned(),
+            unanswered: self.unanswered.clone(),
+            provider_detail: detail,
+        }
+    }
+
     fn invalid_answer(serde_error_kind: Option<&'static str>) -> Self {
         Self {
             unanswered: Unanswered::Refused {
@@ -159,6 +195,7 @@ impl FetchMiss {
             },
             retryable: None,
             detail: Some(FetchMissDetail::InvalidAnswer { serde_error_kind }),
+            gone: false,
         }
     }
 
@@ -170,6 +207,7 @@ impl FetchMiss {
             },
             retryable: None,
             detail: None,
+            gone: false,
         }
     }
 
@@ -190,6 +228,7 @@ impl FetchMiss {
                 text_present,
                 text_bytes,
             }),
+            gone: false,
         }
     }
 
@@ -294,6 +333,25 @@ impl FetchMiss {
             ),
         }
     }
+}
+
+/// A provider can name a whole-request field (such as `composition_digest`) or an
+/// internal field of its own. Only a refusal naming an item member withdraws that item.
+fn item_field(field: &str) -> bool {
+    matches!(
+        field.split(['.', '[']).next(),
+        Some(
+            "provider"
+                | "preset"
+                | "params"
+                | "optional"
+                | "routes"
+                | "upfront"
+                | "output_refs"
+                | "system_text"
+                | "facts"
+        )
+    )
 }
 
 const MAX_PROVIDER_DIAGNOSTIC_BYTES: usize = 512;
@@ -481,6 +539,18 @@ pub trait PlanAdmitter: Send + Sync {
         scope: Option<&broca_protocol::SessionScope>,
     ) -> Result<Admitted, Refusal>;
 
+    /// [`PlanAdmitter::admit`] for a session that has plans already (see [`admit_over`]). An
+    /// admitter that doesn't ask providers has nothing to keep.
+    async fn admit_over(
+        &self,
+        plan: &Plan,
+        _earlier: Earlier<'_>,
+        session: &broca_protocol::BindIdentity,
+        scope: Option<&broca_protocol::SessionScope>,
+    ) -> Result<Admitted, Refusal> {
+        self.admit(plan, session, scope).await
+    }
+
     /// Whether sessions this admitter freezes may carry plan items opting into output
     /// references (llm-runner §9.13), so a send's `output_refs` member is accepted rather than
     /// refused. It must hold exactly when `role.describe` declares the `output_refs` group;
@@ -499,6 +569,18 @@ pub trait PlanAdmitter: Send + Sync {
     /// An admitter that cannot look up the scope cannot establish either its folder or its end.
     async fn observe_folder(&self, _scope: &broca_protocol::SessionScope) -> FolderObservation {
         FolderObservation::Unavailable { ended_epoch: None }
+    }
+
+    /// Observe within `budget`. A multi-question admitter must preserve evidence it has already
+    /// received rather than discarding it when a later question runs out of time.
+    async fn observe_folder_within(
+        &self,
+        scope: &broca_protocol::SessionScope,
+        budget: std::time::Duration,
+    ) -> FolderObservation {
+        tokio::time::timeout(budget, self.observe_folder(scope))
+            .await
+            .unwrap_or(FolderObservation::Unavailable { ended_epoch: None })
     }
 }
 
@@ -847,6 +929,9 @@ mod yield_discovery_tests;
 #[path = "system_text_facts_tests.rs"]
 mod system_text_facts_tests;
 
+#[cfg(test)]
+#[path = "kept_tests.rs"]
+mod kept_tests;
 #[cfg(test)]
 #[path = "text_round_tests.rs"]
 mod text_round_tests;
@@ -1308,6 +1393,32 @@ pub async fn admit(
     session: &broca_protocol::BindIdentity,
     deadline: Duration,
 ) -> Result<Admitted, Refusal> {
+    admit_over(plan, Earlier::default(), fetcher, session, deadline).await
+}
+
+/// What a refresh knows of its session beside the new plan.
+#[derive(Clone, Copy, Default)]
+pub struct Earlier<'a> {
+    /// The session's plans, the newest first.
+    pub plans: &'a [&'a PlanManifest],
+    /// The providers whose fresh answer the owner asked for by name.
+    pub refetch: &'a [String],
+}
+
+/// [`admit`] for a session that has plans already. An optional provider that gives no answer now
+/// keeps the one it gave for them, as if it had given it again: its tools, its text and its
+/// digest. It's absent only if it has none that fits `plan`, or if the daemon or the provider
+/// itself says that it, or what the plan asks of it, isn't there any more.
+///
+/// A provider of `refetch` keeps nothing: the owner would take the old answer for the fresh one.
+/// Without an answer of it the refresh is refused, and the plan in force stays whole.
+pub async fn admit_over(
+    plan: &Plan,
+    earlier: Earlier<'_>,
+    fetcher: &dyn Fetcher,
+    session: &broca_protocol::BindIdentity,
+    deadline: Duration,
+) -> Result<Admitted, Refusal> {
     let started = Instant::now();
     let deadline = started + deadline;
     for item in plan
@@ -1431,6 +1542,13 @@ pub async fn admit(
     let mut yield_promises = BTreeSet::new();
     let mut outcomes: BTreeMap<&str, Result<Fetched, FetchMiss>> = BTreeMap::new();
     let mut absent_tools = BTreeSet::new();
+    let mut kept: BTreeMap<&str, Kept<'_>> = BTreeMap::new();
+    let asked_by_name = |provider: &str| earlier.refetch.iter().any(|name| name == provider);
+    let keep = |fetch: &CatalogFetch<'_>, missed: &FetchMiss| {
+        (fetch.optional() && !missed.gone && !asked_by_name(fetch.provider))
+            .then(|| Kept::find(plan, earlier.plans, fetch.provider))
+            .flatten()
+    };
     for (fetch, outcome) in catalog_fetches.iter().zip(&catalogs) {
         let mut decoded = match outcome {
             Ok((answer, _, _)) => decode_answer(answer.clone(), fetch.text_item.is_some())
@@ -1456,11 +1574,7 @@ pub async fn admit(
                 .as_ref()
                 .is_ok_and(|fetched| !differences_of(plan, fetch.provider, fetched).is_empty())
         {
-            decoded = Err(FetchMiss {
-                unanswered: Unanswered::PlanStale,
-                retryable: None,
-                detail: None,
-            });
+            decoded = Err(FetchMiss::plan_stale());
         }
         outcomes.insert(fetch.provider, decoded);
     }
@@ -1468,8 +1582,12 @@ pub async fn admit(
         if let Err(missed) = outcome {
             outcomes.insert(fetch.provider, Err(missed));
         }
-        if fetch.optional_tools() && outcomes[fetch.provider].is_err() {
-            absent_tools.insert(fetch.provider);
+        if let Err(missed) = &outcomes[fetch.provider] {
+            if let Some(answer) = keep(fetch, missed) {
+                kept.insert(fetch.provider, answer);
+            } else if fetch.optional_tools() {
+                absent_tools.insert(fetch.provider);
+            }
         }
     }
 
@@ -1482,7 +1600,10 @@ pub async fn admit(
         admitted_plan = plan.clone();
         differences.clear();
         for fetch in &catalog_fetches {
-            if absent_tools.contains(fetch.provider) || fetch.tool_item.is_none() {
+            if absent_tools.contains(fetch.provider)
+                || kept.contains_key(fetch.provider)
+                || fetch.tool_item.is_none()
+            {
                 continue;
             }
             if let Some(answer) = raw_answers.get(fetch.provider) {
@@ -1512,7 +1633,7 @@ pub async fn admit(
         }
         let texts = futures::future::join_all(catalog_fetches.iter().filter_map(|fetch| {
             fetch.text_item?;
-            if absent_tools.contains(fetch.provider) {
+            if absent_tools.contains(fetch.provider) || kept.contains_key(fetch.provider) {
                 return None;
             }
             // The provider composes its text for the tools the request asks for. Without its tool
@@ -1533,23 +1654,18 @@ pub async fn admit(
         // Each text must belong to the planned tools of its provider and to the admitted digest.
         // The tools themselves stay those of the first round, which were checked there.
         for (provider, text) in texts {
-            let optional_tool = catalog_fetches
+            let fetch = catalog_fetches
                 .iter()
-                .any(|fetch| fetch.provider == provider && fetch.optional_tools());
+                .find(|fetch| fetch.provider == provider)
+                .expect("a text was asked of a fetched provider");
+            let optional_tool = fetch.optional_tools();
             match text {
                 Ok(text) => {
                     let stale = differences_of(&admitted_plan, provider, &text);
                     if !stale.is_empty() {
                         if optional_tool {
                             absent_tools.insert(provider);
-                            outcomes.insert(
-                                provider,
-                                Err(FetchMiss {
-                                    unanswered: Unanswered::PlanStale,
-                                    retryable: None,
-                                    detail: None,
-                                }),
-                            );
+                            outcomes.insert(provider, Err(FetchMiss::plan_stale()));
                         } else {
                             differences.extend(stale);
                         }
@@ -1565,7 +1681,9 @@ pub async fn admit(
                     }
                 }
                 Err(missed) => {
-                    if optional_tool {
+                    if let Some(answer) = keep(fetch, &missed) {
+                        kept.insert(provider, answer);
+                    } else if optional_tool {
                         absent_tools.insert(provider);
                     }
                     outcomes.insert(provider, Err(missed));
@@ -1586,6 +1704,10 @@ pub async fn admit(
             missed.warn(session, &plan.identity, fetch.provider, CATALOG_OP);
         }
     }
+    for provider in kept.keys() {
+        tracing::info!(target: "admission", session = %session.session, provider = %provider,
+            "the provider gave no answer, so the chat keeps its earlier one");
+    }
     for (step, outcome) in plan.step_items.iter().zip(&declarations) {
         match outcome {
             DeclarationOutcome::Unanswered(missed) | DeclarationOutcome::RefusedPreset(missed) => {
@@ -1595,30 +1717,38 @@ pub async fn admit(
         }
     }
 
-    // A required item that did not answer refuses admission; an optional one is absent.
-    let mut failures: BTreeMap<&str, (FetchMiss, &'static str)> = BTreeMap::new();
+    // A required item that did not answer refuses admission, and so does one asked for by name;
+    // another optional one is absent.
+    let mut failures = BTreeMap::new();
     for fetch in &catalog_fetches {
         if let Err(missed) = &outcomes[fetch.provider] {
-            if !fetch.optional() {
-                failures
-                    .entry(fetch.provider)
-                    .or_insert_with(|| (missed.clone(), CATALOG_OP));
+            // Older manifests can have the joined system text but not this item's part of it.
+            // Refuse rather than accepting a change that silently drops that text.
+            let cannot_restore = fetch.text_item.is_some()
+                && kept
+                    .get(fetch.provider)
+                    .is_some_and(|answer| answer.text().is_none());
+            let retryable = fetch.optional()
+                && !missed.gone
+                && (asked_by_name(fetch.provider) || cannot_restore);
+            if !fetch.optional() || retryable {
+                failures.insert(
+                    fetch.provider,
+                    missed.refusal(fetch.provider, CATALOG_OP, retryable),
+                );
             }
         }
     }
     for (step, outcome) in plan.step_items.iter().zip(&declarations) {
         if let DeclarationOutcome::Unanswered(missed) = outcome {
+            let provider = step.item.provider.as_str();
             failures
-                .entry(&step.item.provider)
-                .or_insert_with(|| (missed.clone(), DECLARE_OP));
+                .entry(provider)
+                .or_insert_with(|| missed.refusal(provider, DECLARE_OP, false));
         }
     }
-    if let Some((provider, (missed, op))) = failures.into_iter().next() {
-        return Err(Refusal::FetchUnavailable {
-            provider: provider.to_owned(),
-            unanswered: missed.unanswered.clone(),
-            provider_detail: missed.provider_detail(op),
-        });
+    if let Some((_, refusal)) = failures.into_iter().next() {
+        return Err(refusal);
     }
 
     if absent_tools.is_empty() {
@@ -1693,6 +1823,17 @@ pub async fn admit(
     let mut offered_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut names_in_order: Vec<&str> = Vec::new();
     for item in &plan.tool_items {
+        if let Some(kept) = kept.get(item.provider.as_str()) {
+            for tool in kept.tools() {
+                let providers = offered_by.entry(tool.name.as_str()).or_default();
+                if providers.is_empty() {
+                    names_in_order.push(tool.name.as_str());
+                }
+                providers.push(&item.provider);
+                tools.push(tool.clone());
+            }
+            continue;
+        }
         let Some(Ok(fetched)) = outcomes.get(item.provider.as_str()) else {
             continue;
         };
@@ -1731,7 +1872,7 @@ pub async fn admit(
         .iter()
         .filter_map(|item| match outcomes.get(item.provider.as_str()) {
             Some(Ok(fetched)) => fetched.text.as_deref(),
-            _ => None,
+            _ => kept.get(item.provider.as_str())?.text(),
         })
         .collect();
     let system_text = join_system_texts(texts);
@@ -1756,7 +1897,14 @@ pub async fn admit(
             .as_array()
             .expect("conflict differences")
             .clone(),
-    })?;
+    })?
+    // When no text of this round has a stamp, the earlier one came from a kept text.
+    .or_else(|| {
+        kept.values()
+            .find(|answer| answer.text().is_some())?
+            .rich_ui()
+            .cloned()
+    });
     let fetches = outcomes
         .iter()
         .map(|(provider, outcome)| ProviderFetch {
@@ -1815,8 +1963,11 @@ pub async fn admit(
                         &fetched.answer.tools,
                     ),
                 },
-                Err(missed) => FetchOutcome::Absent {
-                    reason: missed.unanswered.absence(),
+                Err(missed) => match kept.get(provider) {
+                    Some(answer) => answer.fetch.outcome.clone(),
+                    None => FetchOutcome::Absent {
+                        reason: missed.unanswered.absence(),
+                    },
                 },
             },
         })

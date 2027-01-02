@@ -1,6 +1,6 @@
 //! Why a fresh run did not reuse its session's previous account when routing gave no answer:
 //! each condition [`AccountReuse::selection`] checks has its own reason, and the
-//! `routing_unavailable` warning names it.
+//! refusal's warning names it.
 
 use super::*;
 use broca_protocol::caller::RunFinishReason;

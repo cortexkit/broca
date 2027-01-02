@@ -5,7 +5,7 @@ use broca_module::registry::LineageOpener;
 use broca_module::store_open::{is_key_unavailable, triple};
 use serde_json::{json, Value};
 
-fn grant(listing: &ListingCache, ids: &[u16]) {
+pub(super) fn grant(listing: &ListingCache, ids: &[u16]) {
     let credentials: Vec<_> = ids
         .iter()
         .map(|id| {
@@ -23,7 +23,7 @@ fn grant(listing: &ListingCache, ids: &[u16]) {
     );
 }
 
-struct ListedKeys(Arc<ListingCache>);
+pub(super) struct ListedKeys(pub(super) Arc<ListingCache>);
 
 #[async_trait]
 impl DeploymentKeySource for ListedKeys {

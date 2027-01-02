@@ -2370,7 +2370,15 @@ impl Reader<'_> {
             .run
             .as_ref()
             .filter(|run| run.run_id == run_id)
-            .and_then(crate::model_change::visible_wait)
+            .and_then(|run| {
+                crate::model_change::visible_wait(
+                    run,
+                    operations
+                        .plan
+                        .as_ref()
+                        .map_or(0, |plan| plan.accepted_generation),
+                )
+            })
         {
             use broca_wire::RunStatusResponse;
             match &mut status {
@@ -2528,6 +2536,10 @@ impl Reader<'_> {
         if state == "interrupted" {
             reason = interrupt_reason;
         }
+        let show_awaits = state == "error"
+            || (state == "paused"
+                && reason.as_deref()
+                    == Some(broca_protocol::PauseReason::SpendingUnsettled.as_str()));
         let mut directives = None;
         let final_message = if state == "completed" {
             let message = final_message
@@ -2542,7 +2554,7 @@ impl Reader<'_> {
         };
         crate::serve::checked_run_result(
             broca_wire::RunResultResponse {
-                awaits: if state == "error" { awaits } else { None },
+                awaits: if show_awaits { awaits } else { None },
                 finish: if matches!(state.as_str(), "active" | "paused") {
                     None
                 } else {
@@ -2652,7 +2664,14 @@ pub(crate) fn status_response(
                 *step = Some(ReportedStep::Phase(RunStatusStep::new(phase)));
             }
         }
-        RunStatusResponse::Paused { awaits, .. } => *awaits = wait.awaits,
+        RunStatusResponse::Paused {
+            awaits,
+            resume_not_before_ms,
+            ..
+        } => {
+            *awaits = wait.awaits;
+            *resume_not_before_ms = resume_not_before_ms.or_else(|| facts.wait.account_resume_ms());
+        }
         RunStatusResponse::Error {
             error,
             awaits,
@@ -3612,7 +3631,7 @@ impl Reader<'_> {
     ) -> Result<broca_wire::SendReplyWire, crate::serve::ServeError> {
         use crate::serve::ServeError;
         let lookup = SendLookup { source };
-        let first_start = source.operations().owner.first_start.as_ref();
+        let owner = &source.operations().owner;
         let triple = &source.head().triple;
         let own_run = self
             .own_run_of(&lookup, assigned, send_id, principal, read_senders)
@@ -3635,24 +3654,32 @@ impl Reader<'_> {
                 return Err(ServeError::send_moved(submission_id.0.clone()));
             }
         }
-        let baseline = match first_start.filter(|start| start.run_id == own_run.0) {
-            Some(start) => {
-                let admission = self.first_admission(triple, start)?;
-                Some(match admission.manifest.as_deref() {
-                    Some(manifest) => crate::serve::planned_baseline(manifest),
-                    None => broca_wire::BaselineWire::plan_less(
-                        admission
-                            .tools
-                            .iter()
-                            .map(|tool| tool.name.clone())
-                            .collect(),
-                        crate::serve::supported_rungs(),
-                    ),
-                })
-            }
-            None => None,
-        };
-        crate::serve::send_status_reply(outcome, &own_run, || baseline)
+        crate::serve::send_status_reply(outcome, &own_run, || {
+            let Some(start) = owner.first_start.as_ref().filter(|start| {
+                !owner.has_import_seed()
+                    && start.run_id == own_run.0
+                    && start.send_id.as_deref() == Some(send_id)
+            }) else {
+                return Ok(None);
+            };
+            let admission = self.first_admission(triple, start)?;
+            let mut first = broca_core::FirstEpisodeV1::new(
+                own_run.clone(),
+                &admission.tools,
+                admission.manifest.as_deref(),
+            );
+            first.mid_run_apply = start.declares_mid_run_apply();
+            let cache = if let Some(cache) = source.cache.filter(|cache| cache.has_declarer()) {
+                let Ok(config) = broca_session_loop::run::run_config_of_start(start, self.parts)
+                else {
+                    return Ok(None);
+                };
+                cache.declare(&config)
+            } else {
+                None
+            };
+            Ok(Some(crate::serve::first_send_baseline(first, cache)))
+        })
     }
 
     /// The admission recorded in `start`, the session's first run's start.

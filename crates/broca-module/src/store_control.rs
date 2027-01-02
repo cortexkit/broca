@@ -710,6 +710,15 @@ impl StoreControl {
                 }
                 self.mid_run_rich_ui_change(applied.generation, units)?;
             }
+            Record::ModelChange(change) => {
+                if let Some(event) = crate::model_change::control_event(&self.operations, change) {
+                    units.push_visible(
+                        None,
+                        Some(event),
+                        crate::model_change::changes_model_in_a_run(),
+                    );
+                }
+            }
             Record::Event(event)
                 if event.name == broca_session_store::record::STEP_REQUEST_READY =>
             {

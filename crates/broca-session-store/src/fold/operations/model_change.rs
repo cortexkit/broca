@@ -43,6 +43,27 @@ impl Run {
         self.model_placement.as_ref()
     }
 
+    /// Settings still entitled to the turn while an outgoing request is a trial.
+    /// These go away when the model answers or the writer settles the trial.
+    pub fn model_trial_from(&self) -> Option<ModelTrialFrom<'_>> {
+        let state = self.model_transition.as_ref()?;
+        let replaced = state.replaced.as_ref()?;
+        Some(ModelTrialFrom {
+            model: &replaced.model,
+            service_tier: replaced.service_tier.as_deref(),
+            variant: replaced
+                .choices
+                .as_ref()
+                .and_then(|choices| choices.pointer("/config/variant"))
+                .and_then(Value::as_str),
+            auth: replaced
+                .refrozen_auth
+                .as_ref()
+                .or(replaced.auth_selection.as_ref()),
+            placement: state.previous_placement.as_ref(),
+        })
+    }
+
     /// A return to the old model may need a fresh admission. Its first
     /// matching auth refreeze is the durable answer to that question.
     pub fn pending_model_readmission(&self) -> Option<&ModelChange> {
@@ -167,6 +188,14 @@ impl Run {
     pub(in crate::fold) fn clear_model_change(&mut self) {
         self.model_transition = None;
     }
+}
+
+pub struct ModelTrialFrom<'a> {
+    pub model: &'a broca_protocol::request::ModelHandle,
+    pub service_tier: Option<&'a str>,
+    pub variant: Option<&'a str>,
+    pub auth: Option<&'a Value>,
+    pub placement: Option<&'a Placement>,
 }
 
 impl Operations {

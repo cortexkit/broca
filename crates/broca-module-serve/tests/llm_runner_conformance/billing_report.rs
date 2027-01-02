@@ -32,6 +32,17 @@ const UPGRADE_CASES: &[&str] = &[
     "billing_owner_queued",
     "billing_owner_in_flight",
 ];
+const PHYSICAL_EVIDENCE_CASES: &[&str] = &[
+    "billing_owner_same",
+    "billing_owner_parent_pending",
+    "billing_owner_parent_describe",
+    "billing_owner_parent_timeout",
+    "billing_owner_parent_ended",
+    "billing_owner_unscoped_after_parent_ended",
+    "billing_owner_non_owner",
+];
+const HAS_PHYSICAL_EVIDENCE: bool = cfg!(all(debug_assertions, feature = "test-hooks"));
+const PHYSICAL_EVIDENCE_REASON: &str = "physical billing evidence requires the test-hooks feature";
 const UNARRANGEABLE: &str =
     "adapter cannot arrange the billing scope or observe the spending peers";
 const NO_SPEND_PAUSE: &str =
@@ -39,14 +50,22 @@ const NO_SPEND_PAUSE: &str =
 const CHANGED_WHILE_DOWN: &str = "billing_owner_changed_while_down";
 const CARD_FAILURE: &str = "paused run did not carry the pending card and its limit";
 
-pub(super) fn needs_upgrade(session: &str) -> bool {
-    UPGRADE_CASES.iter().any(|name| {
+fn is_session_for(session: &str, cases: &[&str]) -> bool {
+    cases.iter().any(|name| {
         session.strip_prefix("cf-").is_some_and(|session| {
             session
                 .strip_prefix(*name)
                 .is_some_and(|tail| tail.starts_with('-'))
         })
     })
+}
+
+pub(super) fn needs_upgrade(session: &str) -> bool {
+    is_session_for(session, UPGRADE_CASES)
+}
+
+pub(super) fn lacks_physical_evidence(session: &str) -> bool {
+    !HAS_PHYSICAL_EVIDENCE && is_session_for(session, PHYSICAL_EVIDENCE_CASES)
 }
 
 pub(super) fn upgrade_configured() -> bool {
@@ -84,8 +103,17 @@ fn unavailable_reason(case: &str) -> &str {
     }
 }
 
-fn supported_service_outcome(case: &str, outcome: &CaseOutcome, upgrade: bool) -> bool {
-    if !upgrade && UPGRADE_CASES.contains(&case) {
+fn supported_service_outcome(
+    case: &str,
+    outcome: &CaseOutcome,
+    upgrade: bool,
+    has_physical_evidence: bool,
+) -> bool {
+    if !has_physical_evidence && PHYSICAL_EVIDENCE_CASES.contains(&case) {
+        // The kit reports missing fixture evidence as inapplicable. Require its exact reason;
+        // the adapter records the missing build feature separately below.
+        matches!(outcome, CaseOutcome::Inapplicable { reason } if reason == UNARRANGEABLE)
+    } else if !upgrade && UPGRADE_CASES.contains(&case) {
         matches!(outcome, CaseOutcome::Inapplicable { reason } if reason == unavailable_reason(case))
     } else if case == CHANGED_WHILE_DOWN {
         // The published kit demands a card even though a linked run must ask with card: never.
@@ -128,18 +156,27 @@ pub(super) fn check(subject: &BrocaSubject, report: &SuiteReport) {
                 println!("{name}: not applicable: {UPGRADE_REASON}");
             }
         }
+        if !HAS_PHYSICAL_EVIDENCE {
+            for name in PHYSICAL_EVIDENCE_CASES {
+                println!("SKIP {name}: {PHYSICAL_EVIDENCE_REASON}");
+            }
+        }
         let unchecked = gaps(&report.cases, |case, outcome| {
-            supported_service_outcome(case, outcome, upgrade)
+            supported_service_outcome(case, outcome, upgrade, HAS_PHYSICAL_EVIDENCE)
         });
         assert!(
             unchecked.is_empty(),
             "unexpected billing case outcomes: {unchecked:?}"
         );
-        subject
-            .shared
-            .billing
-            .check_http(&subject.shared.session_roots.lock().unwrap())
-            .expect("each physical billing claim reached the model fixture");
+        // A build without the observer cannot reconcile HTTP requests against claims. The
+        // card and unlinked cases still have to produce their exact verdicts above.
+        if HAS_PHYSICAL_EVIDENCE {
+            subject
+                .shared
+                .billing
+                .check_http(&subject.shared.session_roots.lock().unwrap())
+                .expect("each physical billing claim reached the model fixture");
+        }
     } else {
         for name in EXPECTED {
             let mut rows = report.cases.iter().filter(|row| row.case == *name);
@@ -180,7 +217,7 @@ fn billing_report_requires_each_declared_payer_case_once() {
     assert_eq!(cases.len(), 15);
     let gaps = |cases: &[CaseReport]| {
         gaps(cases, |case, outcome| {
-            supported_service_outcome(case, outcome, false)
+            supported_service_outcome(case, outcome, false, true)
         })
     };
     assert_eq!(
@@ -212,4 +249,35 @@ fn billing_report_requires_each_declared_payer_case_once() {
         cases.pop();
     }
     assert!(gaps(&cases).is_empty());
+}
+
+#[test]
+fn ordinary_billing_pins_only_the_cases_that_need_physical_evidence() {
+    let skipped = CaseOutcome::Inapplicable {
+        reason: UNARRANGEABLE.into(),
+    };
+    let other_skip = CaseOutcome::Inapplicable {
+        reason: "adapter cannot install the spending peer".into(),
+    };
+    for name in PHYSICAL_EVIDENCE_CASES {
+        assert!(EXPECTED.contains(name));
+        assert!(supported_service_outcome(name, &skipped, false, false));
+        assert!(!supported_service_outcome(name, &skipped, false, true));
+        assert!(!supported_service_outcome(name, &other_skip, false, false));
+        assert!(!supported_service_outcome(
+            name,
+            &CaseOutcome::Passed,
+            false,
+            false
+        ));
+    }
+    for name in [CHANGED_WHILE_DOWN, "billing_owner_unlinked"] {
+        assert!(!supported_service_outcome(name, &skipped, false, false));
+    }
+    assert!(supported_service_outcome(
+        "billing_owner_unlinked",
+        &CaseOutcome::Passed,
+        false,
+        false
+    ));
 }

@@ -1,0 +1,23 @@
+# For barrier_silent and barrier_restart, the superseded owner route is replaced
+# by an unstamped app authorized by the session's plan. It supplies no epoch or workdir.
+PASS follows_folder_new_place
+PASS follows_folder_missing_direct
+PASS follows_folder_missing_queued
+PASS follows_folder_file_in_its_place
+PASS follows_folder_owner_silent
+PASS follows_folder_head_waits
+PASS follows_folder_unknown_waits
+PASS follows_folder_previously_local_waits
+PASS follows_folder_head_queued_waits
+PASS follows_folder_unknown_queued_waits
+PASS follows_folder_previously_local_queued_waits
+PASS follows_folder_known_folderless_runs
+PASS follows_folder_head_barrier_silent
+PASS follows_folder_head_barrier_restart
+N/A follows_folder_head_barrier_old_stamp: The real daemon makes a superseded scope route stale before the request reaches the runner
+# Only the held direct send uses a plan-authorized unstamped caller, with interrupt
+# on an idle chat to avoid ordered queue admission. The head still uses the owner.
+PASS follows_folder_head_barrier_direct_start
+PASS follows_folder_head_barrier_queued_start
+PASS follows_folder_foreign_waits
+PASS follows_folder_foreign_queued_waits

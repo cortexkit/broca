@@ -59,6 +59,7 @@ pub(crate) mod closed_payer;
 mod expiry;
 #[path = "store_expiry_repair.rs"]
 mod expiry_repair;
+pub mod first_keys;
 mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
 mod held_calls;
@@ -132,6 +133,7 @@ pub struct StoreRuntime {
     /// part its runs name.
     roots: [RootParts; 3],
     executor: Arc<dyn RunExecutor>,
+    cache: Arc<crate::cache::CacheTable>,
     idle_ttl: Duration,
     /// Where the spend facts of a session's runs are written. Without it, runs that end stay
     /// owed, and are billed when a module that has it opens their session.
@@ -435,6 +437,7 @@ impl StoreRuntime {
             keys_loaded: tokio::sync::watch::Sender::new(()),
             roots,
             executor,
+            cache: Arc::default(),
             idle_ttl,
             billing: None,
             run_events: None,
@@ -693,19 +696,31 @@ impl StoreRuntime {
         self.folder_kernel.as_ref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_folder_observation_for_test(
-        mut self,
-        count: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Self {
+    /// Give a rig the run index that the program always has. Its chats then follow their folders,
+    /// so its plan admitter has to answer about them.
+    #[cfg(any(test, feature = "test-clock"))]
+    #[doc(hidden)]
+    pub fn with_run_index_for_test(mut self) -> Self {
         let path = self.run_index_path();
         let index = Arc::new(SqliteStore::open(&path).unwrap());
-        self.folder_kernel = Some(
-            crate::store_head::folder_observation::Kernel::new(path, index.clone())
-                .count_probes(count),
-        );
+        self.folder_kernel = Some(crate::store_head::folder_observation::Kernel::new(
+            path,
+            index.clone(),
+        ));
         self.run_index = Some(index);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_folder_observation_for_test(
+        self,
+        count: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        let mut runtime = self.with_run_index_for_test();
+        runtime.folder_kernel = runtime
+            .folder_kernel
+            .map(|kernel| kernel.count_probes(count));
+        runtime
     }
 
     /// Retire the local folder permission before changing the session head.
@@ -726,6 +741,22 @@ impl StoreRuntime {
     #[doc(hidden)]
     pub fn run_index_for_test(&self) -> Option<(&Arc<SqliteStore>, PathBuf)> {
         Some((self.run_index.as_ref()?, self.run_index_path()))
+    }
+
+    /// Sample SQLite's version on a separate connection to detect commits by the actor.
+    #[cfg(feature = "test-clock")]
+    #[doc(hidden)]
+    pub fn fixture_index_version(&self) -> impl Fn() -> i64 {
+        let reader = rusqlite::Connection::open_with_flags(
+            self.run_index_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        move || {
+            reader
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .unwrap()
+        }
     }
 
     /// The views kept of sessions no actor holds.
@@ -1871,6 +1902,7 @@ impl StoreRuntime {
     ) -> ByActor {
         use crate::store_reads::{execute, StoreReadOutcome};
         let addr = broca_core::session_addr(key);
+        let mut copy_failed = false;
         for tried in 0..POSITION_TRIES {
             let Some(handle) = registry.open_handle(key) else {
                 return if tried == 0 {
@@ -1918,6 +1950,7 @@ impl StoreRuntime {
                     entry_speaks_for,
                     stream_head,
                     compaction,
+                    copy,
                 }) => {
                     if let crate::store_reads::StoreReadRequest::HeldCalls { call_keys } = request {
                         match Box::pin(self.read_held_calls(key, class, call_keys, Some(position)))
@@ -1952,9 +1985,19 @@ impl StoreRuntime {
                         _ => request.name(),
                     };
                     let view_timing = crate::store_reads::media_timing::Phase::View.start();
+                    let mut copied = false;
                     let view = if let Some(view) = probed.filter(|view| view.position() == position)
                     {
                         Ok(Arc::clone(view))
+                    } else if let Some(copy) = copy.filter(|_| !copy_failed) {
+                        // What the actor held, without a byte read from the disk. Nothing keeps it:
+                        // the next read gets another one as cheaply.
+                        copied = true;
+                        Ok(Arc::new(crate::store_read::StoredView::copied(
+                            copy,
+                            position,
+                            stream_head,
+                        )))
                     } else if live_step.is_none() {
                         // No run is running, so the session stays at this position until its
                         // next write, and the view serves the reads that follow, as a closed
@@ -1982,6 +2025,11 @@ impl StoreRuntime {
                         }
                     };
                     drop(view_timing);
+                    #[cfg(test)]
+                    if copied {
+                        use crate::store_reads::media_read_pause::{at, Phase};
+                        at(Phase::Copy).await;
+                    }
                     match view {
                         Ok(view) => {
                             let kept_counts = self.views.token_counts(&addr);
@@ -2005,6 +2053,17 @@ impl StoreRuntime {
                             context.entry_speaks_for = entry_speaks_for;
                             context.token_counts = Some(counts);
                             let reply = Box::pin(execute(&view, &context, request)).await;
+                            if copied && reply.failed() != Some(false) {
+                                // The actor can have replaced a file that the copy still named.
+                                // Read the session from the disk, which notices that.
+                                copy_failed = true;
+                                #[cfg(test)]
+                                {
+                                    use crate::store_reads::media_read_pause::{at, Phase};
+                                    at(Phase::Copy).await;
+                                }
+                                continue;
+                            }
                             return ByActor::Answered(Ok(Box::new(reply)));
                         }
                         // The actor sealed since it answered: ask it again.
@@ -2093,6 +2152,7 @@ impl StoreRuntime {
             ),
             class: Some(class),
             store: Some(self),
+            cache: Some(&self.cache),
         }
     }
 
@@ -2485,12 +2545,15 @@ pub struct StoreSlot {
     /// The mode of the sessions created here (`session_storage.encryption`).
     new_sessions: Cipher,
     runtime: OnceLock<Arc<StoreRuntime>>,
+    // The registry can install the declarer before a runtime has opened.
+    pub(crate) cache: Arc<crate::cache::CacheTable>,
     /// The sessions refused while no key was loaded. Opening a session runs the recovery its
     /// store actor performs on open (a crashed run sealed, an owed run billed, a queued send
     /// drained), which the refusal put off; the module opens these once the key loads.
     refused: Mutex<HashSet<BindIdentity>>,
     /// Whether the vault said that it is locked when it was last asked for the key.
     vault_locked: std::sync::atomic::AtomicBool,
+    first_keys: first_keys::FirstKeys,
 }
 
 impl StoreSlot {
@@ -2502,8 +2565,10 @@ impl StoreSlot {
             configured_id: configured_id.into(),
             new_sessions: Cipher::XChaCha20Poly1305,
             runtime: OnceLock::new(),
+            cache: Arc::default(),
             refused: Mutex::default(),
             vault_locked: std::sync::atomic::AtomicBool::new(false),
+            first_keys: Default::default(),
         }
     }
 
@@ -2527,8 +2592,9 @@ impl StoreSlot {
 
     /// The session store served by `runtime`, its key already loaded.
     pub fn loaded(runtime: Arc<StoreRuntime>) -> Self {
-        let slot = Self::awaiting_key(&runtime.state_root, runtime.deployment.configured_id())
+        let mut slot = Self::awaiting_key(&runtime.state_root, runtime.deployment.configured_id())
             .creating(runtime.new_sessions());
+        slot.cache = Arc::clone(&runtime.cache);
         let _ = slot.runtime.set(runtime);
         slot
     }
@@ -2579,9 +2645,10 @@ impl StoreSlot {
         if self.runtime.get().is_some() {
             return Ok(());
         }
-        let runtime = setup
+        let mut runtime = setup
             .open_without_key(self.configured_id, self.new_sessions)
             .await?;
+        runtime.cache = Arc::clone(&self.cache);
         let _ = self.runtime.set(Arc::new(runtime));
         Ok(())
     }

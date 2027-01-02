@@ -17,6 +17,7 @@
 //! its tool results already has an ordinal reserved, one past the last placed message, and its
 //! facts are kept with it until it is placed.
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 use broca_protocol::content::{ContentBlock, Message, Role, ToolResult};
@@ -58,8 +59,6 @@ pub enum FoldError {
     /// Entry facts carry imported display metadata, in a session that isn't an archive or on a
     /// row a run wrote.
     UnsupportedImportedDisplay,
-    /// A seal would keep more runs past the window than their declared cap.
-    Bound(&'static str),
     /// Delivered text would join a result whose content isn't held in memory: it must be read
     /// back before the fold changes it.
     ResultNotHeld(String),
@@ -259,8 +258,9 @@ state! {
         /// The runs before the window whose settings still shape a request: the session's first
         /// run, and every later one whose render key differs from the run before it. A request
         /// carries them ahead of the window's runs, as it carried every run before history was
-        /// sealed. The key changes rarely (at most 6 times in any stored session), so a seal
-        /// that would keep more than the cap refuses.
+        /// sealed. The key changes when a person picks another model or effort. At the cap, a seal
+        /// lets go of the oldest change after the first run: a chat must be summarized however
+        /// often its model changed.
         12 rep pub sealed_episodes: Episode => {
             owner: "seal",
             reset: "never",
@@ -621,7 +621,7 @@ impl WindowChanges {
 }
 
 /// The most change points [`Conversation::sealed_episodes`] keeps besides the session's first run.
-pub const SEALED_EPISODES_CAP: usize = 64;
+pub const SEALED_EPISODES_CAP: usize = 1_024;
 
 crate::message! {
     /// The newest `reasoning_deadline` item a persistent API-key run's replies carried: where it
@@ -812,7 +812,7 @@ impl Conversation {
         let window_start = self.window_start();
         self.persistent_notes
             .retain(|note| note.anchor < window_start);
-        self.tool_repetition.0 = None;
+        self.tool_repetition.window = None;
         self.changes.everything();
     }
 
@@ -822,11 +822,7 @@ impl Conversation {
     /// render key changes. `first_kept` is the ordinal of the first entry above the cut, and
     /// `starts_run` the run whose input that entry is, if it's a run's input: a run other than
     /// the last one before the cut starts exactly at the cut, and no earlier run spans it.
-    pub fn seal_window(
-        &mut self,
-        first_kept: u64,
-        starts_run: Option<&str>,
-    ) -> Result<(), FoldError> {
+    pub fn seal_window(&mut self, first_kept: u64, starts_run: Option<&str>) {
         self.messages.clear();
         self.entries.clear();
         self.persistent_notes = carried_notes(
@@ -837,7 +833,7 @@ impl Conversation {
                 .map(|deadline| deadline.ordinal),
         );
         self.window_repetition = None;
-        self.tool_repetition.0 = None;
+        self.tool_repetition.window = None;
         self.changes.everything();
         let episodes = std::mem::take(&mut self.episodes);
         // The run in force at the cut: the last one starting before it, unless the next run
@@ -862,14 +858,13 @@ impl Conversation {
                 Some(last) => last.render_key != episode.render_key || last.render_key.is_none(),
             };
             if changes {
-                // The session's first run, then at most the cap of change points.
-                if self.sealed_episodes.len() > SEALED_EPISODES_CAP {
-                    return Err(FoldError::Bound("sealed_episodes"));
-                }
                 self.sealed_episodes.push(episode);
+                // The session's first run, then at most the cap of change points.
+                if self.sealed_episodes.len() > SEALED_EPISODES_CAP + 1 {
+                    self.sealed_episodes.remove(1);
+                }
             }
         }
-        Ok(())
     }
 
     /// The window message with `ordinal` and its entry state.
@@ -980,7 +975,7 @@ impl Conversation {
             .last()
             .is_none_or(|episode| episode.run_id != input.run_id);
         if starts {
-            self.tool_repetition.0 = Some(Box::default());
+            self.tool_repetition.window = Some(Box::default());
             self.episodes.push(Episode {
                 run_id: input.run_id.clone(),
                 start: ordinal,
@@ -1010,6 +1005,33 @@ impl Conversation {
         self.open.as_ref().map(|turn| &*turn.assistant)
     }
 
+    /// Counts the calls of a finished tool turn, which is about to be placed, for the stop window.
+    fn observe_repetition(
+        &mut self,
+        assistant: &Message,
+        results: &[ContentBlock],
+    ) -> Result<(), FoldError> {
+        if self.tool_repetition.window.is_none() {
+            let seed = self.repetition_seed();
+            self.tool_repetition.window = Some(
+                seed.map(Box::new)
+                    .map_err(|error| FoldError::RepetitionCheckpoint(error.to_string()))?,
+            );
+        }
+        let window = self.tool_repetition.window.as_mut();
+        let repetition = window.expect("initialized above");
+        let calls = assistant.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolCall(call) => Some(call),
+            _ => None,
+        });
+        for (call, result) in calls.zip(results) {
+            if let ContentBlock::ToolResult(result) = result {
+                repetition.observe(self.placed + 2, call, result);
+            }
+        }
+        Ok(())
+    }
+
     fn repetition_seed(&self) -> Result<ToolRepetition, serde_json::Error> {
         if let Some(seed) = &self.window_repetition {
             serde::Deserialize::deserialize(seed)
@@ -1025,7 +1047,7 @@ impl Conversation {
         call: &broca_protocol::ToolCall,
         allow_single: bool,
     ) -> Result<Option<usize>, serde_json::Error> {
-        Ok(match &self.tool_repetition.0 {
+        Ok(match &self.tool_repetition.window {
             Some(history) => history.stop_period(call, allow_single),
             None => self.repetition_seed()?.stop_period(call, allow_single),
         })
@@ -1034,7 +1056,7 @@ impl Conversation {
     /// Once the run has ended, it cannot dispatch another call. Later requests rebuild guidance
     /// for that run from its transcript, not from its live stop window.
     pub(crate) fn drop_tool_repetition(&mut self) {
-        self.tool_repetition.0 = None;
+        self.tool_repetition.window = None;
     }
 
     /// A render-only view before an entry in the window. A held tool turn and everything after
@@ -1053,7 +1075,7 @@ impl Conversation {
         before.open = None;
         before.open_entry = None;
         before.episodes.retain(|episode| episode.start < ordinal);
-        before.tool_repetition.0 = None;
+        before.tool_repetition.window = None;
         before.persistent_notes.retain(|note| note.anchor < ordinal);
         before.changes.everything();
         Some(before)
@@ -1203,25 +1225,8 @@ impl Conversation {
                             ContentBlock::ToolResult(turn.replies.remove(at))
                         })
                         .collect();
-                    if self.tool_repetition.0.is_none() {
-                        self.tool_repetition.0 =
-                            Some(self.repetition_seed().map(Box::new).map_err(|error| {
-                                FoldError::RepetitionCheckpoint(error.to_string())
-                            })?);
-                    }
-                    let repetition = self.tool_repetition.0.as_mut().expect("initialized above");
-                    let calls = turn
-                        .assistant
-                        .content
-                        .iter()
-                        .filter_map(|block| match block {
-                            ContentBlock::ToolCall(call) => Some(call),
-                            _ => None,
-                        });
-                    for (call, result) in calls.zip(&results) {
-                        if let ContentBlock::ToolResult(result) = result {
-                            repetition.observe(self.placed + 2, call, result);
-                        }
+                    if !self.tool_repetition.unused {
+                        self.observe_repetition(&turn.assistant, &results)?;
                     }
                     let entry = self.open_entry.take().unwrap_or_default();
                     // Both messages of the turn come back from the same records: the assistant's
@@ -1257,7 +1262,7 @@ impl Conversation {
                         let ordinal = self.window_start() + at as u64;
                         let held = self.messages[at].held().expect("just changed in place");
                         if let (Some(repetition), ContentBlock::ToolResult(result)) =
-                            (&mut self.tool_repetition.0, &held.content[block])
+                            (&mut self.tool_repetition.window, &held.content[block])
                         {
                             repetition.replace_result(
                                 ordinal,
@@ -1595,43 +1600,79 @@ impl Conversation {
     pub fn read_back(
         &self,
         ordinal: u64,
-        records: &[Record],
+        records: &[impl Borrow<Record>],
     ) -> Result<Arc<Message>, ReadBackError> {
-        let message = self
-            .window_message(ordinal)
-            .ok_or(ReadBackError::NotInWindow(ordinal))?;
-        if let Some(held) = message.held() {
-            return Ok(Arc::clone(held));
-        }
+        let mut read = self.read_back_together(ordinal, 1, records)?;
+        Ok(read.pop().expect("one message was asked for"))
+    }
+
+    /// As [`read_back`](Self::read_back) for `count` neighbours from `first` on that come back from
+    /// the same `records`, as the two messages of a tool turn do. The records are folded once.
+    pub fn read_back_together(
+        &self,
+        first: u64,
+        count: usize,
+        records: &[impl Borrow<Record>],
+    ) -> Result<Vec<Arc<Message>>, ReadBackError> {
+        let ordinals = first..first + count as u64;
+        let mut folded = None;
+        ordinals
+            .map(|ordinal| {
+                let message = self
+                    .window_message(ordinal)
+                    .ok_or(ReadBackError::NotInWindow(ordinal))?;
+                if let Some(held) = message.held() {
+                    return Ok(Arc::clone(held));
+                }
+                let folded = match &mut folded {
+                    Some(folded) => folded,
+                    none => none.insert(self.fold_again(ordinal, message.role(), records)?),
+                };
+                let read = folded
+                    .held_message(ordinal)
+                    .ok()
+                    .flatten()
+                    .ok_or(ReadBackError::Mismatch(ordinal))?;
+                if !message.stands_for(read) {
+                    return Err(ReadBackError::Mismatch(ordinal));
+                }
+                Ok(Arc::clone(read))
+            })
+            .collect()
+    }
+
+    /// A conversation of only the messages that `records` place, of which the one of `role` is
+    /// message `ordinal`.
+    fn fold_again(
+        &self,
+        ordinal: u64,
+        role: Role,
+        records: &[impl Borrow<Record>],
+    ) -> Result<Conversation, ReadBackError> {
         // A tool turn's records place its assistant message, then its results message, so the
         // results message's records start one place before it.
         let turn = matches!(
-            records.first(),
+            records.first().map(Borrow::borrow),
             Some(Record::Assistant(assistant))
                 if assistant.message.content.iter().any(|block| matches!(block, ContentBlock::ToolCall(_)))
                     && assistant.budget_finalize != Some(true)
         );
-        let first = if turn && message.role() == Role::Tool {
+        let first = if turn && role == Role::Tool {
             ordinal - 1
         } else {
             ordinal
         };
         let mut scratch = Conversation::new(self.appends_in_conversation);
+        scratch.tool_repetition.unused = true;
         scratch.joined_through = self.joined_through;
         scratch.session = self.session;
         scratch.placed = first - 1;
         for record in records {
-            scratch.apply(record).map_err(ReadBackError::Fold)?;
+            scratch
+                .apply(record.borrow())
+                .map_err(ReadBackError::Fold)?;
         }
-        let read = scratch
-            .held_message(ordinal)
-            .ok()
-            .flatten()
-            .ok_or(ReadBackError::Mismatch(ordinal))?;
-        if !message.stands_for(read) {
-            return Err(ReadBackError::Mismatch(ordinal));
-        }
-        Ok(Arc::clone(read))
+        Ok(scratch)
     }
 
     /// Releases the blocks at `blocks` (indexes into its blocks) of the window message at

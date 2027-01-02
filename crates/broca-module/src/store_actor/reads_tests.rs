@@ -744,6 +744,7 @@ impl Module {
             // The root the actor's session is in, so a head names the policy it names.
             class: Some(broca_records::session_storage::StorageClass::Ordinary),
             store: None,
+            cache: None,
         };
         execute(&view, &context, request).await
     }
@@ -1460,6 +1461,7 @@ async fn an_open_paused_head_with_a_sealed_run_start_loads_no_view() {
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    unsettled: None,
                     routing_admission: None,
                 }),
             ],
@@ -1593,6 +1595,7 @@ async fn paused_session_reads_stay_in_the_view_without_opening_an_actor() {
                         error: None,
                         account_limit: None,
                         spend_limit: None,
+                        unsettled: None,
                         routing_admission: None,
                     }),
                 ],
@@ -1700,6 +1703,7 @@ async fn paused_actor_with_sealed_pages(cursor_read_fails: bool) -> (Module, Str
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    unsettled: None,
                     routing_admission: None,
                 }),
             ],
@@ -1808,6 +1812,7 @@ async fn sealed_pages_after_a_paused_actor_closes_load_no_view_and_match_fresh_b
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })],
             true,
@@ -2366,6 +2371,106 @@ async fn in_memory_reads_refuse_only_where_they_did_before() {
             .any(|site| site.starts_with("run.status @ ") && site.contains("broca-session-store")),
         "{sites:?}"
     );
+    m.gate.notify_one();
+    m.ended("r3", "completed").await;
+}
+
+/// A module whose run `r3` is in a model step, over the sealed history of the turns before `r2`,
+/// and a page that begins in that history. The page holds more sealed messages than an actor reads
+/// itself.
+#[cfg(feature = "test-clock")]
+async fn running_over_sealed_history() -> (Module, StoreReadRequest) {
+    const TURNS: usize = 18;
+    let mut steps: Vec<_> = (1..=TURNS)
+        .map(|turn| text_step(&format!("a{turn}"), "one"))
+        .collect();
+    steps.extend([text_step("b1", "two"), text_step("c1", "three")]);
+    let m = module(steps).await;
+    for turn in 1..=TURNS {
+        let run = format!("first-{turn}");
+        active(m.send(&run, "first").await);
+        m.in_step(&run, 1).await;
+        m.gate.notify_one();
+        m.ended(&run, "completed").await;
+    }
+    active(m.send("r2", "second").await);
+    m.in_step("r2", 1).await;
+    m.gate.notify_one();
+    m.ended("r2", "completed").await;
+    m.close().await;
+    let mut writer = m.writer().await;
+    let cut = input_of(&writer, "r2").await;
+    let (ordinal, mid) = entry_of(&writer, "second").await;
+    let marker = Record::Marker(Marker {
+        view_version: 0,
+        first_kept_mid: mid,
+        first_kept_ordinal: ordinal,
+        checkpoint: 0,
+        harness: Some(m.key.harness.clone()),
+        session: Some(m.key.session.clone()),
+    });
+    writer.append(&[marker], true).await.unwrap();
+    writer.seal(Some(cut), 1).await.unwrap();
+    writer.close().await.unwrap();
+    active(m.send("r3", "third").await);
+    m.in_step("r3", 1).await;
+    let page = StoreReadRequest::Page(PageRequest {
+        from_ordinal: Some(1),
+        limit: Some(36),
+        ..PageRequest::default()
+    });
+    (m, page)
+}
+
+/// A running chat with sealed history reads an older page from a copy of what its actor holds:
+/// the open log isn't loaded and folded again for it.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn an_older_page_of_a_running_chat_comes_from_a_copy() {
+    let (m, page) = running_over_sealed_history().await;
+    let StoreReadOutcome::Stored {
+        copy: Some(copy),
+        position,
+        ..
+    } = m.ask_actor(page.clone()).await
+    else {
+        panic!("the actor hands the page over, with a copy");
+    };
+    assert_eq!(copy.position(), position);
+    assert_eq!(shape(m.served(&page).await), shape(m.fresh(&page).await));
+    assert_eq!(m.runtime().views().memory(|_| 0).loads, Some(0));
+    m.gate.notify_one();
+    m.ended("r3", "completed").await;
+}
+
+/// A file that the copy names can be gone when it's read, as after a seal. The read then goes to
+/// the disk, where a changed session shows.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_page_whose_copy_fails_is_read_from_the_disk() {
+    use crate::store_reads::media_read_pause::{Phase, PAUSE};
+    let (m, page) = running_over_sealed_history().await;
+    let wanted = shape(m.fresh(&page).await);
+    let (reached, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let objects = m
+        .dir
+        .join(broca_records::SESSION_STORAGE_DIR)
+        .join("objects");
+    let away = objects.with_extension("away");
+    let read = PAUSE.scope(
+        (Phase::Copy, reached.clone(), resume.clone()),
+        m.served(&page),
+    );
+    let disk = async {
+        reached.notified().await;
+        std::fs::rename(&objects, &away).unwrap();
+        resume.notify_one();
+        reached.notified().await;
+        std::fs::rename(&away, &objects).unwrap();
+        resume.notify_one();
+    };
+    let (served, ()) = tokio::join!(read, disk);
+    assert_eq!(shape(served), wanted);
     m.gate.notify_one();
     m.ended("r3", "completed").await;
 }

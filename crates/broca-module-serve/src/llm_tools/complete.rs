@@ -1177,10 +1177,10 @@ impl Complete {
                         format!("the completion's run could not be read: {error}"),
                     )
                 })?;
-            let checking_spend = self.spending_wait
-                && result.state == "paused"
-                && result.reason.as_deref()
-                    == Some(broca_protocol::PauseReason::SpendCheck.as_str());
+            let checking_spend = result.state == "paused"
+                && (matches!(result.reason.as_deref(), Some("spending_unsettled"))
+                    || (self.spending_wait
+                        && matches!(result.reason.as_deref(), Some("spend_check"))));
             match (result.state.as_str(), &stop) {
                 ("completed", Some(Stop::SpendCheck)) => return Ok((result, None)),
                 ("active" | "paused", Some(_)) => {

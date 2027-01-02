@@ -839,12 +839,13 @@ async fn cancelled_subscription_logs(
             identity.clone(),
             SubscribeFrom::Start,
             None,
-            false,
+            SubscribeMode::Both,
             handler,
             cancel.clone(),
             CancellationToken::new(),
             Some("reader".into()),
             broca_module::reader_admission::ReadAccess::default(),
+            false,
         ),
     )
     .with_subscriber(subscriber)
@@ -2006,12 +2007,13 @@ async fn subscribe_transport_terminals_keep_stream_sequence_and_event() {
             BrocaBindIdentity::new("/tmp/project-a", "runner", "terminal-sequence"),
             SubscribeFrom::Start,
             None,
-            false,
+            SubscribeMode::Both,
             handler,
             CancellationToken::new(),
             CancellationToken::new(),
             None,
             broca_module::reader_admission::ReadAccess::default(),
+            false,
         )
         .await
         .unwrap();
@@ -2074,12 +2076,13 @@ async fn a_stream_stopped_at_a_full_writer_ends_once_unless_its_route_closed() {
             BrocaBindIdentity::new("/tmp/project-a", "runner", "s1"),
             SubscribeFrom::Start,
             None,
-            false,
+            SubscribeMode::Both,
             handler,
             cancel.clone(),
             route_closed.clone(),
             None,
             broca_module::reader_admission::ReadAccess::default(),
+            false,
         )
         .await
         .unwrap();
@@ -2370,8 +2373,11 @@ impl BindIngress {
     fn new(registry: Arc<LineageRegistry>) -> Self {
         let (writer, written) = broca_diagnostics::channel(16, Arc::default());
         let (sink_tx, sinks) = mpsc::channel(4);
+        let mut routes = Routes::new(true);
+        // These registries can reserve a name but have no session writer to acknowledge a payer.
+        routes.bind_payer = bind_payer::Registration::default();
         Self {
-            routes: Routes::new(true),
+            routes,
             registry,
             handler: Arc::new(MockSubscribeHandler {
                 sink_tx,
@@ -2762,7 +2768,12 @@ async fn accepted_replacement_retires_the_old_generation_stream() {
             break frame;
         }
     };
-    assert_eq!((ack.header.ty, ack.header.corr), (FrameType::Response, 2));
+    assert_eq!(
+        (ack.header.ty, ack.header.corr),
+        (FrameType::Response, 2),
+        "{}",
+        String::from_utf8_lossy(&ack.body)
+    );
     // The forwarder drops its delivery receiver only when it ends.
     tokio::time::timeout(std::time::Duration::from_secs(5), old.closed())
         .await
@@ -3289,6 +3300,7 @@ async fn pending_bind_goodbye_cannot_publish_a_late_ack() {
                 stamped_project: None,
                 consumer_format: Default::default(),
                 call_mode: None,
+                keys_exhausted_detail: false,
             },
             cancel,
             refusal: Ok(None),

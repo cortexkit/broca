@@ -12,8 +12,16 @@ use super::SendPlanRefusal;
 pub(super) async fn first_plan_scope(
     admitter: &dyn PlanAdmitter,
     scope: &SessionScope,
+    _session: &str,
 ) -> Result<Option<SessionScope>, SendPlanRefusal> {
     let observation = admitter.observe_folder(scope).await;
+    #[cfg(all(debug_assertions, feature = "test-hooks"))]
+    let observation =
+        if broca_module::store_actor::folder_test_hooks::observes_unavailable(_session).await {
+            FolderObservation::Unavailable { ended_epoch: None }
+        } else {
+            observation
+        };
     let stamp = match &observation {
         FolderObservation::Live(stamp) => stamp,
         FolderObservation::Ended { .. } => return Ok(None),

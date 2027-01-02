@@ -2202,6 +2202,7 @@ impl Value for PauseReason {
             PauseReason::ToolHeld => 4,
             PauseReason::SpendLimit => 5,
             PauseReason::SpendCheck => 6,
+            PauseReason::SpendingUnsettled => 7,
         };
         put_varint(out, n);
     }
@@ -2214,6 +2215,7 @@ impl Value for PauseReason {
             4 => PauseReason::ToolHeld,
             5 => PauseReason::SpendLimit,
             6 => PauseReason::SpendCheck,
+            7 => PauseReason::SpendingUnsettled,
             other => {
                 return Err(DecodeError::new(
                     Self::NAME,
@@ -2329,7 +2331,10 @@ impl crate::held::HeldBytes for SpendLimitPause {
 }
 
 mod account_question;
+mod model_return_wait;
+pub use model_return_wait::ModelReturnWait;
 mod routing_admission;
+mod unsettled_wait;
 pub use account_question::{
     AccountQuestion, AccountQuestionInput, InvalidAccountQuestion, ValidatedAccountQuestion,
 };
@@ -2337,6 +2342,7 @@ pub use routing_admission::{
     moved_at_a_wall, AdmissionCandidate, AdmissionCandidates, AdmissionParams,
     InvalidRoutingAdmission, RoutingAdmission, ValidatedRoutingAdmission,
 };
+pub use unsettled_wait::UnsettledWait;
 
 message! {
     /// A run paused without ending; it resumes as the same run when the cause clears.
@@ -2354,6 +2360,8 @@ message! {
         /// Private request evidence, available only through the session record codec.
         #[serde(skip_serializing)]
         7 opt [must] routing_admission: Box<RoutingAdmission>,
+        #[serde(skip_serializing)]
+        8 opt [must] unsettled: Box<UnsettledWait>,
     } => validate_pause
 }
 
@@ -2378,6 +2386,7 @@ fn validate_pause(pause: &Pause) -> Result<(), DecodeError> {
             DecodeErrorKind::BadValue("evidence is required exactly for a spend-limit pause"),
         ));
     }
+    pause.validate_unsettled()?;
     Ok(())
 }
 

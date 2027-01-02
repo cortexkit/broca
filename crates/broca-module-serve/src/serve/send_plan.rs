@@ -273,10 +273,8 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
                 .into());
             };
             let checked = match scope {
-                Some(scope)
-                    if handler.follows_folder_enabled() && principal == Some(&scope.owner) =>
-                {
-                    folder::first_plan_scope(admitter.as_ref(), scope).await?
+                Some(scope) if handler.asks_for_folder() && principal == Some(&scope.owner) => {
+                    folder::first_plan_scope(admitter.as_ref(), scope, &session.session).await?
                 }
                 _ => None,
             };

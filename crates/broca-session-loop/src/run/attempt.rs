@@ -57,6 +57,12 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
     note_accepted_by_key(seams.provider, &attempt, selection);
     let durable = attempt.outcome != broca_protocol::AttemptOutcome::Complete;
     let prepaid_refusal = prepaid_fallback.and_then(|has_configured_fallback| {
+        if !seams
+            .account_continue
+            .is_some_and(|accounts| accounts.paid_key_enabled())
+        {
+            return None;
+        }
         prepaid::refusal(
             writer.operations().run.as_ref()?,
             &prepaid::DispatchFacts {

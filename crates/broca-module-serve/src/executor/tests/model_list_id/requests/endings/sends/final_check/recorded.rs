@@ -603,7 +603,7 @@ async fn record_conflict() {
     let broca = started_with(&computer, &model, verified(A), &desk).await;
     desk.loses_an_answer.store(true, Ordering::SeqCst);
     let lost = refused(ask(&broca, RUN, "hello", QUEUE).await);
-    assert_eq!(lost["code"], "routing_unavailable", "{lost}");
+    assert_eq!(lost["code"], "account_selection_refused", "{lost}");
     broca_test_support::wait_until("both releases of the unanswered question", || async {
         let log = desk.log_of(RUN);
         (log.iter()

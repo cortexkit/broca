@@ -34,6 +34,9 @@ pub(super) struct Place<'a, B> {
     pub(super) head: &'a Head,
     pub(super) key: &'a DataKey,
     pub(super) log: &'a Id128,
+    /// How long the open log was for a reader that read it at an earlier moment: what a writer
+    /// appended since isn't part of what it reads.
+    pub(super) end: Option<u64>,
     /// What reads through this place keep for the reads after them, when its owner keeps
     /// anything (see [`Kept`]).
     pub(super) kept: Option<&'a Kept>,
@@ -125,6 +128,7 @@ impl<'a, B> Place<'a, B> {
             head: self.head,
             key: self.key,
             log: self.log,
+            end: self.end,
             kept: self.kept.or(Some(kept)),
         }
     }
@@ -186,7 +190,10 @@ impl<B: SessionBackend> Place<'_, B> {
                 .ok_or(SessionError::Backend(BackendError::Corrupt(
                     "local head without a log",
                 )))?;
-        let end = self.backend.log_end(self.addr, self.log).await?;
+        let end = match (self.end, expected_len) {
+            (Some(end), None) => end,
+            _ => self.backend.log_end(self.addr, self.log).await?,
+        };
         if expected_len.is_some_and(|len| len != end) {
             return Err(SessionError::Fold(
                 "the outgoing chat log changed length".into(),
@@ -1041,6 +1048,7 @@ impl<R: SessionBackend> StoredRecords<R> {
             head: &self.head,
             key: &self.key,
             log: &self.log,
+            end: None,
             kept: None,
         }
     }

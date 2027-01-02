@@ -1631,6 +1631,14 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         broca_session_loop::Writer::window_message_whole(&*self.session, ordinal).await
     }
 
+    async fn window_messages_whole(
+        &self,
+        ordinals: &[u64],
+    ) -> Result<std::collections::HashMap<u64, std::sync::Arc<broca_protocol::Message>>, SessionError>
+    {
+        broca_session_loop::Writer::window_messages_whole(&*self.session, ordinals).await
+    }
+
     async fn release(&mut self, blocks: &[(u64, Vec<usize>)]) -> Result<(), SessionError> {
         broca_session_loop::Writer::release(&mut *self.session, blocks).await
     }

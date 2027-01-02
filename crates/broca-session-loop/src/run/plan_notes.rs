@@ -242,6 +242,13 @@ pub(super) fn project_for<W: Writer>(
     else {
         return Ok(opts);
     };
+    if admission
+        .mid_run
+        .staged_generation
+        .is_some_and(|generation| generation == plan.accepted_generation)
+    {
+        return Ok(opts);
+    }
     let mut notes = Vec::new();
     let frozen = serde_json::from_value::<broca_provider::wire::FrozenRenderConfig>(
         admission.render_config.as_ref().clone(),
@@ -401,11 +408,12 @@ pub(super) fn with_plan_system<W: Writer>(
     durable_system: &[Message],
     opts: CallOptions,
 ) -> CallOptions {
-    let applied = writer
-        .operations()
-        .plan
-        .as_ref()
-        .is_some_and(|plan| plan.applied_generation > 0);
+    let applied = admission.mid_run.staged_generation.is_some()
+        || writer
+            .operations()
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.applied_generation > 0);
     match &admission.manifest {
         Some(manifest) if applied && admission.compaction_plan_version.is_none() => {
             broca_core::plan_system::view(&opts, durable_system, &manifest.system_text)

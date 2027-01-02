@@ -67,7 +67,7 @@ pub fn keep_recorded_account(run: &Run) -> bool {
                 })))
 }
 
-fn has_admission_permission(run: &Run) -> bool {
+pub(crate) fn has_admission_permission(run: &Run) -> bool {
     run.finished.is_none()
         && run
             .start
@@ -143,11 +143,28 @@ pub(super) fn matched_account<'a>(
     selection: &'a AuthSelection,
     offered: &str,
 ) -> Option<&'a str> {
+    let prior = wall.selection.account_decision.as_ref()?;
+    let next = selection.account_decision.as_ref()?;
+    let decision = next.decision_id.as_deref()?;
+    if decision.trim().is_empty()
+        || decision == wall.predecessor
+        || prior.decision_id.as_deref() == Some(decision)
+        || next.admission_id != prior.admission_id
+    {
+        return None;
+    }
+    matched_paid_key(wall, selection, offered)
+}
+
+pub(super) fn matched_paid_key<'a>(
+    wall: &Wall<'_>,
+    selection: &'a AuthSelection,
+    offered: &str,
+) -> Option<&'a str> {
     let key = selection.credential_id.as_str();
     let account = selection.account_ref.as_deref().unwrap_or(key);
     let prior = wall.selection.account_decision.as_ref()?;
     let next = selection.account_decision.as_ref()?;
-    let decision = next.decision_id.as_deref()?;
     if key.is_empty()
         || key == wall.credential_id
         || offered.is_empty()
@@ -155,10 +172,6 @@ pub(super) fn matched_account<'a>(
         || selection.auth_method.as_deref() != Some("apikey")
         || selection.resolved_credential_id.as_deref() != Some(key)
         || next.path != ACCOUNT_DECISION_ROUTED
-        || decision.trim().is_empty()
-        || decision == wall.predecessor
-        || prior.decision_id.as_deref() == Some(decision)
-        || next.admission_id != prior.admission_id
         || next.conversation_key != prior.conversation_key
         || next.routed_ref.as_deref() != Some(account_ref(offered, key).as_str())
     {

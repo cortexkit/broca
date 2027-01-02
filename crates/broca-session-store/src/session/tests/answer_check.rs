@@ -680,6 +680,7 @@ fn answer_check_step_survives_hot_replay_seal_and_retry(cipher: Cipher) {
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    unsettled: None,
                     routing_admission: None,
                 })],
                 true,

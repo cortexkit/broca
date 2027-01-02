@@ -34,7 +34,7 @@ impl HeldBytes for ReplyModelFallback {
 /// A small cache may omit older facts rather than reading ledger evidence on demand.
 const MAX_BYTES: usize = 256 * 1024;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct ReplyFallbacks {
     by_mid: BTreeMap<String, ReplyModelFallback>,
     run: Option<(String, ModelHandle)>,

@@ -5,8 +5,10 @@ them. Start with `CONTRIBUTING.md` and the public contracts under `docs/`.
 
 ## Build and test on the build servers
 
-- Run every build, test and lint on the Linux build server with `CARGO_INCREMENTAL=0`,
-  `CARGO_PROFILE_TEST_DEBUG=0` and `CARGO_PROFILE_DEV_DEBUG=0`. Never run cargo on this machine:
+- Run every build, test and lint on the Linux build server with `CARGO_PROFILE_TEST_DEBUG=0` and
+  `CARGO_PROFILE_DEV_DEBUG=0`. Set `CARGO_INCREMENTAL=1` when one job builds more than once (a
+  change and its contrast, several features): after one changed line in `broca-module` the tests
+  rebuild in 41 seconds with it and in 13 minutes without. So put such builds into one job. Never run cargo on this machine:
   one worker's local build takes about 30 GB of its disk. Format only the files you changed, with
   `rustfmt --edition 2021 <files>`.
 - Size by what is built, not by how few tests run. `broca-module` and `broca-module-serve` take

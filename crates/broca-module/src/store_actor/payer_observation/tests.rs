@@ -409,7 +409,7 @@ async fn eligibility_failures_do_not_reveal_locks_or_store_pending_setup() {
 }
 
 #[tokio::test]
-async fn frozen_reserved_import_and_owner_lost_states_refuse_without_writing() {
+async fn a_chat_that_is_frozen_or_before_its_first_admission_has_nothing_to_compare() {
     for seed in [Seed::Bound, Seed::Locked] {
         let mut actor = memory_actor(seed).await;
         actor
@@ -425,7 +425,10 @@ async fn frozen_reserved_import_and_owner_lost_states_refuse_without_writing() {
             .unwrap();
         let before = actor.session.next_seq();
         let input = request(&actor, "b", true);
-        assert_eq!(dispatch(&mut actor, input).await, OwnerPayerReply::Refused);
+        assert_eq!(
+            dispatch(&mut actor, input).await,
+            OwnerPayerReply::NothingToCompare
+        );
         assert_eq!(actor.session.next_seq(), before);
     }
 
@@ -444,7 +447,10 @@ async fn frozen_reserved_import_and_owner_lost_states_refuse_without_writing() {
     );
     let before = actor.session.next_seq();
     let input = request(&actor, "b", true);
-    assert_eq!(dispatch(&mut actor, input).await, OwnerPayerReply::Refused);
+    assert_eq!(
+        dispatch(&mut actor, input).await,
+        OwnerPayerReply::NothingToCompare
+    );
     assert_eq!(actor.session.next_seq(), before);
     drop(reservations);
     broca_test_support::remove_rig_dir(&path);
@@ -472,7 +478,10 @@ async fn frozen_reserved_import_and_owner_lost_states_refuse_without_writing() {
     assert!(actor.session.operations.owner.awaiting_import_admission());
     let before = actor.session.next_seq();
     let input = request(&actor, "b", true);
-    assert_eq!(dispatch(&mut actor, input).await, OwnerPayerReply::Refused);
+    assert_eq!(
+        dispatch(&mut actor, input).await,
+        OwnerPayerReply::NothingToCompare
+    );
     assert_eq!(actor.session.next_seq(), before);
 
     // Keep an in-memory scope to distinguish an uncertain owner from a missing scope.

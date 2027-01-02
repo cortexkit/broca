@@ -24,6 +24,7 @@ fn store_run_parent_future_stays_small() {
             todo!(),
             todo!(),
             todo!(),
+            todo!(),
         )
     });
     eprintln!("run_on_store future: {bytes} bytes");
@@ -200,11 +201,14 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::RequirePersistentReasoning { .. } => "require persistent reasoning",
         Request::RequireChatArrivalOrder { .. } => "require Chat arrival order",
         Request::CaughtUp { .. } => "caught up",
+        Request::ModelSending { .. } => "model sending",
+        Request::ModelBudget { .. } => "model budget",
         Request::SendRecords { .. } => "send records",
         Request::AnswerEvidence { .. } => "read answer evidence",
         Request::OpenLogRecords { .. } => "open log records",
         Request::CutRecords { .. } => "cut records",
         Request::NewestAnsweredStep { .. } => "newest answered step",
+        Request::KeySearchRows { .. } => "key search records",
         Request::ApplyMayEraseNotes { .. } => "apply may erase notes",
         Request::RunHasAttempt { .. } => "run has attempt",
         Request::SigningConfig { .. } => "signing config",
@@ -219,6 +223,7 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::RunStarts { .. } => "run starts",
         Request::MidRunApplies { .. } => "mid-run applies",
         Request::WindowMessageWhole { .. } => "window message whole",
+        Request::WindowMessagesWhole { .. } => "window messages whole",
         Request::Release { .. } => "release",
         Request::ToolIntent { .. } => "tool intent",
         Request::EntryByMid { .. } => "entry by mid",

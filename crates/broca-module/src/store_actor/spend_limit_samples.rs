@@ -205,6 +205,7 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
                 request_id: format!("{RUN}:step-1"),
                 question: SpendLimitQuestion::BudgetOwner,
             })),
+            unsettled: None,
             routing_admission: None,
         };
         if private {

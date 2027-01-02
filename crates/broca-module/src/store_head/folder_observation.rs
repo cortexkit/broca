@@ -7,7 +7,6 @@ use std::{
     sync::{atomic::Ordering, Arc},
 };
 
-#[cfg(test)]
 use broca_core::session_refs::session_addr;
 use broca_fetch_plan::{
     is_malformed_workdir, probe_folder, select_folder, FolderDecision, FolderHistory,
@@ -58,7 +57,6 @@ pub(crate) enum Refusal {
     Ended {
         epoch: Option<u64>,
     },
-    ParentPending,
     Unverifiable,
     IdentityMismatch,
     Unreadable,
@@ -103,6 +101,20 @@ pub(crate) struct Ticket {
 impl Ticket {
     fn revision(&self) -> Option<FolderRevision> {
         revision(self.row.as_ref())
+    }
+
+    pub(crate) fn has_confirmed_folderless_history(&self) -> bool {
+        !self.heard_folder
+            && self.row.as_ref().is_some_and(|row| {
+                row.value.history == StoredHistory::Never
+                    && row.value.stamp.as_ref().is_some_and(|stamp| {
+                        stamp.usable
+                            && !stamp.head
+                            && stamp.workdir.is_none()
+                            && stamp.epoch >= row.value.minimum_epoch
+                            && stamp.epoch >= self.identity.scope.scope_epoch
+                    })
+            })
     }
 }
 
@@ -186,14 +198,18 @@ mod floor;
 mod permit;
 pub(crate) use permit::StartPermit;
 
-const FOLLOWS_FOLDER: bool = false;
+const FOLLOWS_FOLDER: bool = true;
+
+/// Whether this build can open the store without a run index, to keep the folders' answers in.
+/// The program never does. Tests that aren't about folders do, and their chats have none.
+pub(crate) const RIG: bool = cfg!(any(test, feature = "test-clock"));
 
 pub(crate) fn enabled() -> bool {
     #[cfg(all(debug_assertions, feature = "test-hooks"))]
-    if std::env::var_os("BROCA_TEST_HOOKS_FOLLOWS_FOLDER_V1").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-    {
-        return true;
+    match std::env::var("BROCA_TEST_HOOKS_FOLLOWS_FOLDER_V1").as_deref() {
+        Ok("1") => return true,
+        Ok("0" | "off") => return false,
+        _ => {}
     }
     FOLLOWS_FOLDER
 }
@@ -298,7 +314,25 @@ impl Kernel {
             }
             let generation = state.generation;
             let heard_folder = state.heard_folder();
-            let row = read_row(&store, &identity)?;
+            let row = match read_row(&store, &identity) {
+                // Left from a chat whose first start was refused or cut before its head was
+                // saved, or from an interrupted clean-up. It never changes by itself, so every
+                // later start would be refused on it. The callers bring the identity of the chat
+                // that is at this address now: they hold its claim, which a move, a deletion or a
+                // repair takes for itself before it replaces the chat. Without a record a start
+                // needs its owner's answer.
+                Err(WriteError::Known(Refusal::IdentityMismatch | Refusal::Unreadable)) => {
+                    let forgotten = store
+                        .invalidate_folder_observation(
+                            &session_addr(&identity.bind),
+                            &identity.bind,
+                        )
+                        .map_err(WriteError::from)?;
+                    applied(forgotten)?;
+                    None
+                }
+                row => row?,
+            };
             drop(state);
             Ok(Ticket {
                 row,
@@ -767,7 +801,6 @@ impl Kernel {
             }
             FolderDecision::Wait => return Err(Refusal::Wait),
             FolderDecision::Ended { epoch } => return Err(Refusal::Ended { epoch }),
-            FolderDecision::ParentPending => return Err(Refusal::ParentPending),
             FolderDecision::Unverifiable => return Err(Refusal::Unverifiable),
         };
         let store = self.store.clone();

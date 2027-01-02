@@ -2,6 +2,9 @@ use super::*;
 use broca_session_loop::account_move::paid::{continues_on_another_paid_key, Question};
 use broca_session_loop::{shared::ActorWriter, Writer};
 
+mod key_search;
+pub(super) use key_search::keeps_key_search_selection;
+
 pub(super) fn keeps_paid_selection(writer: &ActorWriter) -> bool {
     continues_on_another_paid_key()
         && writer
@@ -36,13 +39,14 @@ pub(super) struct AccountMoves<'a> {
     /// waited for a saved reset there. A question repeated because its offer lapsed shares the
     /// first one's budget; one asked after a wait has its own.
     pub(super) deadlines: std::sync::Mutex<HashMap<(u64, u32), tokio::time::Instant>>,
+    pub(super) model_routing_wait_logged: std::sync::Once,
     /// The credentials of moves prepared but not yet durable, and of the newest durable one.
     pub(super) prepared: std::sync::Mutex<Vec<MovedCredential>>,
     pub(super) adopted: std::sync::Mutex<Option<MovedCredential>>,
     pub(super) recheck_sign_in: bool,
     pub(super) probe_only: bool,
     pub(super) probe_goes_on: bool,
-    pub(super) spend_budget: Option<&'a broca_session_loop::spend_limit::RunBudget>,
+    pub(super) spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
     pub(super) spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
     pub(super) spend_declined_at_admission: Option<broca_protocol::SpendDeclined>,
     pub(super) routing_admission: Option<Box<broca_session_store::record::RoutingAdmission>>,
@@ -67,6 +71,7 @@ impl<'a> AccountMoves<'a> {
             clock,
             media,
             deadlines: Default::default(),
+            model_routing_wait_logged: std::sync::Once::new(),
             prepared: Default::default(),
             adopted: Default::default(),
             recheck_sign_in: true,
@@ -116,6 +121,20 @@ impl<'a> AccountMoves<'a> {
         let Some(routing) = self.executor.routing.as_ref() else {
             return Err(Answer::Ignored);
         };
+        if self.req.route_decision_id.is_some()
+            && (wall.run_id != self.req.run_id.0
+                || !wall
+                    .selection
+                    .account_decision
+                    .as_ref()
+                    .is_some_and(|grant| {
+                        grant.admission_id.as_deref().is_some_and(|admission| {
+                            broca_records::admission_id::is_of_run(admission, wall.run_id)
+                        })
+                    }))
+        {
+            return Err(Answer::Ignored);
+        }
         let request = match paid {
             Some(question) => {
                 broca_module_serve::account_routing::paid_continue_request(wall, question.hold_seq)
@@ -205,6 +224,17 @@ impl<'a> AccountMoves<'a> {
         // Routing's answer travels on the run's error, which only the caller reads; the log
         // keeps it beside the run for an operator.
         match answer {
+            // A continuation offer is the reply to this admission and predecessor on this
+            // RPC. The replacement needs its own serving decision, not a replay of the wall's.
+            ContinueAnswer::Offer(offer)
+                if self.req.route_decision_id.is_some()
+                    && (offer.decision_id.trim().is_empty()
+                        || offer.decision_id == wall.predecessor
+                        || self.req.route_decision_id.as_deref()
+                            == Some(offer.decision_id.as_str())) =>
+            {
+                Err(Answer::Stay(None))
+            }
             ContinueAnswer::Offer(offer) => Ok(offer),
             ContinueAnswer::Hold(hold) => {
                 let ask_again = saved_reset::hold_asks_again_at(&hold);
@@ -262,7 +292,7 @@ impl<'a> AccountMoves<'a> {
                 );
                 Err(saved_reset::refusal(
                     refusal,
-                    self.spend_budget,
+                    self.spend_budget.as_deref(),
                     refuse_at_limit,
                 ))
             }
@@ -298,9 +328,10 @@ impl<'a> AccountMoves<'a> {
         wall: &broca_session_loop::account_move::Wall<'_>,
         offer: &cortexkit_role_routing::account_continue::ContinueOffer,
         decision: &broca_core::AccountDecision,
+        keeps_model: bool,
     ) -> Result<broca_records::record::RunConfig, String> {
         let mut config = wall.run_config.clone();
-        if wall.routed_limits {
+        if wall.routed_limits && !keeps_model {
             routed_limits::bound_moved(&mut config, offer.limits.as_deref())?;
         }
         config.auth_selection = Some(broca_core::AuthSelection {
@@ -346,7 +377,7 @@ impl<'a> AccountMoves<'a> {
         wall: &broca_session_loop::account_move::Wall<'_>,
         paid: Option<Question>,
     ) -> broca_session_loop::account_move::Answer<Box<dyn broca_core::provider::Provider>> {
-        use broca_session_loop::account_move::{Answer, Move};
+        use broca_session_loop::account_move::Answer;
         if let Some(error) = self.payer.fence().and_then(|fence| fence.check().err()) {
             return Answer::End(Box::new(error.provider_error()));
         }
@@ -354,6 +385,17 @@ impl<'a> AccountMoves<'a> {
             Ok(offer) => offer,
             Err(answer) => return answer,
         };
+        self.prepare_chosen(wall, paid.is_some(), offer, None).await
+    }
+
+    async fn prepare_chosen(
+        &self,
+        wall: &broca_session_loop::account_move::Wall<'_>,
+        paid: bool,
+        offer: cortexkit_role_routing::account_continue::ContinueOffer,
+        replacement_admission: Option<&str>,
+    ) -> broca_session_loop::account_move::Answer<Box<dyn broca_core::provider::Provider>> {
+        use broca_session_loop::account_move::{Answer, Move};
         let refuse = |reason: &str| {
             tracing::warn!(
                 target: "accounts",
@@ -381,9 +423,10 @@ impl<'a> AccountMoves<'a> {
         else {
             return refuse("the run's credential names no auth method");
         };
-        if paid.is_some()
+        if paid
             && (!self
                 .spend_budget
+                .as_deref()
                 .is_some_and(|budget| budget.writes_spend_checks())
                 || method != AuthMethod::ApiKey
                 || offer.credential_id == wall.credential_id)
@@ -404,7 +447,7 @@ impl<'a> AccountMoves<'a> {
             return refuse("the offered credential's vault metadata is unavailable");
         };
         let provider = wall.run_config.model.provider_module_id.as_str();
-        if paid.is_some() {
+        if paid {
             let catalog = broca_catalog::catalog().ok().filter(|list| {
                 wall.run_config.trust_id.is_none()
                     || wall.run_config.trust_id.as_deref() == list.trust_id()
@@ -424,7 +467,7 @@ impl<'a> AccountMoves<'a> {
                 );
             }
         }
-        if paid.is_none()
+        if !paid
             && !listing.credentials.iter().any(|row| {
                 row.id == offer.credential_id
                     && row.auth_method.as_deref() == Some(method.as_token())
@@ -437,17 +480,21 @@ impl<'a> AccountMoves<'a> {
         }
         let decision = broca_module_serve::account_routing::routed_decision(
             &broca_core::AccountDecision {
-                decision_id: Some(offer.decision_id.clone()),
+                decision_id: (!offer.decision_id.is_empty()).then(|| offer.decision_id.clone()),
+                admission_id: replacement_admission
+                    .map(str::to_owned)
+                    .or_else(|| previous.admission_id.clone()),
                 paid_credits: offer.paid_credits.then_some(broca_records::PaidCredits),
                 ..previous.clone()
             },
             &offer.account,
             &offer.credential_id,
         );
-        let config = match self.moved_config(wall, &offer, &decision) {
-            Ok(config) => config,
-            Err(error) => return refuse(&error),
-        };
+        let config =
+            match self.moved_config(wall, &offer, &decision, replacement_admission.is_some()) {
+                Ok(config) => config,
+                Err(error) => return refuse(&error),
+            };
         let context_limit = config
             .context_limit
             .filter(|limit| Some(*limit) != wall.run_config.context_limit);
@@ -456,6 +503,7 @@ impl<'a> AccountMoves<'a> {
             credential_id: offer.credential_id.clone(),
             method,
             decision,
+            admission_valid_until_ms: None,
             // The listing digest of the run's first choice isn't kept; routing names the
             // offer by its decision instead.
             view_digest: String::new(),
@@ -533,8 +581,11 @@ impl<'a> AccountMoves<'a> {
                 if !admitted.fresh_episode
                     && admitted.resolution.pause.is_none()
                     && admitted.routing_decision_error.is_none()
-                    && wall
-                        .matched_account(&selection, &offer.account)
+                    && replacement_admission
+                        .map_or_else(
+                            || wall.matched_account(&selection, &offer.account),
+                            |id| wall.matched_replacement_account(&selection, &offer.account, id),
+                        )
                         .is_some_and(|account| {
                             routed_account_matches(method, account, &offer.account)
                         }) =>
@@ -580,6 +631,64 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
 {
     fn payer_fence(&self) -> Option<&broca_session_loop::payer_fence::PayerFence> {
         self.payer.fence()
+    }
+
+    async fn routes_other_keys(&self, selection: &broca_core::AuthSelection) -> bool {
+        self.key_search_capability(selection)
+    }
+
+    fn is_metered_key(&self, selection: &broca_core::AuthSelection) -> bool {
+        self.metered_key(selection)
+    }
+
+    async fn other_key_question(
+        &self,
+        wall: &broca_session_loop::account_move::Wall<'_>,
+        round: &broca_session_loop::key_search::Round<'_>,
+        limited: &[broca_session_store::record::KeySearchLimit],
+    ) -> Result<broca_session_store::record::RoutingAdmission, broca_session_loop::run::LoopError>
+    {
+        self.key_search_question(wall, round, limited).await
+    }
+
+    async fn ask_other_key(
+        &self,
+        wall: &broca_session_loop::account_move::Wall<'_>,
+        question: &broca_session_store::record::RoutingAdmission,
+    ) -> broca_session_loop::account_move::KeyRoute {
+        self.key_search_admission(wall, question).await
+    }
+
+    async fn prepare_other_key(
+        &self,
+        wall: &broca_session_loop::account_move::Wall<'_>,
+        grant: &broca_session_store::record::KeySearchGrant,
+    ) -> broca_session_loop::account_move::Answer<Box<dyn broca_core::provider::Provider>> {
+        self.key_search_prepare(wall, grant).await
+    }
+
+    async fn give_back_other_key(&self, admission: &str) -> bool {
+        self.key_search_release(admission).await
+    }
+
+    async fn report_other_key_started(&self, admission: &str, run_id: &str) -> bool {
+        self.key_search_started(admission, run_id).await
+    }
+
+    async fn end_replaced_key(&self, replaced: &broca_session_store::record::AuthReplaced) -> bool {
+        self.key_search_finished(replaced).await
+    }
+
+    fn model_changes(
+        &self,
+    ) -> Option<
+        &dyn broca_session_loop::model_change::Service<Box<dyn broca_core::provider::Provider>>,
+    > {
+        (self.executor.routing.is_some() && self.executor.vault.is_some()).then_some(self as _)
+    }
+
+    fn model_budget(&self) -> Option<Arc<broca_session_loop::spend_limit::RunBudget>> {
+        self.spend_budget.clone()
     }
 
     fn paid_key_enabled(&self) -> bool {
@@ -659,7 +768,11 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
         self.clock
     }
     fn spend_budget(&self) -> Option<&broca_session_loop::spend_limit::RunBudget> {
-        self.spend_budget
+        self.spend_budget.as_deref()
+    }
+
+    fn return_budget(&self) -> Option<Arc<broca_session_loop::spend_limit::RunBudget>> {
+        self.spend_budget.clone()
     }
     fn before_attempt(
         &self,

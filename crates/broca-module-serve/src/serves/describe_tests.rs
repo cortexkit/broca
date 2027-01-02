@@ -1,7 +1,10 @@
 use super::with_account_service_tiers;
 use broca_module::chat_parts::PartFolder;
 use broca_module::sealed_history::offer::HistoryStores;
-use cortexkit_role_llm_runner::capabilities::{CARD_WITHDRAWAL, ON_SPEND_LIMIT, SELECTED_TURN};
+use cortexkit_role_llm_runner::capabilities::{
+    BILLING_OWNER, CARD_WITHDRAWAL, DECISION_ACCOUNTS_ONLY, FOLLOWS_FOLDER, LIVE_EVENTS,
+    ON_SPEND_LIMIT, SELECTED_TURN,
+};
 
 fn stores() -> HistoryStores {
     HistoryStores::reading(&[PartFolder {
@@ -19,11 +22,23 @@ fn served_role_description_pins_the_complete_writer_reply() {
         true,
     ));
     reply.role = stores().declare(reply.role);
-    // The service adds these three itself, in this order.
-    reply
+    // The service adds these capabilities in this order.
+    reply.role.capabilities.extend(
+        [
+            DECISION_ACCOUNTS_ONLY,
+            CARD_WITHDRAWAL,
+            BILLING_OWNER,
+            ON_SPEND_LIMIT,
+            SELECTED_TURN,
+            FOLLOWS_FOLDER,
+        ]
+        .map(Into::into),
+    );
+    assert!(reply
         .role
         .capabilities
-        .extend([CARD_WITHDRAWAL, ON_SPEND_LIMIT, SELECTED_TURN].map(Into::into));
+        .windows(2)
+        .any(|groups| { groups == [LIVE_EVENTS, broca_wire::SUBSCRIBE_LANES_GROUP] }));
     let bytes = serde_json::to_string(&reply).unwrap();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden/served_role_describe.json");
@@ -51,6 +66,10 @@ fn the_offer_to_move_chats_adds_only_its_two_groups() {
     let mut offered: Value =
         serde_json::from_str(include_str!("../../tests/golden/served_role_describe.json")).unwrap();
     check_describe(&offered).unwrap_or_else(|problems| panic!("{problems:?}"));
+    let groups = offered["capabilities"].as_array().unwrap();
+    for group in [LIVE_EVENTS, broca_wire::SUBSCRIBE_LANES_GROUP] {
+        assert!(groups.contains(&json!(group)));
+    }
 
     let members = offered.as_object_mut().unwrap();
     assert_eq!(
@@ -82,7 +101,14 @@ fn the_offer_to_move_chats_adds_only_its_two_groups() {
     };
     take(
         "/capabilities",
-        &[CARD_WITHDRAWAL, ON_SPEND_LIMIT, SELECTED_TURN],
+        &[
+            DECISION_ACCOUNTS_ONLY,
+            CARD_WITHDRAWAL,
+            BILLING_OWNER,
+            ON_SPEND_LIMIT,
+            SELECTED_TURN,
+            FOLLOWS_FOLDER,
+        ],
     );
     take("/capabilities", &[HARNESS_MOVE, SEALED_HISTORY]);
     let methods = [HARNESS_MOVE, SEALED_HISTORY].map(|group| group_ops(group).unwrap());

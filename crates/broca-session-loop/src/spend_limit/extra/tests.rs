@@ -240,6 +240,7 @@ async fn extra_spending_only_returns_each_unused_late_hold_once() {
         accepted: receiver,
         returned: Arc::default(),
         went_ahead: Arc::default(),
+        waiting: None,
     };
     drop(accepted);
     let returning = |issuer: &str, hold: &str| late.clone().returning(issuer.into(), hold.into());
@@ -248,6 +249,32 @@ async fn extra_spending_only_returns_each_unused_late_hold_once() {
     assert_eq!(returning("owner", "unused").await, unused);
     assert_eq!(returning("owner", "unused").await, None);
     assert_eq!(returning("another-owner", "used").await, unused);
+}
+
+#[tokio::test]
+async fn waiting_repeat_late_reply_is_recoverable_until_stop_then_only_unknown_holds_return() {
+    let stop = CancellationToken::new();
+    let handled = Arc::default();
+    let late = LateCallHolds::for_repeat(
+        Some(("tracker".into(), "known".into())),
+        stop.clone(),
+        ModelDispatch::NothingSent,
+        Arc::clone(&handled),
+    );
+    let returning = |hold: &str| late.clone().returning("tracker".into(), hold.into());
+    assert_eq!(returning("could-replay").await, None);
+    handled
+        .lock()
+        .unwrap()
+        .insert(("tracker".into(), "accepted-after-timeout".into()));
+    stop.cancel();
+    assert_eq!(returning("known").await, None);
+    assert_eq!(returning("accepted-after-timeout").await, None);
+    assert_eq!(
+        returning("could-replay").await,
+        Some(ModelDispatch::NothingSent)
+    );
+    assert_eq!(returning("could-replay").await, None);
 }
 
 /// A hold that arrives after its question timed out is unused only when the call then ended

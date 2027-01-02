@@ -62,6 +62,9 @@ fn allowed_opens(path: &str) -> &'static [&'static str] {
         "broca-module/src/store_head/folder_observation/retirement_tests.rs" => {
             &["Connection::open(db).unwrap()"]
         }
+        "broca-module/src/store_open.rs" => &[
+            "Connection::open_with_flags(self.run_index_path(),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,)",
+        ],
         "broca-module/src/store_import/tests.rs" => &["Connection::open(&host).unwrap()"],
         "broca-module/src/store_actor/differential/keep_warm/resumed/idle/credits.rs" => {
             &["rusqlite::Connection::open(&path)"]

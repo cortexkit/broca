@@ -1,6 +1,6 @@
 use super::{
-    encode, lookup, wire, Phase, Question, RunMember, SpendCheckOwner, SpendCheckStamp,
-    StepSpendQuestionInput,
+    encode, lookup, step_question_params as wire, Phase, Question, RunMember, SpendCheckOwner,
+    SpendCheckStamp, StepSpendQuestionInput,
 };
 use broca_protocol::spend_budget::{validate_verdict_request, CardPolicy};
 use serde_json::json;

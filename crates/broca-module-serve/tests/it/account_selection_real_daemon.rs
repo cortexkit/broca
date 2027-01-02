@@ -3279,7 +3279,7 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
         "the admission waited {:?}",
         started.elapsed()
     );
-    assert_eq!(error["code"], "routing_unavailable", "{error}");
+    assert_eq!(error["code"], "account_selection_refused", "{error}");
     assert_eq!(error["detail"]["class"], "transient", "{error}");
     let reason = error["detail"]["reason"].as_str().unwrap_or_default();
     assert!(
@@ -3298,7 +3298,7 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
 }
 
 /// Each way routing can fail to give a usable decision refuses the send as
-/// `routing_unavailable`, class transient, with nothing written: the reply is compared byte
+/// `account_selection_refused`, class transient, with nothing written: the reply is compared byte
 /// for byte with broca-wire's reference file for that reason, so the reference is what the
 /// real serve path sends. broca never falls back to an account of its own choosing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

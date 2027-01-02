@@ -1,9 +1,9 @@
 use super::{
     billing_budget, billing_observe,
     billing_scopes::{ScopeReader, LATE_PARENT_MODULE, PARENT_MODULE},
-    json, publish_scope_round, scope_fixture_records, Arc, BrocaRoute, BrocaSubject, HarnessError,
-    HashMap, Live, Mutex, Path, RouteStamp, Shared, Value, OWNER_MODULE, SENDER_MODULE,
-    STRANGER_MODULE, TOOL_MODULE,
+    json, publish_scope_round, scope_fixture_records_in, Arc, BrocaRoute, BrocaSubject,
+    HarnessError, HashMap, Live, Mutex, Path, PathBuf, RouteStamp, Shared, Value, OWNER_MODULE,
+    SENDER_MODULE, STRANGER_MODULE, TOOL_MODULE,
 };
 use cortexkit_role_llm_runner::BillingOwner;
 use cortexkit_role_llm_runner_conformance::{BillingOwnerActivity, BillingScope};
@@ -43,6 +43,7 @@ pub(super) struct Fixture {
 
 struct ScopeFixture {
     current: BillingScope,
+    workdir: PathBuf,
     child_round: u64,
     parent_round: u64,
     parents: Vec<Value>,
@@ -117,8 +118,12 @@ impl Fixture {
         };
         let mut state = self.state.lock().await;
         state.reader = Some(reader);
-        state.child_round = u64::from(replacement.is_none());
-        state.parent_round = 0;
+        if replacement.is_none() {
+            // A new rig has sent its base child table at generation one. An in-place
+            // replacement keeps both owners' next generations monotonic instead.
+            state.child_round = 1;
+            state.parent_round = 0;
+        }
         state.parents.clear();
         let current = replacement.unwrap_or_else(|| state.current.clone());
         state.publish(root, &self.session, current).await?;
@@ -143,7 +148,9 @@ impl ScopeFixture {
         session: &str,
         scope: BillingScope,
     ) -> Result<(), HarnessError> {
-        let mut child_scopes = scope_fixture_records();
+        // Republish the same base head folders as the initial sync. The daemon fixes each
+        // workdir for its scope epoch, even if a different scope is the one changing.
+        let mut child_scopes = scope_fixture_records_in(&self.workdir);
         match &scope {
             BillingScope::Live { epoch, owner } => {
                 let mut child = Self::child(session, *epoch);
@@ -151,6 +158,7 @@ impl ScopeFixture {
                     let parent_ref = format!("billing-head-{epoch}");
                     let mut record = json!({
                         "ref": parent_ref, "scope_epoch": epoch, "kind": "head",
+                        "workdir": self.workdir,
                         "child_owners": [principal(OWNER_MODULE)],
                     });
                     apply_attribution(
@@ -358,6 +366,7 @@ pub(super) async fn await_recovery_before_scoped_open(
         describe_calls: Default::default(),
         logs_dir: live.logs_dir.clone(),
         _private_live: None,
+        folder_route: None,
     };
     broca_test_support::wait_until("the restarted billing run has ended", || async {
         match observing.request("session.head", json!({})).await {
@@ -381,6 +390,61 @@ pub(super) async fn await_recovery_before_scoped_open(
         })
 }
 
+pub(super) fn returned_owner_open(session: &str, epoch: u64) -> bool {
+    session.starts_with("cf-billing_owner_returned-") && epoch == 3
+}
+
+pub(super) async fn open_returned_owner(
+    connection: &super::SubcConnection,
+    identity: &broca_protocol::BindIdentity,
+    selector: subc_protocol::scope::ScopeSelector,
+    root: &Path,
+    retry: broca_subc::RouteOpenRetry,
+) -> Result<super::RouteHandle, HarnessError> {
+    let deadline = super::Instant::now() + retry.budget;
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let result = connection
+            .route_open_management_scoped_within(
+                "broca",
+                identity,
+                selector.clone(),
+                broca_subc::RouteOpenRetry {
+                    budget: deadline.saturating_duration_since(super::Instant::now()),
+                    max_interval: retry.max_interval,
+                },
+            )
+            .await;
+        if matches!(&result, Err(error) if error.code() == Some("transient") && error.to_string().contains("session payer could not be confirmed"))
+            && super::Instant::now() + retry.max_interval < deadline
+        {
+            if attempts == 1 {
+                println!("returning payer owner route: payer confirmation was transient on the first attempt; bind evidence: {:?}", recent_owner_binds(root));
+            }
+            super::sleep(retry.max_interval).await;
+            continue;
+        }
+        println!("returning payer owner route: {attempts} attempt(s); latest bind evidence (newest first): {:?}", recent_owner_binds(root));
+        return result.map_err(|error| {
+            HarnessError::new(format!(
+                "opening the returning owner's scope after {attempts} attempt(s): {error}"
+            ))
+        });
+    }
+}
+
+fn recent_owner_binds(root: &Path) -> Vec<Value> {
+    std::fs::read_to_string(root.join(billing_observe::FILE))
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["kind"] == "owner_bind")
+        .take(8)
+        .collect()
+}
+
 pub(super) fn parent_case(session: &str) -> bool {
     session.starts_with("cf-billing_owner_parent_")
 }
@@ -396,6 +460,7 @@ pub(super) fn app_route(route: &BrocaRoute) -> Option<BrocaRoute> {
         describe_calls: Default::default(),
         logs_dir: route.logs_dir.clone(),
         _private_live: route._private_live.clone(),
+        folder_route: None,
     })
 }
 
@@ -406,6 +471,7 @@ impl BrocaSubject {
         scope: BillingScope,
     ) -> Result<bool, HarnessError> {
         if self.shared.service_billing_scope.get() != Some(&true)
+            || super::billing_report::lacks_physical_evidence(session)
             || (super::billing_report::needs_upgrade(session)
                 && !super::billing_report::upgrade_configured())
         {
@@ -426,6 +492,7 @@ impl BrocaSubject {
                     linked_from_open: matches!(&scope, BillingScope::Live { owner, .. } if owner.billed_to_parent),
                     state: tokio::sync::Mutex::new(ScopeFixture {
                         current: scope,
+                        workdir: self.project_root.clone(),
                         child_round: 0,
                         parent_round: 0,
                         parents: Vec::new(),

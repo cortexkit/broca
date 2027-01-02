@@ -242,6 +242,7 @@ fn pause(question: SpendLimitQuestion) -> Record {
             question,
             request_id: REQUEST.into(),
         })),
+        unsettled: None,
         routing_admission: None,
     })
 }

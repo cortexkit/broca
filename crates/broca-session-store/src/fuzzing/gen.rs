@@ -1067,6 +1067,7 @@ mod records {
                 error: gen(g),
                 account_limit: gen(g),
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             }
         }

@@ -52,25 +52,39 @@ impl LineageRegistry {
         )
     }
 
-    /// Ask the ordinary opener to recover a closed session, without a creation permit.
+    /// Give an inconclusive closed bind to the ordinary opener, without a creation permit.
     #[doc(hidden)]
     pub async fn reopen_for_owner_payer(
         &self,
         checked: ClosedBindAuthorization,
     ) -> Result<OwnerPayerTarget, OpenError> {
         let target = checked.target();
+        let retention_open = checked.needs_retention_open();
         if checked.refusal().is_some()
-            || checked.read()
-                != ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::RepairDependent)
+            || (!retention_open
+                && checked.read()
+                    != ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::RepairDependent))
             || !target.belongs_to(self)
         {
             return Err(OpenError::UnknownSession);
         }
         let key = target.key();
+        // A retention fallback is a read: don't delete history to resolve whether it expired.
         let handle = self
-            .actor_for_inner(key, None, None, false, None, OpenedFor::Payer(target))
+            .actor_for_inner(
+                key,
+                None,
+                None,
+                retention_open,
+                None,
+                OpenedFor::Payer(target),
+            )
             .await?;
         let session_id = handle.session_id.ok_or(OpenError::UnknownSession)?;
+        if retention_open && checked.stored().map(|stored| stored.session_id()) != Some(session_id)
+        {
+            return Err(OpenError::UnknownSession);
+        }
         let target = OwnerPayerTarget {
             key: key.clone(),
             handle,

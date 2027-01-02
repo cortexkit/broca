@@ -160,12 +160,26 @@ async fn mixed_chat(cipher: Cipher) {
         .subscribe_ordered(&store.key, SubscribeFrom::Live, false, out)
         .await
         .unwrap();
+    // Live words aren't kept for a subscriber whose display starts after their step has ended.
+    // Its first display event says that it has started.
+    loop {
+        let event = broca_test_support::wait_for("the display's start", delivered.recv(), || {
+            "nothing came".into()
+        });
+        if matches!(event.await.unwrap(), Delivery::Display(_)) {
+            break;
+        }
+    }
     let second = later_run(&store, "r2", "second").await;
     let mut live = String::new();
+    let mut seen = Vec::new();
     while !live.ends_with("there") {
-        let event = broca_test_support::wait_for("live reply", delivered.recv(), || live.clone())
-            .await
-            .unwrap();
+        let event = broca_test_support::wait_for("live reply", delivered.recv(), || {
+            format!("{live:?} out of {seen:#?}")
+        })
+        .await
+        .unwrap();
+        seen.push(format!("{event:?}"));
         if let Delivery::Display(event) = event {
             if let broca_protocol::DisplayEvent::TextDelta {
                 delta,

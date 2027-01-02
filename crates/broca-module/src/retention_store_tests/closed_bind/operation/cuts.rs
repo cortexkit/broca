@@ -167,8 +167,10 @@ async fn closed_bind_operation_does_not_open_writer_for_a_chat_due_during_tail_p
     assert_eq!(rig.service.clock.now_ms(), DEADLINE_MS);
     assert_eq!(
         result.err(),
-        Some(OwnerPayerReply::Refused),
-        "the accepted bind must not open a due chat to lock its payer"
+        Some(OwnerPayerReply::Expired {
+            expired_at_ms: DEADLINE_MS,
+        }),
+        "a chat that became due during the proof must report expiry"
     );
     let probes = rig.runtime.closed_payer_test.take_probes();
     assert!(probes.contains(&Probe::TailView));

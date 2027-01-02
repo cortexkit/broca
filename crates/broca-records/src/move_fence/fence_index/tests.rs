@@ -69,6 +69,45 @@ fn forgetting_a_cut_excludes_a_peer_rebuild_until_the_unlink_is_synced() {
     assert_eq!(peer.get(), Some(false));
 }
 
+/// The record of a chat that arrived goes only once no other import of that chat waits. An import
+/// whose chats can't be read might be one.
+#[test]
+fn forgetting_an_activated_cut_stops_at_an_import_that_cannot_be_read() {
+    let state_root = broca_test_support::scratch_root().join("fence-forget-unreadable");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let cuts = state_root.join("agent-data/cuts");
+    let arrived = "0123456789abcdef0123456789abcdef";
+    let cut = cuts.join("arrived.json");
+    let refs = serde_json::json!([{"ref_kind": "broca-session", "ref": arrived}]);
+    atomic_json(
+        &state_root,
+        &cut,
+        &serde_json::json!({"step": "activated", "refs": refs}),
+    )
+    .unwrap();
+    let import = cuts.join("import.json");
+    for unreadable in [
+        serde_json::json!({"step": "imported"}),
+        serde_json::json!({"step": "frozen", "intent": {"op": "import", "request": {"refs": [{"ref": arrived}]}}}),
+    ] {
+        atomic_json(&state_root, &import, &unreadable).unwrap();
+        remove_finished_cut(&state_root, &cut, &[arrived]).unwrap_err();
+        assert!(cut.exists());
+    }
+
+    let other = serde_json::json!([
+        {"ref_kind": "broca-session", "ref": "fedcba9876543210fedcba9876543210"}
+    ]);
+    atomic_json(
+        &state_root,
+        &import,
+        &serde_json::json!({"step": "imported", "refs": other}),
+    )
+    .unwrap();
+    assert!(remove_finished_cut(&state_root, &cut, &[arrived]).unwrap());
+    assert!(!cut.exists());
+}
+
 #[test]
 fn boot_fence_rebuild_skips_a_vanished_directory_entry() {
     for directory in ["agent-data/write-fences", "agent-data/cuts"] {

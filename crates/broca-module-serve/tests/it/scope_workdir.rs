@@ -3,6 +3,7 @@
 //! address the bind triple derives.
 
 use crate::delivery_rig;
+use broca_fetch_plan::{FolderObservation, FolderStamp};
 use broca_session_store::record::Record;
 
 use delivery_rig::*;
@@ -243,8 +244,18 @@ fn facts_of(rig: &Rig, run_id: &str) -> Vec<Value> {
 #[tokio::test]
 async fn existing_sessions_keep_their_key_and_new_scoped_sessions_use_workdir() {
     let _alone = ONE_AT_A_TIME.lock().await;
-    let mut rig = Rig::start_with_scopes("scope-workdir").await;
+    let mut rig = Rig::start_following_folders("scope-workdir", true).await;
     let root: PathBuf = rig.session.project_root.clone();
+    // The address stays independent of the live folder, even when an existing unscoped chat
+    // adopts a scope. That chat has unknown folder history, so the owner must supply a directory.
+    let owner_folder = root.clone();
+    rig.registry()
+        .set_plan_admitter(std::sync::Arc::new(FolderOfScope {
+            folder: move |scope: &broca_protocol::SessionScope| {
+                live_folder(scope.scope_epoch, Some(owner_folder.clone()))
+            },
+            asked: Default::default(),
+        }));
     let elsewhere = rig.dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
 
@@ -543,13 +554,16 @@ async fn inventory_wait_refusals_keep_the_precise_transient_code_and_reason() {
 }
 
 /// Admits a plan without items, and answers for the folder of a session's recorded scope.
-struct FolderOfScope {
-    folder: std::sync::Mutex<broca_fetch_plan::ScopeFolder>,
+struct FolderOfScope<F> {
+    folder: F,
     asked: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
-impl broca_fetch_plan::PlanAdmitter for FolderOfScope {
+impl<F> broca_fetch_plan::PlanAdmitter for FolderOfScope<F>
+where
+    F: Fn(&broca_protocol::SessionScope) -> FolderObservation + Send + Sync,
+{
     async fn admit(
         &self,
         plan: &broca_fetch_plan::Plan,
@@ -574,13 +588,18 @@ impl broca_fetch_plan::PlanAdmitter for FolderOfScope {
         })
     }
 
-    async fn scope_folder(
-        &self,
-        scope: &broca_protocol::SessionScope,
-    ) -> broca_fetch_plan::ScopeFolder {
+    async fn observe_folder(&self, scope: &broca_protocol::SessionScope) -> FolderObservation {
         self.asked.lock().unwrap().push(scope.scope_ref.clone());
-        self.folder.lock().unwrap().clone()
+        (self.folder)(scope)
     }
+}
+
+fn live_folder(epoch: u64, workdir: Option<PathBuf>) -> FolderObservation {
+    FolderObservation::Live(FolderStamp {
+        epoch,
+        head: true,
+        workdir,
+    })
 }
 
 /// A chat came from another computer, and the person writes in the app: that message arrives over
@@ -588,13 +607,19 @@ impl broca_fetch_plan::PlanAdmitter for FolderOfScope {
 /// chat recorded.
 #[tokio::test]
 async fn an_apps_message_to_a_moved_chat_goes_by_the_folder_of_the_chats_scope() {
+    use broca_module::serve::ServeHandler;
+
     let _alone = ONE_AT_A_TIME.lock().await;
-    use broca_fetch_plan::ScopeFolder;
-    let mut rig = Rig::start("moved-app-message").await;
+    let mut rig = Rig::start_following_folders("moved-app-message", false).await;
     let here = rig.dir.join("app-here");
     std::fs::create_dir_all(&here).unwrap();
+    let live = live_folder;
+    let observation = std::sync::Arc::new(std::sync::Mutex::new(live(1, Some(here.clone()))));
+    let observation_for_owner = observation.clone();
     let admitter = std::sync::Arc::new(FolderOfScope {
-        folder: std::sync::Mutex::new(ScopeFolder::None),
+        folder: move |_: &broca_protocol::SessionScope| {
+            observation_for_owner.lock().unwrap().clone()
+        },
         asked: Default::default(),
     });
     rig.registry().set_plan_admitter(admitter.clone());
@@ -625,8 +650,10 @@ async fn an_apps_message_to_a_moved_chat_goes_by_the_folder_of_the_chats_scope()
         )
         .await;
     assert_eq!(result(&first)["state"], "active");
+    let mut runs = vec![result(&first)["run_id"].as_str().unwrap().to_owned()];
     settle(&mut rig, 14).await;
-    assert_eq!(*admitter.asked.lock().unwrap(), Vec::<String>::new());
+    // The first plan and the turn start each ask the session owner for the current workdir.
+    assert_eq!(*admitter.asked.lock().unwrap(), ["head-moved"; 2]);
 
     let app = ModuleControlRequest::RouteBind {
         route_channel: 15,
@@ -646,44 +673,71 @@ async fn an_apps_message_to_a_moved_chat_goes_by_the_folder_of_the_chats_scope()
     };
     let bound = rig.request(0, serde_json::to_value(app).unwrap()).await;
     assert_eq!(bound.header.ty, FrameType::Response);
-    let gone = rig.dir.join("not-made-here-yet");
-    for (at, (folder, refused)) in [
-        (ScopeFolder::None, Some(theirs.project_root.clone())),
-        (ScopeFolder::At(gone.clone()), Some(gone)),
-        (ScopeFolder::At(here), None),
-        (ScopeFolder::Unknown, None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        *admitter.folder.lock().unwrap() = folder;
-        let message = json!({"method": "session.send", "params": {
-            "prompt": "from the person", "send_id": format!("the-persons-{at}"),
+    let app_send = |id| {
+        json!({"method": "session.send", "params": {
+            "prompt": "from the person", "send_id": id,
             "model": {"provider": "fake", "model": "fake"},
-        }});
-        match refused {
-            Some(named) => {
-                let reply = rig.request(15, message).await;
-                assert_eq!(reply.header.ty, FrameType::Error, "case {at}");
-                let refusal: Value = serde_json::from_slice(&reply.body).unwrap();
-                assert_eq!(refusal["code"], "invalid_project_root");
-                assert_eq!(
-                    refusal["message"],
-                    format!("project root does not exist: {}", named.display())
-                );
-            }
-            None => {
-                rig.script.push(&[Step::Text("done")]);
-                let reply = rig.request(15, message).await;
-                assert_eq!(result(&reply)["state"], "active", "case {at}");
-                settle(&mut rig, 14).await;
-            }
-        }
-        assert_eq!(
-            *admitter.asked.lock().unwrap(),
-            vec!["head-moved"; at + 1],
-            "asked once for each message"
-        );
+        }})
+    };
+
+    // A named app sender uses ordered delivery, even when it could start immediately.
+    *observation.lock().unwrap() = live(2, None);
+    let queued = rig.request(15, app_send("during-hold")).await;
+    let queued = result(&queued);
+    assert_eq!(queued["state"], "pending", "{queued}");
+    let submission = queued["submission_id"].as_str().unwrap();
+    let run = broca_protocol::RunId(submission.strip_prefix("sub-").unwrap().into());
+
+    let gone = rig.dir.join("not-made-here-yet");
+    *observation.lock().unwrap() = live(3, Some(gone.clone()));
+    let registry = rig.registry();
+    let error =
+        broca_test_support::wait_until("the queued folder refusal is permanent", || async {
+            let status = registry.run_status(&theirs, run.clone()).await;
+            let status = serde_json::to_value(status.map_err(|error| error.to_string())?).unwrap();
+            status
+                .get("error")
+                .filter(|error| error.is_object())
+                .cloned()
+                .ok_or_else(|| format!("the queued run has not ended: {status}"))
+        })
+        .await;
+    assert_eq!(error["provider_code"], "invalid_params", "{error}");
+    assert_eq!(
+        error["detail"],
+        json!({"field": "scope", "problem": "workdir_missing", "path": gone})
+    );
+    let receipt = rig
+        .request(
+            15,
+            json!({"method": "session.send_status", "params": {"send_id": "during-hold"}}),
+        )
+        .await;
+    assert_eq!(result(&receipt)["state"], "not_delivered");
+    assert_eq!(result(&receipt)["reason"], "start_refused");
+
+    for (id, folder) in [
+        ("after-move", live(4, Some(here.clone()))),
+        (
+            "during-outage",
+            FolderObservation::Unavailable { ended_epoch: None },
+        ),
+    ] {
+        *observation.lock().unwrap() = folder;
+        rig.script.push(&[Step::Text("done")]);
+        let reply = rig.request(15, app_send(id)).await;
+        assert_eq!(result(&reply)["state"], "active", "{id}");
+        runs.push(result(&reply)["run_id"].as_str().unwrap().to_owned());
+        settle(&mut rig, 14).await;
     }
+    {
+        let asked = admitter.asked.lock().unwrap();
+        assert!(
+            asked.len() >= 6,
+            "every start must ask the owner: {asked:?}"
+        );
+        assert!(asked.iter().all(|scope| scope == "head-moved"), "{asked:?}");
+    }
+    assert_keyed_by_bind(&rig, &theirs, &runs, Some(&here)).await;
     rig.finish().await;
 }

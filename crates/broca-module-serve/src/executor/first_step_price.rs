@@ -24,9 +24,23 @@ impl<'a> History<'a> {
         control: &'a RunControl,
         last_accepted: Option<&'a RunConfig>,
     ) -> Self {
+        Self::of(
+            writer.conversation(),
+            writer.operations(),
+            control,
+            last_accepted,
+        )
+    }
+
+    pub(super) fn of(
+        conversation: &'a Conversation,
+        operations: &'a Operations,
+        control: &'a RunControl,
+        last_accepted: Option<&'a RunConfig>,
+    ) -> Self {
         Self {
-            conversation: writer.conversation(),
-            operations: writer.operations(),
+            conversation,
+            operations,
             control,
             last_accepted,
         }

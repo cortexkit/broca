@@ -73,6 +73,7 @@ async fn spending_actor_quarantined_finished_run_cannot_warm() {
                 question: SpendLimitQuestion::BudgetOwner,
                 request_id: "warm-test-question".into(),
             })),
+            unsettled: None,
             routing_admission: None,
         };
         let mut appends = crate::store_media::RunAppends {

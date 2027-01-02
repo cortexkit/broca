@@ -15,11 +15,12 @@ pub(super) const TOOL: &str = "spend_wait_trial_tool";
 pub(super) enum Reply {
     Text,
     Tool,
+    LargeTool,
 }
 
 #[derive(Default)]
 struct Book {
-    requests: Vec<String>,
+    requests: Vec<Option<String>>,
     replies: std::collections::VecDeque<Reply>,
     billed: u64,
 }
@@ -52,6 +53,10 @@ impl Model {
         self.book.lock().unwrap().requests.len()
     }
 
+    pub(super) fn credentials(&self) -> Vec<Option<String>> {
+        self.book.lock().unwrap().requests.clone()
+    }
+
     pub(super) fn billed_nanos(&self) -> u64 {
         self.book.lock().unwrap().billed
     }
@@ -70,7 +75,7 @@ async fn answer(socket: TcpStream, book: &Mutex<Book>) -> io::Result<()> {
         return Ok(());
     }
     let mut length = 0;
-    let mut api_key = false;
+    let mut credential = None;
     loop {
         let mut line = String::new();
         if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
@@ -80,8 +85,10 @@ async fn answer(socket: TcpStream, book: &Mutex<Book>) -> io::Result<()> {
             if name.eq_ignore_ascii_case("content-length") {
                 length = value.trim().parse::<usize>().unwrap();
             } else if name.eq_ignore_ascii_case("authorization") {
-                api_key = value.trim().split_once(' ').is_some_and(|(scheme, token)| {
-                    scheme.eq_ignore_ascii_case("bearer") && token == KEY
+                credential = value.trim().split_once(' ').and_then(|(scheme, token)| {
+                    (scheme.eq_ignore_ascii_case("bearer")
+                        && (token == KEY || super::key_trial::KEYS.contains(&token)))
+                    .then(|| token.to_owned())
                 });
             }
         }
@@ -91,11 +98,19 @@ async fn answer(socket: TcpStream, book: &Mutex<Book>) -> io::Result<()> {
     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
     let response = {
         let mut book = book.lock().unwrap();
-        book.requests.push(first.trim().to_owned());
+        let recognized_key = credential.is_some();
+        book.requests.push(credential);
         let sequence = book.requests.len();
-        if first.starts_with("POST /v1/chat/completions ") && api_key && request["model"] == MODEL {
+        if first.starts_with("POST /v1/chat/completions ")
+            && recognized_key
+            && request["model"] == MODEL
+        {
             book.replies.pop_front().map(|reply| {
-                let input = 20 + sequence as u64;
+                let input = if matches!(reply, Reply::LargeTool) {
+                    10_000
+                } else {
+                    20 + sequence as u64
+                };
                 let output = 5;
                 book.billed += input * INPUT_NANOS + output * OUTPUT_NANOS;
                 stream(sequence, reply, input, output)
@@ -126,7 +141,7 @@ fn stream(sequence: usize, reply: Reply, input: u64, output: u64) -> String {
     };
     let (delta, finish) = match reply {
         Reply::Text => (json!({"content":"Trial answer."}), "stop"),
-        Reply::Tool => (
+        Reply::Tool | Reply::LargeTool => (
             json!({"tool_calls":[{"index":0,"id":"trial-call","type":"function",
             "function":{"name":TOOL,"arguments":"{}"}}]}),
             "tool_calls",

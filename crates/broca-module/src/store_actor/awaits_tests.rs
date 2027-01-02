@@ -199,7 +199,7 @@ async fn subscribe_actor(
         .send(crate::actor::LineageCmd::Subscribe {
             from: crate::fanout::FromCursor::Start,
             live: false,
-            block_order: false,
+            mode: crate::fanout::SubscribeMode::Both,
             sink,
             reply,
         })

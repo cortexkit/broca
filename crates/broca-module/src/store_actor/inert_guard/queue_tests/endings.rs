@@ -274,6 +274,7 @@ async fn fixture_with_cipher(cut: Cut, cipher: Cipher) -> (Rig, Actor) {
                         request_id: "admission".into(),
                     })
                 }),
+                unsettled: None,
                 routing_admission: None,
             }));
             records

@@ -70,6 +70,9 @@ pub enum BillingEvent {
     AuthRefrozen {
         ts_ms: Option<u64>,
         auth_selection: AuthSelection,
+        /// A search for a less limited key durably replaced the run's billing admission.
+        /// Other sign-in changes keep the original admission even if they select another key.
+        replacement_admission_id: Option<String>,
     },
     /// Settings already resolved at a model transition in the stored ledger.
     ModelSettings {

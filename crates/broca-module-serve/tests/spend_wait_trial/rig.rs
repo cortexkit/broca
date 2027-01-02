@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use subc_client_rs::{ConsumerOptions, SubcConsumer};
 use subc_os::{Process, Signal};
 
+use super::key_trial::{KeyTrial, ROUTING};
 use super::model::Model;
 use super::peers::{catalog, Peers, ToolGate, TOOL_MODULE};
 use super::programs::Programs;
@@ -68,7 +69,12 @@ impl Drop for Daemon {
                 .ok()
                 .into_iter()
                 .flat_map(|roster| roster.children)
-                .filter(|child| matches!(child.module_id.as_str(), RUNNER | TRACKER | APPROVALS))
+                .filter(|child| {
+                    matches!(
+                        child.module_id.as_str(),
+                        RUNNER | TRACKER | APPROVALS | ROUTING
+                    )
+                })
                 .filter_map(|child| {
                     child
                         .process(self.stamp.pid)
@@ -108,11 +114,11 @@ pub(super) struct Rig {
 
 impl Rig {
     pub(super) async fn start(root: PathBuf, programs: &Programs, limited: bool) -> Self {
-        Self::start_with(root, programs, limited.then_some(LIMIT), false).await
+        Self::start_with(root, programs, limited.then_some(LIMIT), false, None).await
     }
 
     pub(super) async fn start_cards(root: PathBuf, programs: &Programs, cut: bool) -> Self {
-        let mut rig = Self::start_with(root, programs, Some(CARD_LIMIT), cut).await;
+        let mut rig = Self::start_with(root, programs, Some(CARD_LIMIT), cut, None).await;
         wait_until("Approvals is ready with its Tracker capability", || async {
             let (entries, _, _) = rig
                 .connection
@@ -168,11 +174,20 @@ impl Rig {
         rig
     }
 
+    pub(super) async fn start_key_trial(
+        root: PathBuf,
+        programs: &Programs,
+        trial: &KeyTrial,
+    ) -> Self {
+        Self::start_with(root, programs, None, false, Some(trial)).await
+    }
+
     async fn start_with(
         root: PathBuf,
         programs: &Programs,
         day_limit: Option<u64>,
         cut: bool,
+        key_trial: Option<&KeyTrial>,
     ) -> Self {
         let cards = programs.approvals.is_some();
         let home = root.join("home");
@@ -204,14 +219,24 @@ impl Rig {
         } else if day_limit.is_some() {
             settings["spend_limits"]["overall"] = json!({"day_usd":100});
         }
+        if let Some(trial) = key_trial {
+            settings["spend_limits"] = trial.limits();
+            write_json(
+                &config.join("cortexkit/striatum.jsonc"),
+                &trial.routing_settings(),
+            );
+        }
         write_json(&config.join("cortexkit/astrocyte.jsonc"), &settings);
-        write_json(
-            &config.join("cortexkit/broca.jsonc"),
-            &json!({
-                "providers":{"openai":{"base_url":model.url}},
-                "session_storage":{"encryption":"off"},
-            }),
-        );
+        let mut runner_settings = json!({
+            "providers":{"openai":{"base_url":model.url}},
+            "session_storage":{"encryption":"off"},
+        });
+        if key_trial.is_some() {
+            // Name the installed owner explicitly: the request should go to this Routing
+            // module even if Broca's discovery snapshot predates its registration.
+            runner_settings["account_selection"] = json!({"routing_module":ROUTING});
+        }
+        write_json(&config.join("cortexkit/broca.jsonc"), &runner_settings);
         // Keep the Tracker installed and enabled while its process is away. An operator disable
         // would test deliberate removal, which is not an outage.
         let launch_tracker = root.join("launch-tracker");
@@ -243,6 +268,38 @@ impl Rig {
             // identifies it for shutdown and restart.
             service["modules"][TRACKER]["env"]["TRIAL_TRACKER_WIRE"] =
                 json!(root.join("tracker-wire"));
+        }
+        if let Some(routing) = &programs.routing {
+            // Routing opens only the database named by the daemon's registration reply.
+            service["storage"] = json!({"backend":"sqlite"});
+            service["modules"][ROUTING] = json!({"program":routing,"args":[],
+                "enabled":true,"reserved":true,"registration_channel":true});
+            service["modules"][RUNNER]["env"]["BROCA_TEST_HOOKS_KEY_SEARCH_V1"] = json!("1");
+        }
+        if let Some(cut_env) = key_trial.and_then(KeyTrial::cut_env) {
+            let launch_runner = root.join("launch-key-trial-runner");
+            write_launcher(&launch_runner, &format!(
+                "#!/bin/sh\nif [ ! -e \"$TRIAL_CUT_FILE\" ]; then\n  export {cut_env}=\"$TRIAL_CUT_FILE\"\nfi\nexec \"$TRIAL_RUNNER\" \"$@\"\n"
+            ));
+            let runner = &mut service["modules"][RUNNER];
+            runner["program"] = json!(launch_runner);
+            runner["env"]["TRIAL_RUNNER"] = json!(env!("CARGO_BIN_EXE_ck-broca"));
+            runner["env"]["TRIAL_CUT_FILE"] = json!(root.join("key-trial-cut"));
+        }
+        if key_trial.is_some() {
+            let launch_routing = root.join("launch-routing");
+            write_launcher(
+                &launch_routing,
+                concat!(
+                    "#!/bin/sh\nexec strace -D -f -qq -A -s 65536 -y ",
+                    "-e trace=read,readv,recvfrom,recvmsg,write,writev,sendto,sendmsg ",
+                    "-o \"$TRIAL_ROUTING_WIRE\" \"$TRIAL_ROUTING\" \"$@\"\n",
+                ),
+            );
+            service["modules"][ROUTING]["program"] = json!(launch_routing);
+            service["modules"][ROUTING]["env"] = json!({
+                "TRIAL_ROUTING":programs.routing,"TRIAL_ROUTING_WIRE":root.join("key-trial-routing-wire"),
+            });
         }
         if cut {
             let launch_runner = root.join("launch-runner");
@@ -300,7 +357,14 @@ impl Rig {
         )
         .await;
         let tool = Arc::new(ToolGate::default());
-        let peers = Peers::register(&file, &model.url, tool.clone(), cards).await;
+        let peers = Peers::register(
+            &file,
+            &model.url,
+            tool.clone(),
+            cards,
+            key_trial.map(|trial| trial.vault.clone()),
+        )
+        .await;
         let identity = BindIdentity::new(UNSCOPED_SESSION_ROOT, "spend-wait-trial", "chat");
         let rig = Self {
             daemon,
@@ -316,7 +380,10 @@ impl Rig {
             connection_file: file,
             _peers: peers,
         };
-        if !cards {
+        if let Some(trial) = key_trial {
+            rig.runner_ready().await;
+            trial.ready(&rig).await;
+        } else if !cards {
             rig.runner_ready().await;
             rig.wait_tracker_limit(day_limit).await;
         }
@@ -376,6 +443,33 @@ impl Rig {
             self.request(RUNNER, "role.describe", json!({}))
         })
         .await;
+    }
+
+    pub(super) async fn health(&self, module: &str) -> Result<Value, String> {
+        let health = self
+            .operator()
+            .await
+            .supervisor_health_probe(module)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({"status":health.status,"detail":health.detail,"metrics":health.metrics}))
+    }
+
+    pub(super) async fn has_running_capability(
+        &self,
+        module: &str,
+        capability: &str,
+    ) -> Result<bool, String> {
+        let (entries, _, _) = self
+            .connection
+            .catalog_installation(capability)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(entries.iter().any(|entry| {
+            entry.module_id == module
+                && entry.is_running()
+                && broca_subc::catalog_entry_provides(entry, capability)
+        }))
     }
 
     pub(super) async fn tracker_ready(&self, limited: bool) {

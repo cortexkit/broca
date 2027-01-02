@@ -214,6 +214,7 @@ async fn a_waiting_send_cannot_also_join_a_turn_paused_for_a_restart() {
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     });
     session.append(&[paused], true).await.unwrap();

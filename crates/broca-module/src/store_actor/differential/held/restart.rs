@@ -362,6 +362,7 @@ async fn assert_recovered_model_decision(model_decision: Option<&str>) {
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             }),
         ],

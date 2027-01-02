@@ -367,19 +367,17 @@ async fn selected_turn_starts_once_across_queue_and_mid_answer_crash_cuts() {
     rig.finish(route);
 }
 
+/// The program says that it starts a message sent again; one that only reads them doesn't.
 fn assert_describe(wire: &[u8], on: bool) {
-    let raw = std::str::from_utf8(wire).unwrap();
-    let base = include_str!("../golden/served_role_describe.json");
-    let golden: Value =
-        serde_json::from_str(include_str!("../golden/selected_turn_role_describe.json")).unwrap();
-    let added = golden[if on { "on" } else { "off" }].as_array().unwrap();
-    let (left, caps) = base.split_once("\"capabilities\":[").unwrap();
-    let (existing, right) = caps.split_once(']').unwrap();
-    let added: String = added.iter().map(|name| format!(",{name}")).collect();
-    assert_eq!(
-        raw,
-        format!("{left}\"capabilities\":[{existing}{added}]{right}")
-    );
+    let served = include_str!("../golden/served_role_describe.json");
+    let name = "\"selected_turn\",";
+    assert_eq!(served.matches(name).count(), 1);
+    let expected = if on {
+        served.to_owned()
+    } else {
+        served.replace(name, "")
+    };
+    assert_eq!(std::str::from_utf8(wire).unwrap(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

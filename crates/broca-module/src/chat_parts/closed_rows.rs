@@ -6,12 +6,12 @@
 //! it out again, so both the entry that `session.entries` serves and the facts that
 //! `session.read` serves beside a message come from there, never from a second projection here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use broca_core::compaction_v2::protocol::part::{PartBody, Seal};
 use broca_core::compaction_v2::protocol::read::Entry;
-use broca_neutral::{carries_results, served_entry, ClosedRow};
+use broca_neutral::{carries_results, served_entry, shown_entry, ClosedRow};
 use broca_protocol::tags::PartTags;
 use broca_protocol::{ContentBlock, Message};
 use broca_session_store::session::{PageDirection, PartError, SessionError, StoredEntry};
@@ -48,6 +48,27 @@ const TURN_ROWS: usize = 8;
 pub(crate) async fn read(
     rows: &PartRows,
     entries: &[StoredEntry],
+) -> Result<Vec<ClosedMessage>, SessionError> {
+    read_with(rows, entries, broca_neutral::read_closed, served_entry).await
+}
+
+/// As [`read`] for a page that shows the messages: nobody is served these entries, so they have no
+/// digests.
+pub(crate) async fn show(
+    rows: &PartRows,
+    entries: &[StoredEntry],
+) -> Result<Vec<ClosedMessage>, SessionError> {
+    read_with(rows, entries, broca_neutral::show_closed, shown_entry).await
+}
+
+async fn read_with(
+    rows: &PartRows,
+    entries: &[StoredEntry],
+    decode: for<'a> fn(
+        &[ClosedRow<'a>],
+    )
+        -> Result<Vec<broca_neutral::ClosedMessage>, broca_neutral::ConvertError>,
+    served: fn(Entry, &BTreeSet<String>) -> Entry,
 ) -> Result<Vec<ClosedMessage>, SessionError> {
     let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
         return Ok(Vec::new());
@@ -91,7 +112,7 @@ pub(crate) async fn read(
         }
     }
     let stored: Vec<ClosedRow> = turn.iter().map(row).collect();
-    let read = broca_neutral::read_closed(&stored).map_err(|error| {
+    let read = decode(&stored).map_err(|error| {
         tracing::warn!(%error, "a closed row can't be read");
         // A writer checks that every row it stores reads back, so one that knows more than this
         // reader wrote the row.
@@ -103,7 +124,7 @@ pub(crate) async fn read(
     Ok(read
         .zip(shown)
         .map(|(message, shown)| ClosedMessage {
-            entry: served_entry(message.entry, &message.left_out),
+            entry: served(message.entry, &message.left_out),
             facts: message.facts,
             listed: message.listed,
             shown,

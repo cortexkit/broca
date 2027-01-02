@@ -268,7 +268,7 @@ broca specifics:
   | `account_selection_refused` | `detail.class`: `transient` or `auth_required` | `{routing_code, class, retry_after_s?, retry_after_secs?, decision_id?, resets_at_ms?, routing_detail?}` |
   | `account_selection_final` | `detail.class`: always `permanent` | same fields as `account_selection_refused`; no `provider_code` |
   | `account_limit_exhausted` | `detail.class`: `transient` | same fields, plus `provider_code: "account_limit_exhausted"` |
-  | `routing_unavailable` | `detail.class`: always `transient` | `{reason, class, budget_ms?}` |
+  | `account_selection_refused` without routing's answer | `detail.class`: always `transient` | `{routing_code: "account_selection_unavailable", reason, class, retry_after_s, retry_after_secs, budget_ms?}` |
 
   The fetch-plan admission refusal `scoped_tools_require_plan` is permanent and carries
   `detail: {class: "permanent"}`. A new send declaring non-empty legacy `tools` on a stamped
@@ -299,7 +299,7 @@ broca specifics:
   outer code alone never waits on it. Its `detail` is the same as `account_selection_refused`'s.
   A queued send refused this way ends with `provider_code: "account_selection_final"` and class
   `permanent` on its run's `error`. Refusal codes, known or not, stay verbatim in
-  `routing_code` and are never `routing_unavailable`. Pool exhaustion, reserve limits, account
+  `routing_code`. Pool exhaustion, reserve limits, account
   holds and unknown quota use `account_limit_exhausted`
   instead of `account_selection_refused`, so callers wait or reroute rather than hot-retrying.
   Routing's `reset_at_ms` is carried as `resets_at_ms`; when no wait was supplied it also yields a
@@ -322,17 +322,17 @@ broca specifics:
   `crates/broca-wire/tests/golden/account_selection_refused.*.json` and
   `crates/broca-wire/tests/golden/account_selection_final.*.json`.
 
-  `routing_unavailable` means broca got no usable account decision from the routing module
-  for a send that needs one: nothing was written and broca did not pick an account itself.
-  It is broca's statement, not routing's, so it never appears as a `routing_code`.
-  `detail.reason` is `unreachable` (the route failed, the connection was lost, the reply could
-  not be decoded),
-  `no_decision_within_budget` (the admission budget ran out; `budget_ms` names it) or
-  `invalid_pick` (routing chose an account broca had not offered). Always `transient`: the
-  caller retries the same send. A run already admitted keeps its frozen selection on resume
+  `account_selection_refused` with a `detail.reason` means broca got no usable account decision
+  from the routing module for a send that needs one: nothing was written and broca did not pick
+  an account itself. `reason` is broca's statement, not routing's: `unreachable` (the route
+  failed, the connection was lost, the reply could not be decoded), `no_decision_within_budget`
+  (the admission budget ran out; `budget_ms` names it) or `invalid_pick` (routing chose an
+  account broca had not offered). Always `transient`, with `retry_after_s: 5`: the caller sends
+  the same message again then. A run already admitted keeps its frozen selection on resume
   and is never routed again. The bodies are pinned by
   `crates/broca-wire/tests/golden/routing_unavailable.*.json`, which the real serve path's
-  replies are compared with.
+  replies are compared with. Up to 0.4.309 this refusal had a code of broca's own,
+  `routing_unavailable`, and no time to retry.
 
   A log holding a record kind or must-understand field this build does not know was written
   by a newer broca; release placement refuses that downgrade through the state root's feature

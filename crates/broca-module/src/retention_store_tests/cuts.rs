@@ -186,6 +186,19 @@ async fn cut_forgetting_keeps_a_cached_stream() {
 }
 
 #[tokio::test]
+async fn cut_forgetting_keeps_a_part_copied_for_the_move() {
+    let f = Finished::new("cut-forget-part-copy").await;
+    let cut = f.old();
+    let copy = f
+        .rig
+        .root
+        .join("session-store-moves/part-copies")
+        .join(addr(&f.key).0);
+    file(&copy, b"synthetic copied part");
+    f.assert_kept_until_artifact_goes(&copy, &cut);
+}
+
+#[tokio::test]
 async fn cut_forgetting_keeps_a_staged_part() {
     let f = Finished::new("cut-forget-staged-part").await;
     let locator = PartSession::locator(&addr(&f.key), &triple(&f.key));
@@ -208,6 +221,22 @@ async fn cut_forgetting_keeps_a_staged_part() {
     fs::remove_dir_all(staged).unwrap();
     f.pass();
     assert!(!cut.exists());
+}
+
+/// What lies in the move's own staging folder needs the record even if its name is no chat's: a later
+/// start reads the record to know whether to install it or to throw it away.
+#[tokio::test]
+async fn cut_forgetting_keeps_the_moves_other_staged_files() {
+    let f = Finished::new("cut-forget-staged-file").await;
+    let cut = f.old();
+    let staged = f
+        .rig
+        .root
+        .join("session-store-moves/staging")
+        .join(CUT)
+        .join("incoming");
+    file(&staged, b"synthetic staged file");
+    f.assert_kept_until_artifact_goes(&staged, &cut);
 }
 
 #[tokio::test]

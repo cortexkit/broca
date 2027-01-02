@@ -426,6 +426,7 @@ async fn measure(built: &Built, parts: &SharedParts, sealed: bool, written: Dura
             entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
             class: None,
             store: None,
+            cache: None,
         }
     }
     let (session_triple, key) = (triple(), deployment());

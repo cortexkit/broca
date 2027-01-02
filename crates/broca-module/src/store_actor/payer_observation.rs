@@ -72,11 +72,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> OwnerPayerReply {
         let owner = &self.session.operations.owner;
         if crate::store_authorization::owner_lost(&self.session)
-            || self.harness_frozen()
-            || owner.awaiting_import_admission()
             || request.identity != self.key
             || request.session_id != self.session.head().session_id
             || !matches!(request.principal, BindPrincipal::Reserved { .. })
+        {
+            return OwnerPayerReply::Refused;
+        }
+        // The same two cases as for a closed chat (`ClosedOwnerRead::NoScope` and
+        // `AwaitingImport`): the bind was already checked for adoption, and a send still refuses
+        // linked spending over a past that nobody recorded. A frozen chat answers the same. Its
+        // owner has to reach it to end the freeze, and the payer is compared when it goes on.
+        let awaiting_import = owner.awaiting_import_admission();
+        if self.harness_frozen()
+            || (awaiting_import && owner.billing_binding().is_none())
+            || (!awaiting_import && owner.scope.is_none())
+        {
+            return OwnerPayerReply::NothingToCompare;
+        }
+        if awaiting_import
             || !matches!(owner.scope.as_ref().map(SessionScope::deserialize), Some(Ok(scope))
                 if scope.owner == request.principal)
         {
@@ -166,6 +179,7 @@ impl From<PayerObservationStatus> for OwnerPayerReply {
         match status {
             PayerObservationStatus::Matched => Self::Matched,
             PayerObservationStatus::Locked => Self::Locked,
+            PayerObservationStatus::NothingToCompare => Self::NothingToCompare,
             PayerObservationStatus::ParentPending => Self::ParentPending,
             PayerObservationStatus::ParentEnded => Self::ParentEnded,
             PayerObservationStatus::ScopeEnded => Self::ScopeEnded,

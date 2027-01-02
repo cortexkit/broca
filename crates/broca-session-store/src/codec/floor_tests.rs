@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 
 const V39: &str = broca_records::floor::MODEL_CHANGE_FEATURE;
 const V40: &str = broca_records::floor::KEY_SEARCH_FEATURE;
+const V41: &str = broca_records::floor::SPENDING_UNSETTLED_FEATURE;
 
 mod selected_turn;
 
@@ -88,7 +89,11 @@ const MESSAGES: &[MessageCoverage] = &[
         (28, "prepaid_refusal", V30),
     ]),
     message::<record::ToolIntent>(&[(15, "wake_at_ms", V8)]),
-    message::<record::Pause>(&[(6, "spend_limit", V6), (7, "routing_admission", V13)]),
+    message::<record::Pause>(&[
+        (6, "spend_limit", V6),
+        (7, "routing_admission", V13),
+        (8, "unsettled", V41),
+    ]),
     message::<record::Resumed>(&[(8, "terminal_batch", V37)]),
     message::<record::ConfigRefrozen>(&[(5, "context_limit", V11)]),
     message::<record::HarnessHeldResult>(&[(8, "hooked", V19), (9, "media", V24)]),

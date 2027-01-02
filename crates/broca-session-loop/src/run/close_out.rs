@@ -226,6 +226,7 @@ pub(super) async fn end_with_error<W: Writer, P, T>(
     reason: RunFinishReason,
     error: &ProviderError,
 ) -> Result<Finished, LoopError> {
+    Box::pin(super::spend_limit::key_search::abandon_open(writer, seams)).await;
     // The loop's writer already adds entry facts.
     end_with(
         writer,

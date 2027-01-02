@@ -540,12 +540,12 @@ async fn a_withdrawal_that_cannot_be_saved_answers_a_due_turn_after_three_second
 async fn a_check_that_ran_out_is_repeated_for_a_send_that_was_decided() {
     use broca_module::executor::SendListCheck as _;
 
-    struct Installed;
+    struct Installed(Arc<Mutex<&'static str>>);
 
     #[async_trait::async_trait]
     impl send_list::ListSource for Installed {
         fn installed(&self) -> Option<Option<String>> {
-            Some(Some(ID_A.into()))
+            Some(Some((*self.0.lock().unwrap()).into()))
         }
 
         async fn refresh(&self) -> Result<(), crate::catalog_refresh::PollError> {
@@ -566,7 +566,8 @@ async fn a_check_that_ran_out_is_repeated_for_a_send_that_was_decided() {
             )))
         }
     });
-    let list = SendList::new(r, Installed);
+    let installed = Arc::new(Mutex::new(ID_A));
+    let list = SendList::new(r, Installed(installed.clone()));
     list.may_admit(SAVE_BUDGET).await.unwrap();
     assert!(list.permitted_for().is_some());
     let before = reads.load(Ordering::SeqCst);
@@ -578,6 +579,11 @@ async fn a_check_that_ran_out_is_repeated_for_a_send_that_was_decided() {
 
     clock.advance(1_500);
     assert!(!list.still_permits(Some(ID_B)).await, "another list");
+    // The first list may still be used, but the program has another one by now.
+    *installed.lock().unwrap() = ID_B;
+    clock.advance(1_500);
+    assert!(!list.still_permits(Some(ID_A)).await, "replaced meanwhile");
+    *installed.lock().unwrap() = ID_A;
     clock.advance(1_500);
     *state.lock().unwrap() = CatalogTrustState::Withdrawn;
     assert!(!list.still_permits(Some(ID_A)).await, "withdrawn meanwhile");

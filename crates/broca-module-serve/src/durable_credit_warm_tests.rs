@@ -202,13 +202,16 @@ pub(super) async fn idle_refresh() -> RecordedCase {
             provider_paid_credits: None
         }
     );
-    assert!(warm
-        .billing
-        .as_ref()
-        .unwrap()
-        .parse()
-        .get("admission_id")
-        .is_none());
+    // Bought credit pays the refresh, so it was reserved for under an id of its own. Its charge
+    // names that id and not the run's, whose hold it must not use up.
+    let own_id = warm.billing.as_ref().unwrap().parse()["admission_id"]
+        .as_str()
+        .map(str::to_owned);
+    assert_eq!(
+        own_id.as_deref().is_some_and(|id| id.starts_with("warm-")),
+        broca_session_loop::paid_extras::enabled(),
+        "{own_id:?}"
+    );
     let mut turn = Vec::new();
     let mut refresh = None;
     for row in &rows {
@@ -227,7 +230,7 @@ pub(super) async fn idle_refresh() -> RecordedCase {
     assert!(!refresh.usage_in_attempts);
     assert_eq!(refresh.usage.input_tokens, Some(1));
     assert_credits(row, Some(PaidCredits), None);
-    assert_eq!(refresh.admission_id, None);
+    assert_eq!(refresh.admission_id, own_id);
     assert_eq!(refresh.warm_outcome, None);
     let (attempt, summary) = check_attempt_and_summary(&turn, &BASE, &disk.bind, None);
     let mut trace = String::new();
@@ -242,10 +245,14 @@ pub(super) async fn idle_refresh() -> RecordedCase {
     assert_eq!(recheck.answer["result"]["admission"]["id"], BASE.run);
     assert!(recheck.answer["result"].get("paid_credits").is_none());
     assert!(recheck.answer["result"].get("budget_hold").is_none());
-    assert_eq!(
-        *recorder.releases.0.lock().unwrap(),
-        [(BASE.run.into(), BASE.hold.unwrap().into())]
-    );
+    let mut releases = recorder.releases.0.lock().unwrap().clone();
+    if broca_session_loop::paid_extras::enabled() {
+        // Bought credit pays the refresh, so it has a hold of its own, returned after it.
+        let (request, hold) = releases.pop().expect("the refresh returned its hold");
+        assert_eq!(Some(request), own_id);
+        assert_eq!(hold, STEP_HOLD);
+    }
+    assert_eq!(releases, [(BASE.run.into(), BASE.hold.unwrap().into())]);
     assert!(recorder.routing.pending.lock().unwrap().is_empty());
     writeln!(trace, "| `{ID}` | `admit` (readmission) | 04 | `{}` | `{decision}` | — | absent | — | refreeze without a send; refresh `{}` keeps the base request's estimate |", BASE.run, row.id).unwrap();
     RecordedCase {

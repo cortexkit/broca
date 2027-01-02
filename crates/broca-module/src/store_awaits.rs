@@ -104,7 +104,21 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+pub(crate) fn spending_unsettled(since_ms: u64, deadline_ms: u64) -> RunAwaits {
+    let mut wait = RunAwaits::new(AwaitParty::Runner, since_ms);
+    wait.reason = Some(PauseReason::SpendingUnsettled.as_str().to_owned().into());
+    wait.deadline_ms = Some(deadline_ms);
+    wait
+}
+
 impl RunWait {
+    pub(crate) fn account_resume_ms(&self) -> Option<u64> {
+        match self.pause {
+            Some((PauseReason::AccountLimit, _, wake)) => wake,
+            _ => None,
+        }
+    }
+
     /// Snapshot the wait for a head. A closed head has no in-flight retry; capture the next
     /// time before filtering it by the clock, and the selection only when the sign-in label
     /// comes from the executor's cache rather than the records.
@@ -191,6 +205,20 @@ impl RunWait {
             Record::StepStart(_) => self.resumed(),
             Record::StepEnd(end) if end.stopped != Some(true) => self.finished_step = true,
             Record::Pause(pause) => {
+                if let Some(wait) = &pause.unsettled {
+                    self.message = None;
+                    self.pool_reset = None;
+                    self.pause = Some((
+                        pause.reason,
+                        Some(wait.first_wait_ms()),
+                        Some(wait.deadline_ms()),
+                    ));
+                    return Ok(());
+                }
+                let admission_wake = pause.error.as_ref().and_then(|error| {
+                    broca_session_store::record::ModelReturnWait::from_pause(pause, &error.parse())
+                        .map(|wait| wait.wake_ms)
+                });
                 let error = pause.error.as_ref().and_then(|error| {
                     serde_json::from_str::<broca_protocol::ProviderError>(error.text()).ok()
                 });
@@ -206,7 +234,8 @@ impl RunWait {
                     pause
                         .account_limit
                         .as_ref()
-                        .and_then(|limit| limit.parse().get("resume_not_before_ms")?.as_u64()),
+                        .and_then(|limit| limit.parse().get("resume_not_before_ms")?.as_u64())
+                        .or(admission_wake),
                 ));
             }
             Record::ToolHeld(held) => {
@@ -325,6 +354,9 @@ impl RunWait {
             .filter(|(reason, _, _)| *reason != PauseReason::ToolHeld)
         {
             let awaits = since.map(|since| {
+                if reason == PauseReason::SpendingUnsettled {
+                    return spending_unsettled(since, next.expect("unsettled wait has a deadline"));
+                }
                 let party = if reason == PauseReason::AuthRequired {
                     AwaitParty::Person
                 } else {
@@ -464,6 +496,7 @@ mod tests {
                 account_limit: (reason == PauseReason::AccountLimit)
                     .then(|| json!({"resume_not_before_ms":3000}).into()),
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })
         };

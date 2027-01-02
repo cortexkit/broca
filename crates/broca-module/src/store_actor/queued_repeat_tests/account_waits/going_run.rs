@@ -292,6 +292,7 @@ fn boundary(phase: &str, next_seq: u64) -> Option<Record> {
             error: None,
             account_limit: None,
             spend_limit: None,
+            unsettled: None,
             routing_admission: None,
         }),
         "resumed" => Record::Resumed(Resumed {

@@ -5,9 +5,11 @@ use broca_protocol::{ErrorClass, ProviderError, RunId};
 use broca_session_store::backend::SessionBackend;
 use broca_store::session_folder::FolderIdentity;
 use cortexkit_role_llm_runner::errors::{WorkdirMissingDetail, INVALID_PARAMS};
+use std::time::Duration;
 
 const WAIT: &str = "The session's current folder could not be confirmed. Try again.";
 const MISSING: &str = "The session's current folder could not be opened as a directory.";
+const FOLDERLESS_OBSERVATION_LIMIT: Duration = Duration::from_secs(1);
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(crate) fn with_folder_observation(mut self, kernel: Kernel) -> Self {
@@ -27,7 +29,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(None);
         }
         let Some(kernel) = self.folder_kernel.as_ref() else {
-            return if folder_observation::enabled() {
+            return if folder_observation::enabled() && !folder_observation::RIG {
                 Err(Refusal::Retry)
             } else {
                 Ok(None)
@@ -49,13 +51,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let lifetime = kernel.identify(kernel.claim_bind(&self.key)?, identity.clone());
         let ticket = kernel.begin(identity, &lifetime).await?;
-        let observation = match self
+        let admitter = self
             .registry
             .as_ref()
-            .and_then(|registry| registry.folder_admitter())
-        {
+            .and_then(|registry| registry.folder_admitter());
+        let observation = match admitter {
+            Some(admitter) if ticket.has_confirmed_folderless_history() => {
+                // A folderless start can already use its saved answer. Give the owner a short
+                // chance to supersede it without waiting out a silent connection's deadline.
+                admitter
+                    .observe_folder_within(scope, FOLDERLESS_OBSERVATION_LIMIT)
+                    .await
+            }
             Some(admitter) => admitter.observe_folder(scope).await,
             None => FolderObservation::Unavailable { ended_epoch: None },
+        };
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        let observation = if super::folder_test_hooks::observes_unavailable(&self.key.session).await
+        {
+            FolderObservation::Unavailable { ended_epoch: None }
+        } else {
+            observation
         };
         if matches!(&observation, FolderObservation::Live(stamp)
             if start.request.first_plan_folder_epoch.is_some_and(|epoch| stamp.epoch != epoch))

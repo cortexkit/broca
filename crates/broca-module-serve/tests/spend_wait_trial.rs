@@ -12,6 +12,8 @@
 mod books;
 #[path = "spend_wait_trial/cards.rs"]
 mod cards;
+#[path = "spend_wait_trial/key_trial.rs"]
+mod key_trial;
 #[path = "spend_wait_trial/model.rs"]
 mod model;
 #[path = "spend_wait_trial/peers.rs"]
@@ -66,6 +68,13 @@ impl Drop for Sandbox {
                 "supervised Tracker stderr",
                 &data.join("run/logs/astrocyte.stderr.log"),
             );
+            if self.0.join("bin/ck-striatum").is_file() {
+                broca_test_support::append_file_tail(
+                    &mut tracker,
+                    "supervised Routing stderr",
+                    &data.join("run/logs/striatum.stderr.log"),
+                );
+            }
             eprintln!("{tracker}");
         } else {
             broca_test_support::remove_rig_dir(&self.0);

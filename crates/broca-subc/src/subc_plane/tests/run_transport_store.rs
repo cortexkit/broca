@@ -10,6 +10,8 @@ use broca_protocol::{MessageId, NormalizedEvent, ProviderControl, SubmissionRequ
 use broca_session_loop::writer::Writer;
 use broca_session_store::record::RunStart;
 
+mod folder_budget;
+
 // These fixtures intentionally use AFT's real provider/preset cache key. Keep their separate
 // daemon peers from invalidating one another when cargo test runs tests in one process.
 static AFT_SESSION_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -301,6 +303,18 @@ async fn session_with_catalog(
     catalog: serde_json::Value,
     held_support: bool,
 ) -> Session {
+    session_over(tag, steps, catalog, held_support, |runtime| runtime).await
+}
+
+async fn session_over(
+    tag: &str,
+    steps: Vec<Vec<NormalizedEvent>>,
+    catalog: serde_json::Value,
+    held_support: bool,
+    configure: impl FnOnce(
+        broca_module::store_open::StoreRuntime,
+    ) -> broca_module::store_open::StoreRuntime,
+) -> Session {
     let (wire, provider) = wire_with_consumer_module(held_support.then_some("broca"));
     *wire.catalog.lock().unwrap() = Some(catalog);
     let plane = SubcToolPlane::with_connection(wire.clone(), "aft");
@@ -333,7 +347,7 @@ async fn session_with_catalog(
         Arc::new(FileLeaseStore::new(dir.join("leases"))),
         executor.clone(),
         std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(Arc::new(
-            runtime,
+            configure(runtime),
         ))),
     );
     let registry = LineageRegistry::new(Arc::new(opener));

@@ -8,13 +8,14 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{Live, LiveItem, StoreFanout};
-use crate::fanout::{deliver, AttachFrom, ControlEvent, Delivery, FromCursor, RING_CAPACITY};
+use crate::fanout::{
+    deliver, AttachFrom, ControlEvent, Delivery, FromCursor, SubscribeMode, RING_CAPACITY,
+};
 
 pub(crate) struct ParkedSubscription {
     pub(crate) sink: mpsc::Sender<Delivery>,
     pub(crate) from: AttachFrom,
-    /// The subscriber opted in to block order, and attaches again with it.
-    pub(crate) block_order: bool,
+    pub(crate) mode: SubscribeMode,
 }
 
 pub(super) struct Subscriber {

@@ -8,6 +8,7 @@ fn question() -> Record {
         ts_ms: Some(50),
         error: None,
         account_limit: None,
+        unsettled: None,
         routing_admission: None,
         spend_limit: Some(
             serde_json::from_value(serde_json::json!({

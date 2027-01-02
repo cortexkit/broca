@@ -50,7 +50,7 @@ pub(super) async fn store(commands: &mpsc::UnboundedSender<LineageCmd>) -> Vec<V
         .send(LineageCmd::Subscribe {
             from: FromCursor::Start,
             live: false,
-            block_order: false,
+            mode: crate::fanout::SubscribeMode::Both,
             sink,
             reply,
         })
@@ -142,7 +142,7 @@ async fn live_actor(commands: &mpsc::UnboundedSender<LineageCmd>) -> mpsc::Recei
         .send(LineageCmd::Subscribe {
             from: FromCursor::Start,
             live: true,
-            block_order: false,
+            mode: crate::fanout::SubscribeMode::Both,
             sink,
             reply,
         })

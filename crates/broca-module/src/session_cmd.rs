@@ -148,6 +148,12 @@ pub enum OwnerPayerReply {
     Matched,
     /// A new or existing lock is synced.
     Locked,
+    /// This bind can't change who pays, so nothing was compared or stored. Either no admitted run
+    /// has recorded the chat's scope yet, and the first scoped send reads the payer itself, or it
+    /// is [`PayerObservationStatus::NothingToCompare`].
+    ///
+    /// [`PayerObservationStatus::NothingToCompare`]: broca_session_loop::session_payer::PayerObservationStatus::NothingToCompare
+    NothingToCompare,
     ParentPending,
     ParentEnded,
     ScopeEnded,
@@ -155,6 +161,11 @@ pub enum OwnerPayerReply {
     Unverified,
     /// The request was ineligible. No information about the binding is disclosed.
     Refused,
+    /// Retention passed its deadline before the closed confirmation could finish.
+    Expired {
+        expired_at_ms: u64,
+    },
+    PolicyDeleted,
     /// The target was no longer current, the submission deadline elapsed, or the mailbox was
     /// full. Nothing was enqueued.
     NotAccepted,
@@ -350,7 +361,7 @@ pub enum LineageCmd {
         live: bool,
         /// The subscriber opted in to block order, so a block's announcement reaches it before
         /// a control event that names the block or ends its message.
-        block_order: bool,
+        mode: crate::fanout::SubscribeMode,
         sink: mpsc::Sender<crate::fanout::Delivery>,
         reply: oneshot::Sender<SubscribeOutcome>,
     },

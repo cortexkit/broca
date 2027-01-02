@@ -88,9 +88,29 @@ pub struct LateCallHolds {
     returned: Arc<Mutex<HashSet<HoldKey>>>,
     /// The call was allowed, or went ahead without an answer because no limit is known.
     went_ahead: Arc<AtomicBool>,
+    waiting: Option<(CancellationToken, ModelDispatch)>,
 }
 
 impl LateCallHolds {
+    pub(super) fn for_repeat(
+        known: Option<HoldKey>,
+        stop: CancellationToken,
+        dispatch: ModelDispatch,
+        returned: Arc<Mutex<HashSet<HoldKey>>>,
+    ) -> Self {
+        let (_, accepted) = watch::channel(known);
+        Self {
+            accepted,
+            returned,
+            went_ahead: Arc::default(),
+            waiting: Some((stop, dispatch)),
+        }
+    }
+
+    pub fn is_waiting_repeat(&self) -> bool {
+        self.waiting.is_some()
+    }
+
     /// What may be said about the call's request when `hold` is returned, or `None` when it must
     /// not be returned here.
     pub async fn returning(mut self, issuer: String, hold: String) -> Option<ModelDispatch> {
@@ -100,8 +120,19 @@ impl LateCallHolds {
         if self.accepted.borrow().as_ref() == Some(&key) {
             return None;
         }
+        // A timeout is not an end. The paused run can still recover a late grant by replaying.
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|(stop, _)| !stop.is_cancelled())
+        {
+            return None;
+        }
         if !self.returned.lock().unwrap().insert(key) {
             return None;
+        }
+        if let Some((_, dispatch)) = self.waiting {
+            return Some(dispatch);
         }
         // The hold carries the call's request id, so a request that left counts as its use.
         Some(if self.went_ahead.load(Ordering::Acquire) {
@@ -134,6 +165,7 @@ pub async fn check_call(
         accepted: receiver,
         returned: Arc::default(),
         went_ahead: Arc::clone(&went_ahead),
+        waiting: None,
     };
     let mut roster = owner.spend_roster_changes();
     let mut current = None;

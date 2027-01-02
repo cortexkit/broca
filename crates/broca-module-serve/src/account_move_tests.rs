@@ -162,7 +162,7 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
         refusal("admission_conflict"),
     ] {
         let mut asks = true;
-        let choice = resumed_choice(Err(error), &mut asks, &run_id);
+        let choice = resumed_choice(Err(error), &mut asks, &run_id, false);
         assert!(matches!(choice, Ok(AccountChoice::NotApplicable)));
         assert!(
             !asks,
@@ -171,7 +171,7 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
     }
     let mut fresh = false;
     assert!(matches!(
-        resumed_choice(Err(refusal("account_pinned")), &mut fresh, &run_id),
+        resumed_choice(Err(refusal("account_pinned")), &mut fresh, &run_id, false),
         Err(RunError::AccountSelectionRefused(_))
     ));
     // A withdrawn model list ends the run, whatever account it has.
@@ -181,7 +181,8 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
         resumed_choice(
             Err(RunError::CatalogWithdrawn(withdrawn)),
             &mut asks,
-            &run_id
+            &run_id,
+            false,
         ),
         Err(RunError::CatalogWithdrawn(_))
     ));
@@ -196,7 +197,7 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
     ] {
         let mut asks = true;
         assert!(matches!(
-            resumed_choice(Ok(unusable), &mut asks, &run_id),
+            resumed_choice(Ok(unusable), &mut asks, &run_id, false),
             Ok(AccountChoice::NotApplicable)
         ));
         assert!(!asks, "only an account routing chose is taken");
@@ -207,13 +208,14 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
         credential_id: "chatgpt:openai:second".into(),
         method: AuthMethod::Chatgpt,
         decision,
+        admission_valid_until_ms: None,
         view_digest: String::new(),
         service_tier_chosen: None,
         budget_hold: None,
         limits: None,
     };
     assert!(matches!(
-        resumed_choice(Ok(routed), &mut asks, &run_id),
+        resumed_choice(Ok(routed), &mut asks, &run_id, false),
         Ok(AccountChoice::Routed { .. })
     ));
     assert!(asks, "an account routing chose is taken");
@@ -1039,6 +1041,7 @@ async fn a_moved_readmission_refused_at_its_spend_limit_keeps_the_refused_reques
             error: None,
             account_limit: None,
             spend_limit: Some(spend),
+            unsettled: None,
             routing_admission: admitted.routing_admission,
         };
         let saved = pause
@@ -1110,6 +1113,7 @@ async fn a_refused_readmission_reads_the_base_model_only_from_the_runs_own_list(
             error: None,
             account_limit: None,
             spend_limit: admitted.spend_at_admission,
+            unsettled: None,
             routing_admission: admitted.routing_admission,
         };
         let saved = pause.validated_routing_admission(true).unwrap().unwrap();
@@ -1691,6 +1695,7 @@ async fn a_routed_run_its_seal_ends_reports_its_end_to_routing() {
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    unsettled: None,
                     routing_admission: None,
                 }),
                 broca_session_store::record::Record::StepStart(

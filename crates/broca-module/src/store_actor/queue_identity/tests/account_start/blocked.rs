@@ -164,6 +164,7 @@ fn blocked_batch(job: &mut StoreRunJob, paused: bool, change: Change) -> Vec<Rec
                 request_id: run_id.clone(),
                 question: SpendLimitQuestion::RoutingAdmission,
             })),
+            unsettled: None,
             routing_admission: Some(Box::new(routing)),
         })
     } else {

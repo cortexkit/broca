@@ -389,6 +389,8 @@ impl broca_core::provider::Provider for Gated {
 /// Runs each store job through the new loop's admission and run, over a scripted provider.
 pub(super) struct LoopExecutor {
     pub(super) provider: Gated,
+    pub(super) model_trial:
+        Option<Arc<dyn broca_session_loop::account_move::AccountContinue<Gated>>>,
     pub(super) admission_error: Option<RunError>,
     pub(super) next_render_config: std::sync::Mutex<Option<serde_json::Value>>,
     pub(super) next_readiness_error: std::sync::Mutex<Option<broca_protocol::ProviderError>>,
@@ -616,6 +618,7 @@ pub(super) fn executor(
             attempt_digest: None,
             draft_shape: None,
         },
+        model_trial: None,
         drain_gate: None,
         planes: Planes::default(),
         tool_dispatches: None,
@@ -697,8 +700,14 @@ impl RunExecutor for LoopExecutor {
                 ..self.provider.clone()
             });
         let provider = overridden.as_ref().unwrap_or(&self.provider);
-        self.execute_with_provider(job, out, provider, provider.render_config.as_ref())
-            .await
+        self.execute_with_accounts(
+            job,
+            out,
+            provider,
+            provider.render_config.as_ref(),
+            self.model_trial.as_deref(),
+        )
+        .await
     }
 }
 
@@ -709,6 +718,18 @@ impl LoopExecutor {
         out: mpsc::Sender<OutputEvent>,
         provider: &P,
         render_config: Option<&serde_json::Value>,
+    ) -> StoreRunEnd {
+        self.execute_with_accounts(job, out, provider, render_config, None)
+            .await
+    }
+
+    async fn execute_with_accounts<P: Provider>(
+        &self,
+        job: StoreRunJob,
+        out: mpsc::Sender<OutputEvent>,
+        provider: &P,
+        render_config: Option<&serde_json::Value>,
+        accounts: Option<&dyn broca_session_loop::account_move::AccountContinue<P>>,
     ) -> StoreRunEnd {
         let StoreRunJob {
             mut req,
@@ -842,7 +863,7 @@ impl LoopExecutor {
                 model_call_ready: readiness,
                 shutdown_seal: control.shutdown_seal.clone(),
                 pause_for_auth_at_start: None,
-                account_continue: None,
+                account_continue: accounts,
             };
             // The test's credential is always ready, so a sign-in pause resumes.
             match (admission, mode) {

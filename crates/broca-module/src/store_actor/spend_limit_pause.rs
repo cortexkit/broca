@@ -8,10 +8,15 @@ use broca_session_store::session::StoredRecords;
 const RECHECK_MS: u64 = 60_000;
 
 mod dispatch;
+mod repeat;
+#[cfg(all(test, feature = "test-clock"))]
+pub(super) use repeat::REPEAT_IN_TEST;
+pub(super) use repeat::{repeat_answer, Answer};
 
 enum Boundary {
-    Limit(u64),
+    Limit(u64, Arc<broca_session_store::record::Pause>),
     Check(CheckWait),
+    Unsettled(u64),
 }
 
 pub(super) struct TrackedBudget {
@@ -24,6 +29,7 @@ pub(super) struct Timer {
     run_id: RunId,
     pause_seq: Option<u64>,
     wake_ms: u64,
+    repeat: Option<repeat::Repeat>,
 }
 
 /// A read-only view taken at the terminal. Cleanup can keep reading this run after the actor
@@ -111,6 +117,16 @@ impl<B: SessionBackend> FinishedSpend<B> {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    pub(super) fn track_model_budget(&mut self, budget: Arc<RunBudget>) {
+        if let Some(run) = self.unfinished_run() {
+            self.spend_budget = Some(TrackedBudget {
+                run_id: RunId(run.run_id.clone()),
+                budget,
+                recovered: false,
+            });
+        }
+    }
+
     pub(super) fn budget_disputed(&self, run_id: &RunId) -> bool {
         self.spend_budget
             .as_ref()
@@ -183,6 +199,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             return;
         }
+        if let Some(timer) = self
+            .spend_limit_timer
+            .as_mut()
+            .filter(|timer| timer.run_id == *run_id)
+        {
+            timer.stop_repeat();
+        }
         let abandoned = self.ended_spend_pause.take_if(|(id, _)| id == run_id);
         // A mismatch doesn't prove the earlier hold or card is unused. Consult the
         // durable end as well when cleanup has no live budget after a restart.
@@ -213,7 +236,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         });
         // A question can be abandoned in the opening batch, before the turn
         // ever showed a spending pause. It must not be asked again either.
-        let no_lookup = self.payer_locked()
+        let abandoned_unsettled =
+            self.session
+                .head()
+                .names(broca_records::floor::SPENDING_UNSETTLED_FEATURE)
+                && match self.session.newest_pause(&run_id.0).await {
+                    Ok(pause) => pause
+                        .is_some_and(|(_, pause)| pause.reason == PauseReason::SpendingUnsettled),
+                    // Without the pause, cleanup cannot tell whether a zero estimate would repeat
+                    // an unsettled question. Release only a hold whose ID is already known.
+                    Err(_) => true,
+                };
+        let no_lookup = abandoned_unsettled
+            || self.payer_locked()
             || self.linked_payer()
             || (abandoned.is_some() && !earlier_placement)
             || self.terminal_spending.verified_end(run_id)
@@ -387,7 +422,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 && run.cancel.is_none()
                 && matches!(
                     run.paused,
-                    Some(PauseReason::SpendLimit | PauseReason::SpendCheck)
+                    Some(
+                        PauseReason::SpendLimit
+                            | PauseReason::SpendCheck
+                            | PauseReason::SpendingUnsettled
+                    )
                 )
         }) else {
             return Ok(None);
@@ -402,18 +441,33 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return None;
             }
             let boundary = match pause.reason {
-                PauseReason::SpendLimit => Boundary::Limit(if crate::paid_key::recovering(run) {
-                    broca_session_loop::account_move::paid::spend_hold(run, seq, &pause)?
-                } else {
-                    pause.spend_limit.as_ref()?.detail.limit.resets_at_ms
-                }),
+                PauseReason::SpendingUnsettled => {
+                    Boundary::Unsettled(pause.unsettled.as_ref()?.deadline_ms())
+                }
+                PauseReason::SpendLimit => Boundary::Limit(
+                    if crate::paid_key::recovering(run) {
+                        broca_session_loop::account_move::paid::spend_hold(run, seq, &pause)?
+                    } else {
+                        pause.spend_limit.as_ref()?.detail.limit.resets_at_ms
+                    },
+                    pause,
+                ),
                 PauseReason::SpendCheck
                     if pause.spend_limit.is_none()
                         && pause.routing_admission.is_none()
                         && pause.account_limit.is_none()
                         && pause.error.is_none() =>
                 {
-                    Boundary::Check(CheckWait::from_run(run, pause.ts_ms?))
+                    let since = pause.ts_ms?;
+                    Boundary::Check(
+                        if broca_session_loop::key_search::searches_another_key_at_a_limit()
+                            && run.key_search().is_some()
+                        {
+                            CheckWait::for_key_search(run, since)
+                        } else {
+                            CheckWait::from_run(run, since)
+                        },
+                    )
                 }
                 _ => return None,
             };
@@ -422,8 +476,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn arm_spend_limit(&mut self, at_open: bool) {
-        if self.inert_run() || self.terminal_held() || self.harness_frozen() {
-            self.spend_limit_timer = None;
+        let unsettled = self.has_unsettled_spending_pause();
+        let held = self.terminal_held() || (!unsettled && self.inert_run());
+        if held || (!unsettled && self.harness_frozen()) {
+            if held || !self.has_waiting_repeat() {
+                self.spend_limit_timer = None;
+            }
             self.spend_roster = None;
             return;
         }
@@ -432,17 +490,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         self.spend_limit_timer = match self.spend_boundary().await {
             Ok(Some((run_id, pause_seq, first)))
-                if matches!(first, Boundary::Check(_))
+                if matches!(first, Boundary::Check(_) | Boundary::Unsettled(_))
                     || self
                         .budget_for(&run_id, StoreRunMode::RecheckSpendLimit)
                         .await
                         .is_some() =>
             {
                 let now = (self.now_ms)();
-                let wake_ms = match first {
+                let wake_ms = match &first {
+                    Boundary::Unsettled(_) if at_open => now,
+                    Boundary::Unsettled(deadline) => *deadline,
                     Boundary::Check(check) => check.next(now),
-                    Boundary::Limit(_) if at_open => now,
-                    Boundary::Limit(reset) => {
+                    Boundary::Limit(_, _) if at_open => now,
+                    Boundary::Limit(reset, _) => {
                         let paid = self
                             .session
                             .operations()
@@ -450,19 +510,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             .as_ref()
                             .is_some_and(crate::paid_key::recovering);
                         let wake = if paid {
-                            reset
+                            *reset
                         } else {
                             self.live_spend_limit()
-                                .map_or(reset, |detail| detail.limit.resets_at_ms)
+                                .map_or(*reset, |detail| detail.limit.resets_at_ms)
                         };
                         next_wake(now, wake)
                     }
                 };
-                Some(Timer {
+                let mut timer = Timer {
                     run_id,
                     pause_seq: Some(pause_seq),
                     wake_ms,
-                })
+                    repeat: None,
+                };
+                if let Boundary::Limit(_, pause) = first {
+                    self.arm_waiting_repeat(&mut timer, now, &pause);
+                }
+                Some(timer)
             }
             Ok(_) => None,
             Err(error) => {
@@ -476,17 +541,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             && run.cancel.is_none()
                             && matches!(
                                 run.paused,
-                                Some(PauseReason::SpendLimit | PauseReason::SpendCheck)
+                                Some(
+                                    PauseReason::SpendLimit
+                                        | PauseReason::SpendCheck
+                                        | PauseReason::SpendingUnsettled
+                                )
                             )
                     })
                     .map(|run| Timer {
                         run_id: RunId(run.run_id.clone()),
                         pause_seq: None,
                         wake_ms: next_wake((self.now_ms)(), 0),
+                        repeat: None,
                     })
             }
         };
         let question = self.session.operations().run.as_ref().and_then(|run| {
+            if run.paused == Some(PauseReason::SpendingUnsettled) {
+                return None;
+            }
             let question = run.step_spend_question()?.clone();
             Some((question, run.paused == Some(PauseReason::SpendCheck)))
         });
@@ -540,8 +613,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn wake_spend_limit(&mut self) {
-        if self.inert_run() || self.terminal_held() || self.harness_frozen() {
-            self.spend_limit_timer = None;
+        let unsettled = self.has_unsettled_spending_pause();
+        let held = self.terminal_held() || (!unsettled && self.inert_run());
+        if held || (!unsettled && self.harness_frozen()) {
+            if held || !self.has_waiting_repeat() {
+                self.spend_limit_timer = None;
+            }
             return;
         }
         let Some(now) = self
@@ -560,11 +637,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             {
                 // Expiry must not depend on admitting another executor job. In particular,
                 // an unavailable sign-in must not turn a due deadline into a busy loop.
-                if matches!(boundary, Boundary::Check(wait) if wait.expired((self.now_ms)()))
-                    && !self.linked_payer()
-                {
-                    self.record_terminal_error(&id, &CheckWait::unavailable())
-                        .await;
+                let error = match boundary {
+                    Boundary::Unsettled(_) => {
+                        Some(broca_session_loop::spend_limit::spending_unsettled_error())
+                    }
+                    Boundary::Check(wait)
+                        if wait.expired((self.now_ms)()) && !self.linked_payer() =>
+                    {
+                        Some(CheckWait::unavailable())
+                    }
+                    _ => None,
+                };
+                if let Some(error) = error {
+                    self.record_terminal_error(&id, &error).await;
                     if self.session.poisoned() || self.unfinished_run().is_some() {
                         if let Some(timer) = self.spend_limit_timer.as_mut() {
                             timer.wake_ms = (self.now_ms)().saturating_add(1_000);
@@ -598,6 +683,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .expect("the pause owns the latest run");
         match self.recovery_start(run) {
             Ok(start) => {
+                self.stage_waiting_decline();
                 self.start_run(start, None, None, StoreRunMode::RecheckSpendLimit)
                     .await
             }
@@ -606,8 +692,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         if self.run.is_none() {
+            self.clear_waiting_decline();
             self.arm_spend_limit(false).await;
         }
+    }
+
+    pub(super) fn has_unsettled_spending_pause(&self) -> bool {
+        self.unfinished_run()
+            .is_some_and(|run| run.paused == Some(PauseReason::SpendingUnsettled))
     }
 }
 

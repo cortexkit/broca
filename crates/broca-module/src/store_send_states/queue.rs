@@ -103,6 +103,7 @@ struct Noticed {
     opted_in: bool,
     account: Option<Box<AccountWaitState>>,
     services: ServiceWaits,
+    unsettled: Option<(u64, u64)>,
     promoted_into: Option<String>,
 }
 
@@ -114,6 +115,7 @@ impl Noticed {
             opted_in,
             account: None,
             services: ServiceWaits::default(),
+            unsettled: None,
             promoted_into: None,
         }
     }
@@ -129,6 +131,10 @@ impl Noticed {
             opted_in: pending.wait_for_account == Some(true),
             account: pending.account_wait.clone(),
             services: ServiceWaits::from(pending),
+            unsettled: pending
+                .spend_retry
+                .as_ref()
+                .map(|retry| (retry.first_wait_ms(), retry.deadline_ms())),
             promoted_into: pending.promoted_into.clone(),
         }
     }
@@ -140,6 +146,7 @@ impl Noticed {
             promoted_into: self.promoted_into.as_deref(),
             services: self.services,
             account_wait: self.account.as_deref(),
+            unsettled: self.unsettled,
         }
     }
 
@@ -439,6 +446,7 @@ impl WaitQueue {
             Record::QueuedSpendRetry(retry) => {
                 self.change_wait(retry.submission_id(), now, |noticed| {
                     noticed.services.clear_active();
+                    noticed.unsettled = Some((retry.first_wait_ms(), retry.deadline_ms()));
                 })
             }
             Record::StepSpendQuestion(_) | Record::ModelChange(_) | Record::KeySearch(_) => None,

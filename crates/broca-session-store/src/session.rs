@@ -56,6 +56,8 @@ pub enum SessionError {
     InvalidModelChoice(DecodeError),
     /// Saved admission evidence was attached to the wrong pause. Nothing was published.
     InvalidRoutingAdmission(crate::record::InvalidRoutingAdmission),
+    /// An unsettled spending pause contradicts its saved wait. Nothing was published.
+    InvalidUnsettledWait(DecodeError),
     /// Invalid prepaid refusal evidence supplied for a write. Nothing was published.
     InvalidPrepaidRefusal(DecodeError),
     /// An answer-check append was refused before any record or feature was written.
@@ -1380,6 +1382,7 @@ impl<B: SessionBackend> Session<B> {
                 head: &head,
                 key: &key,
                 log: &open.change,
+                end: None,
                 kept: None,
             };
             Box::pin(selected_turn::fold_log(
@@ -1484,6 +1487,7 @@ impl<B: SessionBackend> Session<B> {
             head: &self.head,
             key: &self.key,
             log: &self.log,
+            end: self.viewed_log_len,
             kept: None,
         }
     }
@@ -1715,6 +1719,13 @@ impl<B: SessionBackend> Session<B> {
         }
         if spend_check_waits || records.iter().any(store_features::record_is_spend_check) {
             self.require_record_feature(broca_records::floor::SPEND_CHECK_WAIT_FEATURE)
+                .await?;
+        }
+        if records
+            .iter()
+            .any(store_features::record_is_spending_unsettled)
+        {
+            self.require_record_feature(broca_records::floor::SPENDING_UNSETTLED_FEATURE)
                 .await?;
         }
         // A build that can't read a restore boundary refuses the session once its head names it.
@@ -2243,6 +2254,7 @@ mod enrollment;
 pub use enrollment::EnrollmentOverlay;
 
 mod read;
+mod reading_copy;
 pub use crate::upload_link::{UploadLink, UploadLinkLookup};
 pub use read::SealedConversation;
 mod tail;

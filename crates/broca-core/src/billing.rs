@@ -769,17 +769,24 @@ fn compute_segments_matching(
             BillingEvent::AuthRefrozen {
                 ts_ms,
                 auth_selection,
+                replacement_admission_id,
             } => {
-                if let Some((_, config, ..)) =
+                if let Some((_, config, _, admission_id)) =
                     latest_run.as_ref().and_then(|run| episodes.get_mut(run))
                 {
                     config.auth_selection = Some(auth_selection.clone());
+                    if replacement_admission_id.is_some() {
+                        admission_id.clone_from(replacement_admission_id);
+                    }
                 }
                 if let Some(current) = open.as_mut() {
                     current.pause_candidate = None;
                     closed_retries_used = closed_retries_used.saturating_add(current.retries_used);
                     current.close_segment(false);
                     current.config.auth_selection = Some(auth_selection.clone());
+                    if replacement_admission_id.is_some() {
+                        current.admission_id.clone_from(replacement_admission_id);
+                    }
                     current.freeze_ts_ms = *ts_ms;
                     current.segment_open = true;
                 }
@@ -1191,6 +1198,7 @@ mod tests {
             frame(
                 2,
                 BillingEvent::AuthRefrozen {
+                    replacement_admission_id: None,
                     ts_ms: Some(110),
                     auth_selection: config("anthropic", "claude", Some("apikey:anthropic"))
                         .auth_selection

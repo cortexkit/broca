@@ -1,1 +1,1 @@
-{"code":"routing_unavailable","message":"the routing module chose an account broca did not offer for this send; nothing was written, retry the send","detail":{"reason":"invalid_pick","class":"transient"}}
+{"code":"account_selection_refused","message":"AI Model Routing chose an account that wasn't offered for this message. It wasn't sent and can be sent again.","detail":{"routing_code":"account_selection_unavailable","reason":"invalid_pick","class":"transient","retry_after_s":5,"retry_after_secs":5.0}}

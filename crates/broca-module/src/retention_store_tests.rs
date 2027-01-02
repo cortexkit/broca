@@ -385,6 +385,7 @@ fn store_paused_for(run: &str, ts: u64, reason: PauseReason) -> Record {
         error: None,
         account_limit: None,
         spend_limit: None,
+        unsettled: None,
         routing_admission: None,
     })
 }

@@ -20,11 +20,13 @@ async fn questions(recovered: bool) -> (String, Vec<Value>) {
         &mut rig.writer,
         &budget,
         NewQuestion {
+            credits: false,
             run_id: &run_id,
             step: 1,
             credential: "vault-row",
             estimate: Some(50),
             ordinary_model: true,
+            precheck: super::super::Precheck::Ordinary,
             started: 1000,
             scope: None,
             cancel: &Default::default(),

@@ -863,6 +863,7 @@ async fn recovery_driver_matrix_sends_no_routing_frames_or_stored_observations()
                                 error: None,
                                 account_limit: None,
                                 spend_limit: None,
+                                unsettled: None,
                                 routing_admission: None,
                             })],
                             true,

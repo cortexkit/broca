@@ -96,6 +96,7 @@ impl LostRecord {
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    unsettled: None,
                     routing_admission: None,
                 });
                 (active, end("r"), pause)

@@ -20,6 +20,11 @@ use crate::executor::StoreRunMode;
 /// A read of the session that no actor holds predicts the run's end from this same decision
 /// (`store_status`). A marked run can be left alone or end, but never seals or continues.
 pub(crate) fn recovery_mode(operations: &Operations) -> Option<StoreRunMode> {
+    if operations.run.as_ref().is_some_and(|run| {
+        run.paused == Some(broca_protocol::PauseReason::SpendingUnsettled) && run.cancel.is_none()
+    }) {
+        return None;
+    }
     if let Some(run) = operations
         .run
         .as_ref()

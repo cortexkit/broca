@@ -1,0 +1,1275 @@
+{
+  "model_requests": [
+    {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": "conformance-session:folder-off-traffic",
+          "role": "system"
+        },
+        {
+          "content": "first prompt. [conformance-session:folder-off-traffic]",
+          "role": "user"
+        }
+      ],
+      "model": "mock/mock-model",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": "conformance-session:folder-off-traffic",
+          "role": "system"
+        },
+        {
+          "content": "first prompt. [conformance-session:folder-off-traffic]",
+          "role": "user"
+        },
+        {
+          "content": "First answer.",
+          "role": "assistant"
+        },
+        {
+          "content": "queued prompt. [conformance-session:folder-off-traffic]",
+          "role": "user"
+        }
+      ],
+      "model": "mock/mock-model",
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    }
+  ],
+  "records": [
+    [
+      1,
+      {
+        "generation": "fixture-id-0",
+        "kind": "WriterOpened"
+      }
+    ],
+    [
+      2,
+      {
+        "kind": "SetupStub",
+        "model": {
+          "model_id": "mock-model",
+          "provider_module_id": "mock"
+        },
+        "parts": [
+          {
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "kind": "Tools"
+          },
+          {
+            "digest": "89e245f19291763853f428d1105c21cec4bff51d144bb93382e0c9749ddd4bb0",
+            "kind": "ResponseFormat"
+          },
+          {
+            "digest": "f03e11f7a369e9a3213e13e0a69d885a08e7c44140b59e4de402299adbc6b51d",
+            "kind": "RenderConfig"
+          }
+        ],
+        "render_key": "2d286b9eef93deacbe6bd003e4929956be33ff8b386a2c260c417945a5fe7f0d",
+        "tool_names": []
+      }
+    ],
+    [
+      3,
+      {
+        "auth_selection": null,
+        "compaction_plan_version": null,
+        "context_limit": null,
+        "hooks": null,
+        "imported_ids": null,
+        "keep_warm": null,
+        "kept_notice": null,
+        "kind": "RunStart",
+        "message_marks": null,
+        "model": {
+          "model_id": "mock-model",
+          "provider_module_id": "mock"
+        },
+        "named_speaker": null,
+        "on_restart": null,
+        "origin": {
+          "kind": "fresh"
+        },
+        "principal": {
+          "kind": "reserved",
+          "module_id": "conformance-owner"
+        },
+        "refusal_schedule": null,
+        "render_identity": null,
+        "renderer_version": 5,
+        "request_identity_digest": "{\"version\":1,\"model\":\"021418f068a0128ca63b2117b45a54b40ea3d41aa2b68dfe0dcfd9b7a28029cc\",\"input\":\"07a32b32758bf7381dea816cc117efe5cdb646331b2d55148d76f51ef1fb9f79\",\"tools\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"policy_allowed\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"tool_choice\":\"d7522ccd58caaccd080ff42fc701046086ea73d690df7b1b597b620e0aa33284\",\"generation\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"budget\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"stop_when\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\"}",
+        "retention_secs": null,
+        "route_decision_id": null,
+        "run_choices": {
+          "config": {
+            "account_limit_pause": true,
+            "computed_tags": {
+              "checkpoint": 0
+            },
+            "context_epoch": 0,
+            "context_management": "none",
+            "generation": {},
+            "mid_run_apply": true,
+            "tool_choice": {
+              "type": "auto"
+            },
+            "tools_were_omitted": true
+          },
+          "record": {
+            "marker_order_version": 2,
+            "sent_by": {
+              "kind": "reserved",
+              "module_id": "conformance-owner"
+            }
+          }
+        },
+        "run_id": "fixture-id-1",
+        "scope": {
+          "owner": {
+            "kind": "reserved",
+            "module_id": "conformance-owner"
+          },
+          "ref": "conformance-plain",
+          "scope_epoch": 1
+        },
+        "seeded": null,
+        "send_id": "first",
+        "service_tier": null,
+        "session_class": null,
+        "setup": [
+          {
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "kind": "Tools"
+          },
+          {
+            "digest": "89e245f19291763853f428d1105c21cec4bff51d144bb93382e0c9749ddd4bb0",
+            "kind": "ResponseFormat"
+          },
+          {
+            "digest": "f03e11f7a369e9a3213e13e0a69d885a08e7c44140b59e4de402299adbc6b51d",
+            "kind": "RenderConfig"
+          }
+        ],
+        "submission_id": null,
+        "title": null,
+        "ts_ms": 0,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      4,
+      {
+        "kind": "Input",
+        "media": [],
+        "message": {
+          "content": [
+            {
+              "text": "conformance-session:folder-off-traffic",
+              "type": "text"
+            }
+          ],
+          "role": "system"
+        },
+        "notice": null,
+        "placement": "RunInput",
+        "pruned": [],
+        "receipt_seq": null,
+        "run_id": "fixture-id-1",
+        "submission_id": null,
+        "tags_v1": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      5,
+      {
+        "kind": "Input",
+        "media": [],
+        "message": {
+          "content": [
+            {
+              "text": "first prompt. [conformance-session:folder-off-traffic]",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "notice": null,
+        "placement": "RunInput",
+        "pruned": [],
+        "receipt_seq": null,
+        "run_id": "fixture-id-1",
+        "submission_id": null,
+        "tags_v1": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      6,
+      {
+        "clean_reply": false,
+        "client_message_id": null,
+        "created_at_ms": 0,
+        "delivery_mode": null,
+        "delivery_tool_call_id": null,
+        "generated_under": null,
+        "kept_notice": null,
+        "kind": "EntryFacts",
+        "legacy_view_seq": null,
+        "marks": null,
+        "mid": "fixture-id-2",
+        "named_speaker": null,
+        "native": false,
+        "no_display_facts": null,
+        "notice": null,
+        "notices": [],
+        "ordinal": 1,
+        "reasoning_summaries": [],
+        "render_tags": false,
+        "rich_ui": null,
+        "run_id": "fixture-id-1",
+        "runner_tag_base": 0,
+        "send_id": "first",
+        "sender": "conformance-owner",
+        "tag_base": 0,
+        "usage": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      7,
+      {
+        "clean_reply": false,
+        "client_message_id": null,
+        "created_at_ms": 0,
+        "delivery_mode": null,
+        "delivery_tool_call_id": null,
+        "generated_under": null,
+        "kept_notice": null,
+        "kind": "EntryFacts",
+        "legacy_view_seq": null,
+        "marks": null,
+        "mid": "fixture-id-3",
+        "named_speaker": null,
+        "native": false,
+        "no_display_facts": null,
+        "notice": null,
+        "notices": [],
+        "ordinal": 2,
+        "reasoning_summaries": [],
+        "render_tags": false,
+        "rich_ui": null,
+        "run_id": "fixture-id-1",
+        "runner_tag_base": 0,
+        "send_id": "first",
+        "sender": "conformance-owner",
+        "tag_base": 0,
+        "usage": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      8,
+      {
+        "kind": "StepStart",
+        "mid": "fixture-id-4",
+        "run_id": "fixture-id-1",
+        "step_id": 1
+      }
+    ],
+    [
+      9,
+      {
+        "delivery": null,
+        "input": [
+          {
+            "content": [
+              {
+                "text": "conformance-session:folder-off-traffic",
+                "type": "text"
+              }
+            ],
+            "role": "system"
+          },
+          {
+            "content": [
+              {
+                "text": "queued prompt. [conformance-session:folder-off-traffic]",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "kept_notice": null,
+        "kind": "QueuedSend",
+        "media": [],
+        "message_marks": null,
+        "named_speaker": null,
+        "receipt": {
+          "principal": {
+            "kind": "reserved",
+            "module_id": "conformance-owner"
+          },
+          "request_identity_digest": "{\"version\":1,\"model\":\"021418f068a0128ca63b2117b45a54b40ea3d41aa2b68dfe0dcfd9b7a28029cc\",\"input\":\"2f4ad24d1be3d5292bf37587c8e0d83bb24e4d9d33c9a4492633b91bef06521f\",\"tools\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"policy_allowed\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"tool_choice\":\"d7522ccd58caaccd080ff42fc701046086ea73d690df7b1b597b620e0aa33284\",\"generation\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"budget\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"stop_when\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\"}",
+          "sent_by": {
+            "kind": "reserved",
+            "module_id": "conformance-owner"
+          }
+        },
+        "request": {
+          "generation": {},
+          "model": {
+            "model_id": "mock-model",
+            "provider_module_id": "mock"
+          },
+          "policy_allowed": [],
+          "service_tier_level": null,
+          "stop_when": [],
+          "tool_choice": {
+            "type": "auto"
+          }
+        },
+        "send_id": "queued",
+        "setup": [],
+        "submission_id": "fixture-id-5",
+        "ts_ms": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      10,
+      {
+        "attempt": 0,
+        "attempt_id": "fixture-id-6",
+        "billing": null,
+        "first_content_at_ms": 0,
+        "http_status": 200,
+        "kind": "Attempt",
+        "last_content_at_ms": 0,
+        "outcome": "complete",
+        "reached_cache": true,
+        "request_body_len": 265,
+        "request_body_sha256": "ed35e83af442bfa4bd244cdbf6712baa8b448720fd4b3122ab3a475b2f465f40",
+        "requested_cache_ttl_ms": null,
+        "response_body_len": 525,
+        "response_body_sha256": "d1d579f56989a7ae0ee98bffe925131768a5ca6b76050744120ab26223f3273f",
+        "run_id": "fixture-id-1",
+        "sent_at_ms": 0,
+        "served_account_ref": null,
+        "signed_floor": null,
+        "step_id": 1,
+        "system_digest": "c621ddf925e200261fef0a570f3a9a6265e29786a436947b73975b95f879b4c4",
+        "telemetry": {
+          "content_bytes": 173,
+          "content_type": "text/event-stream",
+          "event_types": [
+            {
+              "bytes": 487,
+              "count": 3,
+              "event_type": "message"
+            },
+            {
+              "bytes": 6,
+              "count": 1,
+              "event_type": "[DONE]"
+            }
+          ],
+          "events_after_last_content": 2,
+          "non_content_bytes": 320,
+          "non_content_bytes_after_last_content": 154,
+          "service_tiers": {
+            "applied": "standard"
+          }
+        },
+        "tools_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "transport": "https",
+        "ts_ms": 0
+      }
+    ],
+    [
+      11,
+      {
+        "budget_finalize": null,
+        "kind": "Assistant",
+        "last_content_at_ms": null,
+        "message": {
+          "content": [
+            {
+              "text": "First answer.",
+              "type": "text"
+            }
+          ],
+          "origin": {
+            "model_id": "mock-model",
+            "provider_module_id": "mock"
+          },
+          "role": "assistant"
+        },
+        "provider_message_id": "chatcmpl-folder-off-traffic-0",
+        "pruned": [],
+        "run_id": "fixture-id-1",
+        "step_id": 1,
+        "tags_v1": null,
+        "usage": {},
+        "written_at_ms": 0
+      }
+    ],
+    [
+      12,
+      {
+        "budget_finalize": null,
+        "by_model": [
+          {
+            "model": "mock-model",
+            "provider": "mock",
+            "usage": {},
+            "variant": null
+          }
+        ],
+        "call_count": 0,
+        "fallback": null,
+        "finish_reason": "other",
+        "hooks": null,
+        "kind": "StepEnd",
+        "limiting_stop_met": null,
+        "retries_used": 0,
+        "run_id": "fixture-id-1",
+        "service_tier_used": null,
+        "speed_used": null,
+        "step_id": 1,
+        "stop_met": null,
+        "total_usage": null,
+        "usage": {}
+      }
+    ],
+    [
+      13,
+      {
+        "clean_reply": false,
+        "client_message_id": null,
+        "created_at_ms": 0,
+        "delivery_mode": null,
+        "delivery_tool_call_id": null,
+        "generated_under": null,
+        "kept_notice": null,
+        "kind": "EntryFacts",
+        "legacy_view_seq": null,
+        "marks": null,
+        "mid": "fixture-id-4",
+        "named_speaker": null,
+        "native": true,
+        "no_display_facts": null,
+        "notice": null,
+        "notices": [],
+        "ordinal": 3,
+        "reasoning_summaries": [],
+        "render_tags": false,
+        "rich_ui": null,
+        "run_id": "fixture-id-1",
+        "runner_tag_base": 0,
+        "send_id": null,
+        "sender": null,
+        "tag_base": 0,
+        "usage": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      14,
+      {
+        "error": null,
+        "interrupt_reason": null,
+        "kind": "RunEnd",
+        "reason": "completed",
+        "retries_used": 0,
+        "run_id": "fixture-id-1",
+        "ts_ms": 0,
+        "usage": {}
+      }
+    ],
+    [
+      15,
+      {
+        "kind": "Billed",
+        "run_id": "fixture-id-1"
+      }
+    ],
+    [
+      16,
+      {
+        "auth_selection": null,
+        "compaction_plan_version": null,
+        "context_limit": null,
+        "hooks": null,
+        "imported_ids": null,
+        "keep_warm": null,
+        "kept_notice": null,
+        "kind": "RunStart",
+        "message_marks": null,
+        "model": {
+          "model_id": "mock-model",
+          "provider_module_id": "mock"
+        },
+        "named_speaker": null,
+        "on_restart": null,
+        "origin": {
+          "kind": "fresh"
+        },
+        "principal": {
+          "kind": "reserved",
+          "module_id": "conformance-owner"
+        },
+        "refusal_schedule": null,
+        "render_identity": null,
+        "renderer_version": 5,
+        "request_identity_digest": "{\"version\":1,\"model\":\"021418f068a0128ca63b2117b45a54b40ea3d41aa2b68dfe0dcfd9b7a28029cc\",\"input\":\"2f4ad24d1be3d5292bf37587c8e0d83bb24e4d9d33c9a4492633b91bef06521f\",\"tools\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"policy_allowed\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"tool_choice\":\"d7522ccd58caaccd080ff42fc701046086ea73d690df7b1b597b620e0aa33284\",\"generation\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"budget\":\"74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b\",\"stop_when\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\"}",
+        "retention_secs": null,
+        "route_decision_id": null,
+        "run_choices": {
+          "config": {
+            "account_limit_pause": true,
+            "computed_tags": {
+              "checkpoint": 0
+            },
+            "context_epoch": 0,
+            "context_management": "none",
+            "generation": {},
+            "mid_run_apply": true,
+            "tool_choice": {
+              "type": "auto"
+            },
+            "tools_were_omitted": true
+          },
+          "record": {
+            "marker_order_version": 2,
+            "sent_by": {
+              "kind": "reserved",
+              "module_id": "conformance-owner"
+            }
+          }
+        },
+        "run_id": "fixture-id-7",
+        "scope": {
+          "owner": {
+            "kind": "reserved",
+            "module_id": "conformance-owner"
+          },
+          "ref": "conformance-plain",
+          "scope_epoch": 1
+        },
+        "seeded": null,
+        "send_id": "queued",
+        "service_tier": null,
+        "session_class": null,
+        "setup": [
+          {
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "kind": "Tools"
+          },
+          {
+            "digest": "89e245f19291763853f428d1105c21cec4bff51d144bb93382e0c9749ddd4bb0",
+            "kind": "ResponseFormat"
+          },
+          {
+            "digest": "f03e11f7a369e9a3213e13e0a69d885a08e7c44140b59e4de402299adbc6b51d",
+            "kind": "RenderConfig"
+          }
+        ],
+        "submission_id": "fixture-id-5",
+        "title": null,
+        "ts_ms": 0,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      17,
+      {
+        "kind": "Input",
+        "media": [],
+        "message": {
+          "content": [
+            {
+              "text": "queued prompt. [conformance-session:folder-off-traffic]",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "notice": null,
+        "placement": "RunInput",
+        "pruned": [],
+        "receipt_seq": null,
+        "run_id": "fixture-id-7",
+        "submission_id": null,
+        "tags_v1": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      18,
+      {
+        "clean_reply": false,
+        "client_message_id": null,
+        "created_at_ms": 0,
+        "delivery_mode": null,
+        "delivery_tool_call_id": null,
+        "generated_under": null,
+        "kept_notice": null,
+        "kind": "EntryFacts",
+        "legacy_view_seq": null,
+        "marks": null,
+        "mid": "fixture-id-8",
+        "named_speaker": null,
+        "native": false,
+        "no_display_facts": null,
+        "notice": null,
+        "notices": [],
+        "ordinal": 4,
+        "reasoning_summaries": [],
+        "render_tags": false,
+        "rich_ui": null,
+        "run_id": "fixture-id-7",
+        "runner_tag_base": 0,
+        "send_id": "queued",
+        "sender": "conformance-owner",
+        "tag_base": 0,
+        "usage": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      19,
+      {
+        "kind": "StepStart",
+        "mid": "fixture-id-9",
+        "run_id": "fixture-id-7",
+        "step_id": 1
+      }
+    ],
+    [
+      20,
+      {
+        "attempt": 0,
+        "attempt_id": "fixture-id-10",
+        "billing": null,
+        "first_content_at_ms": 0,
+        "http_status": 200,
+        "kind": "Attempt",
+        "last_content_at_ms": 0,
+        "outcome": "complete",
+        "reached_cache": true,
+        "request_body_len": 396,
+        "request_body_sha256": "66f1cd7fd5b2c08aa53f259a7aab065fec0c9b116620526013a2f4cf615fc849",
+        "requested_cache_ttl_ms": null,
+        "response_body_len": 526,
+        "response_body_sha256": "c914bf0af5cbfb4466afec903dd40c02b322d267bf4f6c9e15984dafa1201e82",
+        "run_id": "fixture-id-7",
+        "sent_at_ms": 0,
+        "served_account_ref": null,
+        "signed_floor": null,
+        "step_id": 1,
+        "system_digest": "c621ddf925e200261fef0a570f3a9a6265e29786a436947b73975b95f879b4c4",
+        "telemetry": {
+          "cache_evidence": {
+            "account_changed": false,
+            "cache_ttl_ms": null,
+            "compared_to": "fixture-id-11:10",
+            "extends_previous": true,
+            "first_divergence": null,
+            "idle_gap_ms": 0,
+            "model_changed": false,
+            "previous_last_breakpoint": null,
+            "ttl_kind": "implicit",
+            "view": null
+          },
+          "content_bytes": 174,
+          "content_type": "text/event-stream",
+          "event_types": [
+            {
+              "bytes": 488,
+              "count": 3,
+              "event_type": "message"
+            },
+            {
+              "bytes": 6,
+              "count": 1,
+              "event_type": "[DONE]"
+            }
+          ],
+          "events_after_last_content": 2,
+          "non_content_bytes": 320,
+          "non_content_bytes_after_last_content": 154,
+          "service_tiers": {
+            "applied": "standard"
+          }
+        },
+        "tools_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "transport": "https",
+        "ts_ms": 0
+      }
+    ],
+    [
+      21,
+      {
+        "budget_finalize": null,
+        "kind": "Assistant",
+        "last_content_at_ms": null,
+        "message": {
+          "content": [
+            {
+              "text": "Second answer.",
+              "type": "text"
+            }
+          ],
+          "origin": {
+            "model_id": "mock-model",
+            "provider_module_id": "mock"
+          },
+          "role": "assistant"
+        },
+        "provider_message_id": "chatcmpl-folder-off-traffic-1",
+        "pruned": [],
+        "run_id": "fixture-id-7",
+        "step_id": 1,
+        "tags_v1": null,
+        "usage": {},
+        "written_at_ms": 0
+      }
+    ],
+    [
+      22,
+      {
+        "budget_finalize": null,
+        "by_model": [
+          {
+            "model": "mock-model",
+            "provider": "mock",
+            "usage": {},
+            "variant": null
+          }
+        ],
+        "call_count": 0,
+        "fallback": null,
+        "finish_reason": "other",
+        "hooks": null,
+        "kind": "StepEnd",
+        "limiting_stop_met": null,
+        "retries_used": 0,
+        "run_id": "fixture-id-7",
+        "service_tier_used": null,
+        "speed_used": null,
+        "step_id": 1,
+        "stop_met": null,
+        "total_usage": null,
+        "usage": {}
+      }
+    ],
+    [
+      23,
+      {
+        "clean_reply": false,
+        "client_message_id": null,
+        "created_at_ms": 0,
+        "delivery_mode": null,
+        "delivery_tool_call_id": null,
+        "generated_under": null,
+        "kept_notice": null,
+        "kind": "EntryFacts",
+        "legacy_view_seq": null,
+        "marks": null,
+        "mid": "fixture-id-9",
+        "named_speaker": null,
+        "native": true,
+        "no_display_facts": null,
+        "notice": null,
+        "notices": [],
+        "ordinal": 5,
+        "reasoning_summaries": [],
+        "render_tags": false,
+        "rich_ui": null,
+        "run_id": "fixture-id-7",
+        "runner_tag_base": 0,
+        "send_id": null,
+        "sender": null,
+        "tag_base": 0,
+        "usage": null,
+        "written_at_ms": 0
+      }
+    ],
+    [
+      24,
+      {
+        "error": null,
+        "interrupt_reason": null,
+        "kind": "RunEnd",
+        "reason": "completed",
+        "retries_used": 0,
+        "run_id": "fixture-id-7",
+        "ts_ms": 0,
+        "usage": {}
+      }
+    ],
+    [
+      25,
+      {
+        "kind": "Billed",
+        "run_id": "fixture-id-7"
+      }
+    ]
+  ],
+  "wire": [
+    {
+      "reply": {
+        "result": {
+          "baseline": {
+            "accepted_generation": 0,
+            "applied_generation": 0,
+            "cache": {
+              "warm": "unsupported"
+            },
+            "items": [],
+            "rungs": {
+              "system_text": [
+                "on_prefix_rebuild",
+                "on_next_view",
+                "immediately"
+              ],
+              "tools": [
+                "on_prefix_rebuild",
+                "on_next_view",
+                "immediately"
+              ]
+            },
+            "session_capabilities": {
+              "mid_run_apply": true
+            },
+            "tool_names": []
+          },
+          "delivered": {
+            "as": "turn",
+            "ref": "run-sid-Ja8ZPpCM0PMFRuikbVt2u4"
+          },
+          "run_id": "fixture-id-1",
+          "state": "active"
+        }
+      },
+      "request": {
+        "method": "session.send",
+        "params": {
+          "model": {
+            "model": "mock-model",
+            "provider": "mock"
+          },
+          "prompt": "first prompt. [conformance-session:folder-off-traffic]",
+          "send_id": "first",
+          "system": "conformance-session:folder-off-traffic"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "first_ordinal": 1,
+          "head": {
+            "digest": "fixture-id-12",
+            "incarnation": "fixture-id-13",
+            "sub_index": 0,
+            "wal_seq": 8
+          },
+          "history_version": 1,
+          "incarnation": "fixture-id-13",
+          "input": {
+            "attachments": "no"
+          },
+          "last_ordinal": 2,
+          "last_run_state": {
+            "run_id": "fixture-id-1",
+            "state": "active"
+          },
+          "model": {
+            "model": "mock-model",
+            "provider": "mock"
+          },
+          "retention_policy": {
+            "archive_after_days": 0,
+            "backup": false,
+            "keep": "forever",
+            "request_dumps": false
+          },
+          "retention_state": {
+            "source": "runner"
+          },
+          "sealed_formats": {
+            "broca": [
+              "record-fields/v10",
+              "record-fields/v15",
+              "record-fields/v17",
+              "record-fields/v18",
+              "record-fields/v7"
+            ]
+          },
+          "sender": {
+            "interrupt": true,
+            "modes": [
+              "tool_result",
+              "turn_system",
+              "steer",
+              "idle_start"
+            ],
+            "owner": true
+          },
+          "updated_at": 0
+        }
+      },
+      "request": {
+        "method": "session.head",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "state": "pending",
+          "submission_id": "fixture-id-5"
+        }
+      },
+      "request": {
+        "method": "session.send",
+        "params": {
+          "model": {
+            "model": "mock-model",
+            "provider": "mock"
+          },
+          "prompt": "queued prompt. [conformance-session:folder-off-traffic]",
+          "send_id": "queued",
+          "system": "conformance-session:folder-off-traffic"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "state": "pending",
+          "submission_id": "fixture-id-5"
+        }
+      },
+      "request": {
+        "method": "send.status",
+        "params": {
+          "send_id": "queued"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "delivered": {
+            "as": "turn",
+            "ref": "run-sid-gmQw0tuaBMH3QVmyo1l6i3"
+          },
+          "reason": "completed",
+          "run_id": "fixture-id-7",
+          "state": "finished"
+        }
+      },
+      "request": {
+        "method": "session.send",
+        "params": {
+          "model": {
+            "model": "mock-model",
+            "provider": "mock"
+          },
+          "prompt": "queued prompt. [conformance-session:folder-off-traffic]",
+          "send_id": "queued",
+          "system": "conformance-session:folder-off-traffic"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "first_ordinal": 1,
+          "head": {
+            "digest": "fixture-id-14",
+            "incarnation": "fixture-id-13",
+            "sub_index": 0,
+            "wal_seq": 24
+          },
+          "history_version": 1,
+          "incarnation": "fixture-id-13",
+          "input": {
+            "attachments": "unknown"
+          },
+          "last_ordinal": 5,
+          "last_run_state": {
+            "reason": "completed",
+            "run_id": "fixture-id-7",
+            "state": "completed"
+          },
+          "model": {
+            "model": "mock-model",
+            "provider": "mock"
+          },
+          "retention_policy": {
+            "archive_after_days": 0,
+            "backup": false,
+            "keep": "forever",
+            "request_dumps": false
+          },
+          "retention_state": {
+            "source": "runner"
+          },
+          "sealed_formats": {
+            "broca": [
+              "record-fields/v10",
+              "record-fields/v15",
+              "record-fields/v17",
+              "record-fields/v18",
+              "record-fields/v7"
+            ]
+          },
+          "sender": {
+            "interrupt": true,
+            "modes": [
+              "tool_result",
+              "turn_system",
+              "steer",
+              "idle_start"
+            ],
+            "owner": true
+          },
+          "updated_at": 0,
+          "usage": {
+            "by_model": [
+              {
+                "model": "mock-model",
+                "provider": "mock",
+                "steps": 2,
+                "unreported_steps": 2
+              }
+            ],
+            "since": "run-sid-Ja8ZPpCM0PMFRuikbVt2u4",
+            "steps": 2,
+            "unreported_steps": 2
+          }
+        }
+      },
+      "request": {
+        "method": "session.head",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "delivered": {
+            "as": "turn",
+            "ref": "run-sid-gmQw0tuaBMH3QVmyo1l6i3"
+          },
+          "reason": "completed",
+          "run_id": "fixture-id-7",
+          "state": "finished"
+        }
+      },
+      "request": {
+        "method": "send.status",
+        "params": {
+          "send_id": "queued"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "final_message": {
+            "mid": "fixture-id-9",
+            "ordinal": 5,
+            "text": "Second answer."
+          },
+          "run_id": "fixture-id-7",
+          "state": "completed",
+          "usage": {
+            "by_model": [
+              {
+                "model": "mock-model",
+                "provider": "mock",
+                "steps": 1,
+                "unreported_steps": 1
+              }
+            ],
+            "steps": 1,
+            "unreported_steps": 1
+          }
+        }
+      },
+      "request": {
+        "method": "run.result",
+        "params": {
+          "run_id": "fixture-id-7"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "head": {
+            "digest": "fixture-id-14",
+            "incarnation": "fixture-id-13",
+            "sub_index": 0,
+            "wal_seq": 24
+          },
+          "history_version": 1,
+          "incarnation": "fixture-id-13",
+          "lineage_state": {
+            "last_run_id": "run-sid-gmQw0tuaBMH3QVmyo1l6i3",
+            "reason": "completed",
+            "state": "completed",
+            "usage": {}
+          },
+          "messages": [
+            {
+              "message": {
+                "content": [
+                  {
+                    "text": "conformance-session:folder-off-traffic",
+                    "type": "text"
+                  }
+                ],
+                "role": "system"
+              },
+              "mid": "fixture-id-2",
+              "ordinal": 1,
+              "part_keys": [
+                "m0#0"
+              ],
+              "role": "system",
+              "run": {
+                "episode": "run-sid-Ja8ZPpCM0PMFRuikbVt2u4",
+                "final": false,
+                "run_id": "fixture-id-1"
+              },
+              "written_at": 0
+            },
+            {
+              "message": {
+                "content": [
+                  {
+                    "text": "first prompt. [conformance-session:folder-off-traffic]",
+                    "type": "text"
+                  }
+                ],
+                "role": "user"
+              },
+              "mid": "fixture-id-3",
+              "ordinal": 2,
+              "part_keys": [
+                "m1#0"
+              ],
+              "role": "user",
+              "run": {
+                "episode": "run-sid-Ja8ZPpCM0PMFRuikbVt2u4",
+                "final": false,
+                "run_id": "fixture-id-1"
+              },
+              "written_at": 0
+            },
+            {
+              "message": {
+                "content": [
+                  {
+                    "text": "First answer.",
+                    "type": "text"
+                  }
+                ],
+                "origin": {
+                  "model_id": "mock-model",
+                  "provider_module_id": "mock"
+                },
+                "role": "assistant"
+              },
+              "mid": "fixture-id-4",
+              "ordinal": 3,
+              "part_keys": [
+                "m2#0"
+              ],
+              "role": "assistant",
+              "run": {
+                "episode": "run-sid-Ja8ZPpCM0PMFRuikbVt2u4",
+                "final": true,
+                "run_id": "fixture-id-1"
+              },
+              "written_at": 0
+            },
+            {
+              "message": {
+                "content": [
+                  {
+                    "text": "queued prompt. [conformance-session:folder-off-traffic]",
+                    "type": "text"
+                  }
+                ],
+                "role": "user"
+              },
+              "mid": "fixture-id-8",
+              "ordinal": 4,
+              "part_keys": [
+                "m3#0"
+              ],
+              "role": "user",
+              "run": {
+                "episode": "run-sid-gmQw0tuaBMH3QVmyo1l6i3",
+                "final": false,
+                "run_id": "fixture-id-7"
+              },
+              "written_at": 0
+            },
+            {
+              "message": {
+                "content": [
+                  {
+                    "text": "Second answer.",
+                    "type": "text"
+                  }
+                ],
+                "origin": {
+                  "model_id": "mock-model",
+                  "provider_module_id": "mock"
+                },
+                "role": "assistant"
+              },
+              "mid": "fixture-id-9",
+              "ordinal": 5,
+              "part_keys": [
+                "m4#0"
+              ],
+              "role": "assistant",
+              "run": {
+                "episode": "run-sid-gmQw0tuaBMH3QVmyo1l6i3",
+                "final": true,
+                "run_id": "fixture-id-7"
+              },
+              "written_at": 0
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "session.read",
+        "params": {
+          "from_ordinal": 0
+        }
+      }
+    }
+  ]
+}

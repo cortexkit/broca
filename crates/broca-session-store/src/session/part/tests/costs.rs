@@ -59,3 +59,87 @@ fn opening_and_paging_cost_the_same_at_any_length(cipher: Cipher) {
     ];
     assert_eq!(costs, [short, long], "at 100 and at 5,000 messages");
 }
+
+/// How long pages of a part on disk take, for a look at a change of this path:
+/// `cargo test --release -p broca-session-store --lib costs::how -- --ignored --nocapture`.
+#[test]
+#[ignore = "it measures and checks nothing"]
+fn how_long_pages_of_a_part_take() {
+    let root = std::env::temp_dir().join(format!("broca-part-reads-{}", std::process::id()));
+    let backend = crate::backend::LocalBackend::new(&root);
+    let line = "    let value = read(path).map_err(|error| refused(error))?;\n";
+    let cipher = Cipher::XChaCha20Poly1305;
+    const ROUNDS: u64 = 1_500;
+    const BATCH: u64 = 25;
+    block_on(async {
+        let mut session = create(&backend, cipher).await;
+        session.append(&[setup()], false).await.unwrap();
+        for batch in 0..ROUNDS / BATCH {
+            rounds(
+                &mut session,
+                batch * BATCH..(batch + 1) * BATCH,
+                &line.repeat(70),
+            )
+            .await;
+            if batch > 0 {
+                seal_before(&mut session, batch * BATCH).await;
+            }
+        }
+        let named = session.sealed_part().await.unwrap().unwrap();
+        let median = |mut took: Vec<std::time::Duration>| {
+            took.sort();
+            (took[took.len() / 2], took[0])
+        };
+        macro_rules! time {
+            ($name:expr, $read:expr) => {{
+                let mut took = Vec::new();
+                for _ in 0..40 {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box($read);
+                    took.push(started.elapsed());
+                }
+                let (median, best) = median(took);
+                println!("{}: median {median:?}, best {best:?}", $name);
+            }};
+        }
+        time!(
+            "messages: open the part",
+            SealedPart::open(&backend, &deployment(cipher), &named)
+                .await
+                .unwrap()
+        );
+        let part = SealedPart::open(&backend, &deployment(cipher), &named)
+            .await
+            .unwrap();
+        for count in [1, 100, 400] {
+            time!(
+                format!("messages: {count} of the part"),
+                part.entries(2_001, PageDirection::Forward, count)
+                    .await
+                    .unwrap()
+            );
+            time!(
+                format!("messages: facts of {count}"),
+                part.facts_back(2_001, count).await.unwrap()
+            );
+        }
+        let (at, window) = (session.position(), session.conversation.window_start()..);
+        let window = window
+            .take_while(|ordinal| session.conversation.window_message(*ordinal).is_some())
+            .count();
+        time!(
+            format!(
+                "messages: load the open window of {window}, {} KB",
+                at.len >> 10
+            ),
+            Session::view_at(&backend, addr(), &triple(), &deployment(cipher), &at)
+                .await
+                .unwrap()
+        );
+        time!(
+            format!("messages: copy the open window of {window}"),
+            session.copy_for_reading(&backend).unwrap()
+        );
+    });
+    let _ = std::fs::remove_dir_all(root);
+}

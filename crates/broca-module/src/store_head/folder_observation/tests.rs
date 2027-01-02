@@ -224,7 +224,7 @@ async fn restrictions_without_selector_save_survive_reopen() {
     rig.record_path(7, &old).await;
     assert_eq!(
         rig.answer(pending(7, &old), Start::Existing).await,
-        Err(Refusal::ParentPending)
+        Ok(Selected::Path(old.clone()))
     );
     let rig = rig.reopen().await;
     let row = rig.row().await;
@@ -286,7 +286,7 @@ async fn pending_installs_unusable_stamps_and_comparisons_keep_exact_spelling() 
     for epoch in [7, 8] {
         assert_eq!(
             rig.answer(pending(epoch, &dir), Start::Existing).await,
-            Err(Refusal::ParentPending)
+            Ok(Selected::Path(dir.clone()))
         );
         let value = rig.row().await.value;
         assert_eq!(value.history, StoredHistory::Had);
@@ -368,35 +368,29 @@ async fn probes_distinguish_directories_files_absence_and_unchecked_io() {
     assert_eq!(rig.offline().await, Ok(Selected::Path(dir)));
 }
 
+/// Left behind by an earlier chat at the address, or damaged: either way it isn't evidence about
+/// this chat, and it must not refuse its starts for good.
 #[tokio::test]
-async fn begin_distinguishes_mismatched_and_unreadable_rows() {
+async fn begin_forgets_a_record_of_another_chat_and_one_that_cannot_be_read() {
     let rig = Rig::new().await;
     let dir = rig.dir("valid");
     rig.record_path(7, &dir).await;
     let mut another = rig.identity.clone();
     another.incarnation = [2; 16];
     drop(rig.lifetime);
-    let lease = rig.kernel.claim(another.clone()).await.unwrap();
-    assert!(matches!(
-        rig.kernel.begin(another, &lease).await,
-        Err(Refusal::IdentityMismatch)
-    ));
-    drop(lease);
-    let rig = Rig::open(rig.path, rig.identity).await;
-    assert_eq!(rig.offline().await, Ok(Selected::Path(dir.clone())));
-    let writer = rig.writer();
-    writer
-        .execute(
-            "UPDATE session_folder_observations SET owner_json = 'not json'",
-            [],
-        )
-        .unwrap();
-    assert!(matches!(
-        rig.kernel.begin(rig.identity.clone(), &rig.lifetime).await,
-        Err(Refusal::Unreadable)
-    ));
-    drop(writer);
-    assert!(rig.kernel.invalidate(&rig.lifetime).await.unwrap());
-    let rig = rig.reopen().await;
-    rig.record_path(7, &dir).await;
+    let mut rig = Rig::open(rig.path, another).await;
+    for left_over in [
+        None,
+        Some("UPDATE session_folder_observations SET owner_json = 'not json'"),
+    ] {
+        if let Some(damage) = left_over {
+            assert_eq!(rig.writer().execute(damage, []).unwrap(), 1);
+        }
+        assert!(rig.begin().await.row.is_none());
+        rig = rig.reopen().await;
+        assert!(rig.begin().await.row.is_none(), "the record is gone");
+        assert_eq!(rig.offline().await, Err(Refusal::Wait));
+        rig.record_path(8, &dir).await;
+        assert_eq!(rig.offline().await, Ok(Selected::Path(dir.clone())));
+    }
 }

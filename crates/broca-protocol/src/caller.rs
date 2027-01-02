@@ -461,6 +461,8 @@ pub enum PauseReason {
     SpendLimit,
     /// The spending service has not answered; no limit decision has been made.
     SpendCheck,
+    /// Earlier spending is still being added up; no limit decision has been made.
+    SpendingUnsettled,
 }
 
 impl PauseReason {
@@ -473,6 +475,7 @@ impl PauseReason {
             PauseReason::ToolHeld => "tool_held",
             PauseReason::SpendLimit => "spend_limit",
             PauseReason::SpendCheck => "spend_check",
+            PauseReason::SpendingUnsettled => "spending_unsettled",
         }
     }
 }

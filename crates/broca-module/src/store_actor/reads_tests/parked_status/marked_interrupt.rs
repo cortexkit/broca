@@ -37,6 +37,7 @@ async fn marked_interrupt_cold_status_recovers_the_first_readable_interrupt() {
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })];
             for (id, is_marked, present) in

@@ -229,13 +229,24 @@ impl BillingInput {
                 ts_ms: refrozen.ts_ms,
                 frozen_render_config: refrozen.render_config.clone(),
             }),
-            Record::AuthRefrozen(refrozen) => Some(BillingEvent::AuthRefrozen {
-                ts_ms: refrozen.ts_ms,
-                auth_selection: decode(
+            Record::AuthRefrozen(refrozen) => {
+                let auth_selection: broca_records::record::AuthSelection = decode(
                     refrozen.auth_selection.clone(),
                     "a refreeze's auth selection",
-                )?,
-            }),
+                )?;
+                let replacement_admission_id = refrozen.replaces.as_ref().and_then(|_| {
+                    auth_selection
+                        .account_decision
+                        .as_ref()?
+                        .admission_id
+                        .clone()
+                });
+                Some(BillingEvent::AuthRefrozen {
+                    ts_ms: refrozen.ts_ms,
+                    auth_selection,
+                    replacement_admission_id,
+                })
+            }
             Record::ModelChange(change) if changed => {
                 let entry = self
                     .settings

@@ -1,4 +1,7 @@
 use super::{ResultOfCheck, RunBudget, SessionScope, Writer};
+
+#[cfg(test)]
+mod tests;
 use crate::payer_confirmation::PayerPermit;
 use crate::payer_wait::{Outcome, Wait};
 use crate::run::{spend_limit, LoopError, Seams};

@@ -25,13 +25,17 @@ pub(crate) mod approval_test_owner;
 mod exact;
 mod extra;
 mod first_step;
+mod key_search;
 mod paid_move;
+mod repeat;
 mod run_names;
 mod wait;
+pub(crate) use exact::step_question_params;
 pub use exact::{ExactPayer, SpendCheckOwner, SpendCheckReply, SpendCheckStamp, TrackerDamage};
 pub use extra::{check_call, CallQuestion, CallSpendContext, LateCallHolds, SpendUnavailable};
 pub use first_step::FirstStepGrant;
-pub use wait::{check_deadline, CheckWait};
+pub use repeat::{RepeatedDecline, RepeatedHold, StepRepeat, WaitingStepQuestion};
+pub use wait::{check_deadline, spending_unsettled_error, CheckWait};
 
 /// How long a spending check may take, including hold recovery and extension. On an outage, an
 /// ordinary run may dispatch unchecked, but a marked placement needs an answer about the send.
@@ -283,6 +287,10 @@ pub trait BudgetOwner: Send + Sync {
         self.removed().await
     }
     fn rates(&self, catalog_provider: &str, model: &str) -> Option<CostSchedule>;
+
+    fn credit_price(&self, _request: crate::paid_extras::CreditRequest<'_>) -> Option<u64> {
+        None
+    }
     /// Rates for one standard step, including any separately quoted reasoning
     /// at this prompt size. A flat schedule needs no additional lookup.
     fn step_rates(&self, provider: &str, model: &str, _context: u64) -> Option<CostSchedule> {
@@ -400,12 +408,28 @@ pub trait BudgetOwner: Send + Sync {
     }
     /// True for an acknowledged release, or for a linked release that was handed off.
     async fn release(&self, release: HoldRelease<'_>) -> bool;
+
+    /// Return a hold that no provider could have used, to its original issuer only.
+    async fn release_unused_at(&self, run_id: &str, hold_id: &str, issuer: &str) -> bool {
+        self.release(HoldRelease {
+            issuer: Some(issuer),
+            dispatch: ModelDispatch::NothingSent,
+            ..HoldRelease::ordinary(run_id, hold_id)
+        })
+        .await
+    }
 }
 
 #[derive(Default)]
 struct State {
     hold_id: Option<String>,
     hold_issuer: Option<String>,
+    replacement_placement: Option<String>,
+    settled_key_replacements: std::collections::BTreeSet<String>,
+    key_search_refusal: Option<(
+        Box<broca_session_store::record::StepSpendQuestion>,
+        broca_protocol::json::Json,
+    )>,
     hold_expires_at_ms: Option<u64>,
     first_step: Option<(String, FirstStepGrant)>,
     named_target: run_names::Targets,
@@ -414,6 +438,7 @@ struct State {
     exact_step: bool,
     exact_owner: Option<SpendCheckOwner>,
     exact_limit_question: Option<Box<broca_session_store::record::StepSpendQuestion>>,
+    repeated_decline: Option<(u64, RepeatedDecline)>,
     checked_step: Option<u64>,
     held_request: Option<HeldRequest>,
     latest: Option<SpendLimitReached>,
@@ -723,20 +748,30 @@ impl RunBudget {
         }
     }
 
+    /// The placement begins before its new settings are installed in the fold.
+    pub fn model_placement(&self, admission_id: String) {
+        let _ = self.placement.set(HoldPlacement::Marked(admission_id));
+    }
+
     pub(crate) fn has_usable_placement(&self) -> bool {
         !matches!(self.placement.get(), Some(HoldPlacement::Unusable))
     }
 
     fn is_marked(&self) -> bool {
         matches!(self.placement.get(), Some(HoldPlacement::Marked(_)))
+            || self.state.lock().unwrap().replacement_placement.is_some()
     }
 
     /// The id of the question that opens the run's hold or finds it again.
-    fn hold_request_id<'a>(&'a self, run_id: &'a str) -> Option<&'a str> {
+    fn hold_request_id<'a>(&'a self, run_id: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow;
+        if let Some(id) = self.state.lock().unwrap().replacement_placement.clone() {
+            return Some(Cow::Owned(id));
+        }
         match self.placement.get() {
-            Some(HoldPlacement::Legacy(id) | HoldPlacement::Marked(id)) => Some(id),
+            Some(HoldPlacement::Legacy(id) | HoldPlacement::Marked(id)) => Some(Cow::Borrowed(id)),
             Some(HoldPlacement::Unusable) => None,
-            None => Some(run_id),
+            None => Some(Cow::Borrowed(run_id)),
         }
     }
 
@@ -864,7 +899,7 @@ impl RunBudget {
                     Ok(Ok(Some(account))) => {
                         let lookup = HoldLookup {
                             scope: account.scope,
-                            request: request(hold_request_id, &account.selection, 0),
+                            request: request(&hold_request_id, &account.selection, 0),
                         };
                         self.state.lock().unwrap().last_checked = Some(lookup.clone());
                         lookup
@@ -949,7 +984,7 @@ impl RunBudget {
     }
 
     pub fn needs_check(&self, selection: &AuthSelection) -> bool {
-        self.owner.needs_check(selection)
+        crate::paid_extras::marked(selection) || self.owner.needs_check(selection)
     }
 
     /// An accelerated price can be missing on a plan route. If there is no spending
@@ -993,6 +1028,13 @@ impl RunBudget {
 
     pub(crate) fn rates(&self, provider: &str, model: &str) -> CostSchedule {
         self.owner.rates(provider, model).unwrap_or_default()
+    }
+
+    pub(crate) fn credit_price(
+        &self,
+        request: crate::paid_extras::CreditRequest<'_>,
+    ) -> Option<u64> {
+        self.owner.credit_price(request)
     }
 
     pub(crate) fn step_rates(&self, provider: &str, model: &str, context: u64) -> CostSchedule {
@@ -1148,11 +1190,11 @@ impl RunBudget {
             .hold_request_id(run_id)
             .ok_or(DispatchBlocked::InvalidPlacement)?;
         let request = request(run_id, selection, cost.nanos);
-        self.remember_lookup(hold_request_id, scope, &request);
+        self.remember_lookup(&hold_request_id, scope, &request);
         match self
             .authorize_step(
                 run_id,
-                hold_request_id,
+                &hold_request_id,
                 HeldRequest {
                     step,
                     quote: Quote {
@@ -1230,15 +1272,16 @@ impl RunBudget {
         step: u64,
         nth: u32,
         selection: &AuthSelection,
-        estimate: u64,
+        estimate: impl Into<Option<u64>>,
     ) -> bool {
+        let estimate = estimate.into();
         let Some(hold_request_id) = self.hold_request_id(run_id) else {
             return false;
         };
         match self
             .authorize_fallback(
                 run_id,
-                hold_request_id,
+                &hold_request_id,
                 Fallback {
                     step,
                     nth,
@@ -1255,7 +1298,9 @@ impl RunBudget {
         {
             Authorization::Ready => true,
             Authorization::Removed => !self.is_marked(),
-            Authorization::Unavailable => !self.is_marked() && !self.owner.must_wait_for_verdict(),
+            Authorization::Unavailable => {
+                estimate.is_some() && !self.is_marked() && !self.owner.must_wait_for_verdict()
+            }
             Authorization::Paused(_)
             | Authorization::Declined(_)
             | Authorization::Refused
@@ -1278,11 +1323,11 @@ impl RunBudget {
         let Some(hold_request_id) = self.hold_request_id(run_id) else {
             return Recheck::Waiting;
         };
-        self.remember_lookup(hold_request_id, scope, &quote.request);
+        self.remember_lookup(&hold_request_id, scope, &quote.request);
         let answer = self
             .authorize_step(
                 run_id,
-                hold_request_id,
+                &hold_request_id,
                 HeldRequest { step, quote },
                 Ordinary {
                     scope,

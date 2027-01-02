@@ -29,6 +29,9 @@ pub enum AfterApply {
     /// The post-refresh view is applied. An unsent request can get an over-limit opportunity
     /// if rendering that view shows it is still too large.
     OverLimit,
+    /// The trial model began answering after the loop gave the compaction provider a
+    /// chance to supply another view. Retrying the step does not repeat that request.
+    RideSettled,
     /// The log proves that the step sent nothing before the restart: it asks for everything a new
     /// step asks for, also when a view is applied.
     Unsent,
@@ -328,7 +331,7 @@ pub async fn prepare_reading_back(
     }
     // Ordinarily, a resumed step with an applied view keeps exactly the bytes it may have sent.
     // A durable surface change can authorize another opportunity when the step has not sent.
-    let frozen = frozen && view.is_some();
+    let frozen = (frozen && view.is_some()) || at.after_apply == AfterApply::RideSettled;
     // Claimed only where the accepted Setup listed it.
     let cache_expired = at.cache_expired && runtime.detects_cache_expired().await;
     let (mut prompt, mut releasable) =
@@ -512,7 +515,13 @@ fn over_limit_ride_needed(
 ) -> bool {
     // An unsent request can get an over-limit opportunity after a durable plan refresh,
     // even if the step already has a frozen view.
-    tokens > usable && !rode_over_limit && (!frozen || after_apply != AfterApply::None)
+    tokens > usable
+        && !rode_over_limit
+        && (!frozen
+            || matches!(
+                after_apply,
+                AfterApply::SurfaceChange | AfterApply::OverLimit | AfterApply::Unsent
+            ))
 }
 
 #[derive(PartialEq, Eq)]

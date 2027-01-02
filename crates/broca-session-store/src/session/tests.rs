@@ -32,7 +32,9 @@ pub(super) mod session_hold;
 mod spend_check_foundation;
 pub(super) mod spend_resume;
 mod spend_retry;
+mod spending_unsettled;
 mod step_spend_question;
+mod window_reads;
 
 cipher_tests!(
     a_created_session_loads_back_with_the_same_state,

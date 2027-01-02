@@ -9,6 +9,7 @@ use broca_module::registry::{
 };
 use broca_module::session_cmd::OwnerPayerReply;
 use broca_protocol::{BindPrincipal, BindScope, SendScope};
+use broca_session_loop::note_owner_bind;
 use subc_protocol::{scope::ScopeStamp, RouteTarget};
 use tokio::time::{timeout_at, Instant};
 
@@ -191,7 +192,9 @@ impl Candidate {
         if completed.cancel.is_cancelled() || owner == StoredScopeOwner::Different {
             return Ok(());
         }
-        let target = target.ok_or_else(unconfirmed)?;
+        let Some(target) = target else {
+            return self.undecided();
+        };
         let (Some(principal), SendScope::Stamped(presented)) =
             (&completed.bind.principal, &completed.bind.scope)
         else {
@@ -212,33 +215,66 @@ impl Candidate {
         // An expired stamp can produce Unverified with the original window. A locked
         // session accepts some unverified evidence, but must never accept an expired stamp.
         if self.stamp_expired() || Instant::now() >= deadline {
-            return Err(unconfirmed());
+            return self.undecided();
         }
         if completed.cancel.is_cancelled() {
             return Ok(());
         }
         // The target checks the slot just before a non-blocking submission to that mailbox.
-        let reply = target
-            .try_observe_owner_payer(registry, principal.clone(), presented.clone(), observation)
-            .map_err(|_| unconfirmed())?;
+        let submitted = target.try_observe_owner_payer(
+            registry,
+            principal.clone(),
+            presented.clone(),
+            observation,
+        );
+        let reply = match submitted {
+            Ok(reply) => reply,
+            Err(OwnerPayerReply::NotAccepted) => return self.undecided(),
+            Err(_) => return Err(unconfirmed()),
+        };
         #[cfg(test)]
         {
             completed.payer.submissions += 1;
         }
-        drop(self);
         // Losing either race drops only the reply receiver, not the accepted actor work.
         let result = tokio::select! {
             biased;
             _ = completed.cancel.cancelled() => return Ok(()),
             reply = timeout_at(deadline, reply) => reply,
         };
+        if result.is_err() {
+            return self.undecided();
+        }
         match result {
-            Ok(Ok(OwnerPayerReply::Matched | OwnerPayerReply::Locked)) => {
+            Ok(Ok(
+                OwnerPayerReply::Matched
+                | OwnerPayerReply::Locked
+                | OwnerPayerReply::NothingToCompare,
+            )) => {
                 completed.payer.acknowledge = Some(Acknowledge { target, deadline });
                 Ok(())
             }
-            _ => Err(unconfirmed()),
+            refusal => {
+                note_owner_bind!("open reply", refusal);
+                Err(unconfirmed())
+            }
         }
+    }
+
+    /// The answer to a bind whose payer the chat can't compare right now: it is busy preparing a
+    /// turn, or still being opened.
+    ///
+    /// A bind under a scope that pays for itself opens its route all the same. Otherwise a Fonso
+    /// couldn't be reached while its own long chat gets ready. Nothing is lost: an observation that
+    /// was accepted is still decided, before anything that later comes over the route, and each
+    /// turn compares the payer again. A scope that spends on its parent's account has to wait for the
+    /// answer and try again.
+    fn undecided(&self) -> Result<(), ServeError> {
+        if self.stamp.billed_to_parent || self.stamp_expired() {
+            return Err(unconfirmed());
+        }
+        note_owner_bind!("undecided", "the chat is busy or opening");
+        Ok(())
     }
 
     fn stamp_expired(&self) -> bool {
@@ -291,13 +327,17 @@ impl Completion {
     ) -> Result<(), ServeError> {
         if let Some(ack) = self.acknowledge {
             if !ack.target.is_current(registry) || Instant::now() >= ack.deadline {
+                note_owner_bind!("open publication", "target or window no longer current",);
                 return Err(unconfirmed());
             }
         }
         if let Some(publication) = self.closed {
             let (replaced, release) = registry
                 .publish_closed_bind(publication, || routes.by_channel.insert(channel, route))
-                .map_err(|_| unconfirmed())?;
+                .map_err(|status| {
+                    note_owner_bind!("closed publication", status);
+                    unconfirmed()
+                })?;
             // The frame loop cannot dispatch another request until the task has released its
             // guards. Keep the old streams until that succeeds, so a failed handoff can undo
             // only the route insertion, not retire the generation it replaced.
@@ -310,6 +350,7 @@ impl Completion {
                 released
             };
             if released.is_err() {
+                note_owner_bind!("closed release", released);
                 if let Some(replaced) = replaced {
                     routes.by_channel.insert(channel, replaced);
                 } else {

@@ -1,15 +1,35 @@
-/// Holds every media read until it is released, and answers or refuses the rest at once.
+/// Holds every media read until it is released, and answers or refuses the rest at once. The
+/// module's keys have come while `keys` has a permit.
 struct HeldMedia {
     release: tokio::sync::Semaphore,
+    keys: tokio::sync::Semaphore,
+    waits_for_keys: tokio::sync::Notify,
+    asked_for_access: std::sync::atomic::AtomicBool,
+}
+
+impl HeldMedia {
+    fn with_keys(keys: usize) -> Arc<Self> {
+        Arc::new(Self {
+            release: tokio::sync::Semaphore::new(0),
+            keys: tokio::sync::Semaphore::new(keys),
+            waits_for_keys: tokio::sync::Notify::new(),
+            asked_for_access: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
 }
 
 #[async_trait::async_trait]
 impl ServeHandler for HeldMedia {
+    async fn first_keys_for(&self, _: &BrocaBindIdentity) {
+        self.waits_for_keys.notify_one();
+        drop(self.keys.acquire().await);
+    }
     async fn authorize_session_read(
         &self,
         _: &BrocaBindIdentity,
         _: &broca_module::reader_admission::ReadAccess,
     ) -> Result<(), ServeError> {
+        self.asked_for_access.store(true, Ordering::SeqCst);
         Ok(())
     }
     async fn authorize_session_send(
@@ -73,9 +93,7 @@ impl ServeHandler for HeldMedia {
 /// request is refused only once its turn has come.
 #[tokio::test]
 async fn a_head_and_a_send_are_answered_while_a_media_read_of_the_session_runs() {
-    let handler = Arc::new(HeldMedia {
-        release: tokio::sync::Semaphore::new(0),
-    });
+    let handler = HeldMedia::with_keys(1);
     let (mut daemon, mut written, serve) = bound_frame_loop(handler.clone(), "media-turn").await;
     let requests = [
         serde_json::json!({"method": "session.media_read",
@@ -103,6 +121,32 @@ async fn a_head_and_a_send_are_answered_while_a_media_read_of_the_session_runs()
         (reply.header.ty, reply.header.corr),
         (FrameType::Response, 21)
     );
+    drop(daemon);
+    serve.await.unwrap().unwrap();
+}
+
+/// Right after the module's start a request waits for the keys before anything looks at its
+/// session, because who may ask is stored in the session, too.
+#[tokio::test]
+async fn a_request_waits_for_the_first_keys_before_its_session_is_read() {
+    let handler = HeldMedia::with_keys(0);
+    let (mut daemon, mut written, serve) = bound_frame_loop(handler.clone(), "first-keys").await;
+    let body = serde_json::to_vec(&serde_json::json!({"method": "session.head", "params": {}}));
+    let frame = Frame::build(
+        FrameType::Request,
+        control_flags(),
+        7,
+        1,
+        21,
+        body.unwrap(),
+    );
+    write_frame(&mut daemon, &frame.unwrap()).await.unwrap();
+    handler.waits_for_keys.notified().await;
+    assert!(!handler.asked_for_access.load(Ordering::SeqCst));
+    handler.keys.add_permits(1);
+    let reply = next_written(&mut written).await;
+    assert_eq!(reply.header.corr, 21);
+    assert!(handler.asked_for_access.load(Ordering::SeqCst));
     drop(daemon);
     serve.await.unwrap().unwrap();
 }

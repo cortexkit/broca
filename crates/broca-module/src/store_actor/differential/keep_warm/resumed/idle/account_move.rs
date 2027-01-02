@@ -6,6 +6,7 @@ cipher_tests!(
     idle_warm_uses_moved_account_and_recorded_bytes,
     recorded_request_uses_config_at_its_attempt,
     recorded_request_without_refreezes_keeps_pinned_bytes,
+    decision_accounts_only_cache_warm_skips_a_replaced_grant,
 );
 
 fn selection(account: &str) -> broca_records::record::AuthSelection {
@@ -145,6 +146,61 @@ async fn recorded_request_uses_config_at_its_attempt(cipher: Cipher) {
         );
     }
     side.registry.stop_and_seal().await;
+}
+
+async fn decision_accounts_only_cache_warm_skips_a_replaced_grant(cipher: Cipher) {
+    for replaced in [false, true] {
+        let side = super::super::super::side(cipher).await;
+        let (mut history, bodies) = moved_history();
+        let start = history
+            .records
+            .iter_mut()
+            .find_map(|record| match record {
+                Record::RunStart(start) => Some(start),
+                _ => None,
+            })
+            .unwrap();
+        start.route_decision_id = Some("decision-A".into());
+        if replaced {
+            let end = history
+                .records
+                .iter()
+                .position(|record| matches!(record, Record::RunEnd(_)))
+                .unwrap();
+            history.records.insert(
+                end,
+                Record::AuthRefrozen(broca_session_store::record::AuthRefrozen {
+                    run_id: "r1".into(),
+                    replaces: None,
+                    ts_ms: None,
+                    auth_selection: serde_json::to_value(selection("C")).unwrap(),
+                }),
+            );
+        }
+        let clock = Arc::new(AtomicU64::new(crate::actor::epoch_ms()));
+        let executor = Arc::new(Warming {
+            clock: Some(clock.clone()),
+            ..Default::default()
+        });
+        let mut actor = head(&side, cipher, executor.clone(), history, clock.clone()).await;
+        clock.store(actor.idle_warm_due().await.unwrap(), Ordering::SeqCst);
+        let outcome = warm(&mut actor).await;
+        let sent = executor.sent.lock().unwrap().clone();
+        if replaced {
+            assert!(
+                matches!(outcome, crate::actor::WarmOutcome::Refused(_)),
+                "{outcome:?}"
+            );
+            assert!(sent.is_empty());
+        } else {
+            assert!(
+                matches!(outcome, crate::actor::WarmOutcome::Warmed(_)),
+                "{outcome:?}"
+            );
+            assert_eq!(sent, [bodies[2].clone()]);
+        }
+        side.registry.stop_and_seal().await;
+    }
 }
 
 async fn recorded_request_without_refreezes_keeps_pinned_bytes(cipher: Cipher) {

@@ -5,7 +5,7 @@ pub(super) struct Fallback<'a> {
     pub step: u64,
     pub nth: u32,
     pub selection: &'a AuthSelection,
-    pub estimate: u64,
+    pub estimate: Option<u64>,
 }
 
 pub(super) trait Questions {
@@ -15,6 +15,13 @@ pub(super) trait Questions {
         &mut self,
         budget: &RunBudget,
         request: VerdictRequest,
+        deadline: Instant,
+    ) -> Result<BudgetReply, Self::Error>;
+
+    async fn unpriced(
+        &mut self,
+        budget: &RunBudget,
+        request: UnpricedVerdictRequest,
         deadline: Instant,
     ) -> Result<BudgetReply, Self::Error>;
 }
@@ -34,6 +41,18 @@ impl Questions for Ordinary<'_> {
         deadline: Instant,
     ) -> Result<BudgetReply, Infallible> {
         Ok(budget.ask(self.scope, request, self.paused, deadline).await)
+    }
+
+    async fn unpriced(
+        &mut self,
+        budget: &RunBudget,
+        request: UnpricedVerdictRequest,
+        deadline: Instant,
+    ) -> Result<BudgetReply, Infallible> {
+        Ok(budget
+            .ask_unpriced(self.scope, request, Question::Dispatch, deadline)
+            .await
+            .unwrap_or(BudgetReply::Unavailable))
     }
 }
 
@@ -162,8 +181,18 @@ impl RunBudget {
             priced_step_id(run_id, work.step),
             work.nth
         );
-        let request = fallback_request(&id, work.selection, work.estimate).with_hold_id(hold_id);
-        let reply = questions.priced(self, request, deadline).await?;
+        let reply = if let Some(estimate) = work.estimate {
+            let request = fallback_request(&id, work.selection, estimate).with_hold_id(hold_id);
+            questions.priced(self, request, deadline).await?
+        } else {
+            let id = format!("{id}:unpriced");
+            if id.len() > MAX_REQUEST_ID_BYTES {
+                return Ok(Authorization::Refused);
+            }
+            let priced = fallback_request(&id, work.selection, 0).with_hold_id(hold_id);
+            let request = without_estimate(&id, &priced).with_card(CardPolicy::Never);
+            questions.unpriced(self, request, deadline).await?
+        };
         Ok(self.extension_answer(reply, None))
     }
 

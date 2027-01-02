@@ -74,6 +74,11 @@ where
                     // may search the whole history for seconds: its turn makes it see every request before
                     // it, and no later one waits for it.
                     let turn = (!frees_turn).then_some(turn);
+                    // Right after the start the keys are still on their way. The wait holds no permit,
+                    // so what needs no key is answered meanwhile.
+                    if !describe {
+                        handler.first_keys_for(&session).await;
+                    }
                     let _permit = request_slots
                         .acquire_owned()
                         .await
@@ -234,7 +239,7 @@ where
                                 }
                             }
                             PreparedRouteRequest::Subscribe { params, slot } => {
-                                let (from, limits, block_order) = match subscribe_from(&params) {
+                                let (from, limits, mode) = match subscribe_from(&params) {
                                     Ok(from) => from,
                                     Err((field, message)) => {
                                         return send_invalid_params(
@@ -256,12 +261,13 @@ where
                                         session.clone(),
                                         from,
                                         limits,
-                                        block_order,
+                                        mode,
                                         handler,
                                         cancel,
                                         slot.route.clone(),
                                         caller_module(&bind).map(str::to_owned),
                                         read_access(&bind, OP_SUBSCRIBE, &params),
+                                        bind.keys_exhausted_detail,
                                     ) => result,
                                 }
                             }

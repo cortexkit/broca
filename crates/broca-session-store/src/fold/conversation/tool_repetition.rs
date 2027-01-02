@@ -4,7 +4,11 @@ use broca_protocol::{ToolCall, ToolResult};
 /// Keep the stop window behind a pointer so every actor future that carries a conversation
 /// snapshot does not also carry the inline checkpoint seed and counters.
 #[derive(Debug, Default, Clone)]
-pub(super) struct ToolRepetitionState(pub(super) Option<Box<ToolRepetition>>);
+pub(super) struct ToolRepetitionState {
+    pub(super) window: Option<Box<ToolRepetition>>,
+    /// The fold only reads messages back, and nobody asks it whether a call repeats.
+    pub(super) unused: bool,
+}
 
 /// Reads only the stop counters from core's repetition checkpoint. The warning counters can
 /// grow with distinct calls and are not needed to decide whether to dispatch the next batch.
@@ -29,7 +33,7 @@ struct ConsecutiveSeed {
 
 impl crate::held::HeldBytes for ToolRepetitionState {
     fn heap_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |history| {
+        self.window.as_ref().map_or(0, |history| {
             std::mem::size_of::<ToolRepetition>()
                 + history.cycle_window.heap_bytes()
                 + history

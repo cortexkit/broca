@@ -27,6 +27,7 @@ pub(crate) struct RequestReplay {
     pub request: RecordedRequest,
     pub attempt_seq: u64,
     pub media: Option<MediaReplay>,
+    has_refrozen_auth: bool,
 }
 
 pub(crate) struct MediaReplay {
@@ -167,6 +168,13 @@ where
                 .map_err(|error| format!("read the recorded request's history: {error:?}"))?;
         }
     }
+    let refrozen_at_checkpoint = checkpoint.as_ref().is_some_and(|checkpoint| {
+        checkpoint
+            .operational
+            .run
+            .as_ref()
+            .is_some_and(|run| run.run_id == run_id && run.refrozen_auth.is_some())
+    });
     let request = Box::pin(broca_session_loop::recorded_request::rebuild_at(
         session, &records, parts, bind, run_id, step, through, checkpoint,
     ))
@@ -216,6 +224,11 @@ where
         request,
         attempt_seq,
         media,
+        has_refrozen_auth: refrozen_at_checkpoint
+            || records.iter().any(|(seq, record)| {
+                *seq < attempt_seq
+                    && matches!(record, Record::AuthRefrozen(auth) if auth.run_id == run_id)
+            }),
     })
 }
 
@@ -281,7 +294,24 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
             Through::Request,
         ))
         .await
-        .map(|replay| replay.request)
+        .and_then(|replay| {
+            // Only a recorded account change before the source attempt can explain a
+            // serving decision different from the one the caller originally chose.
+            let config = &replay.request.config;
+            if !replay.has_refrozen_auth
+                && config.route_decision_id.as_deref().is_some_and(|decision| {
+                    config
+                        .auth_selection
+                        .as_ref()
+                        .and_then(|auth| auth.account_decision.as_ref())
+                        .and_then(|grant| grant.decision_id.as_deref())
+                        != Some(decision)
+                })
+            {
+                return Err("the recorded request has no grant for its caller's decision".into());
+            }
+            Ok(replay.request)
+        })
     }
 }
 

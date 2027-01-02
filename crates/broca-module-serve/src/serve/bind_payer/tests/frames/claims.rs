@@ -61,10 +61,31 @@ impl Provider for Model {
 }
 
 #[derive(Default)]
-pub(super) struct Spending(pub(super) AtomicUsize);
+pub(super) struct Spending(pub(super) AtomicUsize, Option<ScopeStamp>, AtomicUsize);
+
+impl Spending {
+    pub(super) fn with_stamp(stamp: ScopeStamp) -> Self {
+        Self(AtomicUsize::new(0), Some(stamp), AtomicUsize::new(0))
+    }
+
+    pub(super) fn payer_observations(&self) -> usize {
+        self.2.load(Ordering::SeqCst)
+    }
+}
 
 #[async_trait::async_trait]
 impl BudgetOwner for Spending {
+    async fn observe_payer(
+        &self,
+        scope: &SessionScope,
+        deadline: Instant,
+    ) -> Option<broca_core::payer_observation::PayerObservation> {
+        self.2.fetch_add(1, Ordering::SeqCst);
+        self.1.as_ref().map(|stamp| {
+            broca_subc::subc_plane::observe_owner_bind_payer(scope, Some(stamp), true, deadline)
+        })
+    }
+
     fn needs_check(&self, _: &broca_records::record::AuthSelection) -> bool {
         true
     }

@@ -29,6 +29,13 @@ impl RunExecutor for CountRecovery {
 
 #[tokio::test]
 async fn closed_bind_operation_locks_crash_orphan_without_recovering_until_next_open() {
+    if !crate::billing_owner::switch_tests::both_billing_modes_in_children(concat!(
+        module_path!(),
+        "::closed_bind_operation_locks_crash_orphan_without_recovering_until_next_open"
+    )) {
+        return;
+    }
+    let enabled = crate::billing_owner::bills_linked_chats();
     let root = broca_test_support::scratch_root().join("closed-payer-crash-orphan");
     let deployment = fixtures::deployment();
     let executor = Arc::new(CountRecovery {
@@ -137,7 +144,10 @@ async fn closed_bind_operation_locks_crash_orphan_without_recovering_until_next_
         )
         .await
         .unwrap();
-        assert!(view.operations.run.as_ref().unwrap().finished.is_none());
+        assert_eq!(
+            view.operations.run.as_ref().unwrap().finished,
+            (enabled && !closed).then_some(broca_protocol::RunFinishReason::Error)
+        );
         assert!(executor.modes.lock().unwrap().is_empty());
         assert!(registry.slot_state(&key).is_none());
         let locks = view
@@ -176,20 +186,32 @@ async fn closed_bind_operation_locks_crash_orphan_without_recovering_until_next_
         let saved = records
             .into_iter()
             .find_map(|(_, row)| match row {
-                Record::RunEnd(end) => Some((end.reason, end.interrupt_reason)),
+                Record::RunEnd(end) => Some((end.reason, end.interrupt_reason, end.error)),
                 _ => None,
             })
-            .expect("ordinary recovery durably ended the interrupted run");
+            .expect("the interrupted run has a durable end");
+        if enabled {
+            assert_eq!(saved.0, broca_protocol::RunFinishReason::Error);
+            assert_eq!(
+                saved.2.as_ref().unwrap().parse()["provider_code"],
+                "billing_owner_changed"
+            );
+        }
         histories.push((loaded_run.finished, saved));
         assert!(view
             .operations
             .owner
             .billing_binding()
             .is_some_and(BillingBinding::changed));
-        assert_eq!(
-            std::mem::take(&mut *executor.modes.lock().unwrap()),
-            [StoreRunMode::Seal(broca_core::seal::SealCause::CrashOrphan)]
-        );
+        let modes = std::mem::take(&mut *executor.modes.lock().unwrap());
+        if enabled {
+            assert!(modes.is_empty(), "the payer lock settles without resuming");
+        } else {
+            assert_eq!(
+                modes,
+                [StoreRunMode::Seal(broca_core::seal::SealCause::CrashOrphan)]
+            );
+        }
         assert!(executor.loop_executor.provider.inner.calls().is_empty());
     }
     assert_eq!(histories[0], histories[1]);

@@ -224,7 +224,14 @@ pub(super) async fn record_fork(case: Case) -> RecordedCase {
         .into_iter()
         .map(|hold| (base.run.to_owned(), hold.to_owned()))
         .collect();
-    assert_eq!(*recorder.releases.0.lock().unwrap(), base_releases);
+    let mut releases = recorder.releases.0.lock().unwrap().clone();
+    if broca_session_loop::paid_extras::enabled() && fork.estimate.is_some() {
+        // The side question reserves its own step, and returns that hold after it.
+        let own = releases.iter().position(|(_, hold)| hold == STEP_HOLD);
+        let (request, _) = releases.remove(own.expect("the side question returned its hold"));
+        assert!(request.starts_with("fork:"), "{request}");
+    }
+    assert_eq!(releases, base_releases);
 
     let (attempt, summary) = check_attempt_and_summary(&rows, base, &disk.bind, None);
     let side_row = rows.iter().find(|row| row.run == side_run).unwrap();

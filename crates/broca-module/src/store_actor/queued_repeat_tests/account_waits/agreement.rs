@@ -531,7 +531,7 @@ pub(super) async fn builder<B: SessionBackend + Send + Sync + 'static>(
 }
 
 fn wire(outcome: SendOutcome, name: &str) -> Vec<u8> {
-    let reply = crate::serve::send_status_reply(outcome, &run_id(name), || None).unwrap();
+    let reply = crate::serve::send_status_reply(outcome, &run_id(name), || Ok(None)).unwrap();
     serde_json::to_vec(&reply).unwrap()
 }
 

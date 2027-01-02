@@ -97,6 +97,7 @@ async fn before_step_two() -> (Vec<Record>, Record) {
 
 mod gone_listener;
 mod history_identity;
+mod key_search_dispatch;
 mod ordered_lane;
 mod reply_method;
 mod rich_ui_control;
@@ -139,6 +140,73 @@ async fn a_live_unit_at_or_before_the_barrier_is_not_delivered_again() {
     publish(&fanout, unit(head));
     publish(&fanout, unit(head + 1));
     assert_eq!(seqs(&controls(&mut deliveries).await), [head + 1]);
+}
+
+#[tokio::test]
+async fn control_only_never_registers_for_words_and_gaps_only_on_replacement() {
+    use broca_protocol::DisplayEvent;
+    use broca_test_support::wait_for;
+
+    let mut session = session().await;
+    let mut fanout = fanout(&mut session);
+    let head = session.next_seq() - 1;
+    let (sink, mut controls) = mpsc::channel(8);
+    fanout.attach_mode(&session, AttachFrom::Live, sink, SubscribeMode::Control);
+    publish(&fanout, unit(head + 1));
+
+    wait_for(
+        "control-only stream across display overflow and history replacement",
+        async {
+            // The first item after attach is a control, not a display snapshot.
+            let Some(Delivery::Control(first)) = controls.recv().await else {
+                panic!("expected the first control with no display snapshot");
+            };
+            assert_eq!(first.0.wal_seq, head + 1);
+
+            let (display, publisher) = fanout.display();
+            let (mut words, _) = display.subscribe_snapshot();
+            let status = DisplayEvent::RunStatus {
+                run_id: broca_protocol::RunId("r1".into()),
+                state: "waiting".into(),
+                reason: None,
+                deadline_ms: None,
+                awaits: None,
+            };
+            assert_eq!(display.send(Arc::new(status.clone())).unwrap(), 1);
+            assert_eq!(*words.try_recv().unwrap(), status);
+            let word = Arc::new(DisplayEvent::TextDelta {
+                mid: Some("m1".into()),
+                part: Some(0),
+                message_id: broca_protocol::MessageId("m1".into()),
+                tool_call_id: None,
+                delta: "word ".into(),
+            });
+            for _ in 0..crate::fanout::DISPLAY_RING_CAPACITY.next_power_of_two() + 1 {
+                // The observer is the only receiver, so words cannot wake the control stream.
+                assert_eq!(display.send(Arc::clone(&word)).unwrap(), 1);
+            }
+            assert!(matches!(
+                words.try_recv(),
+                Err(broadcast::error::TryRecvError::Lagged(_))
+            ));
+            publish(&fanout, unit(head + 2));
+            let Some(Delivery::Control(second)) = controls.recv().await else {
+                panic!("display overflow must not produce a gap on the control stream");
+            };
+            assert_eq!(second.0.wal_seq, head + 2);
+
+            publisher.lock().unwrap().appended(Appended::Replaced);
+            publish(&fanout, unit(head + 3));
+            assert!(matches!(controls.recv().await, Some(Delivery::Display(gap))
+                if matches!(*gap, DisplayEvent::DisplayGap { dropped: 0 })));
+            assert!(
+                controls.recv().await.is_none(),
+                "the replacement gap must be terminal"
+            );
+        },
+        || "waiting for the control stream's next unit or terminal gap".into(),
+    )
+    .await;
 }
 
 #[tokio::test]

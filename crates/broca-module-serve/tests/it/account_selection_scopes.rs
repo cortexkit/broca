@@ -81,11 +81,16 @@ pub(super) fn declare_routing_scope_capabilities(manifest: &mut ModuleManifest) 
 
 pub(super) fn add_scope_owner(root: &Path, config: &mut Value) {
     let scopes = json!([{
-        "ref": REFERENCE, "scope_epoch": EPOCH, "kind": "head",
+        "ref": REFERENCE, "scope_epoch": EPOCH, "kind": "head", "workdir": project_folder(root),
         "attributes": {"agent_id": AGENT},
         "carriers": [{"principal": {"kind": "reserved", "module_id": "broca"}}]
     }]);
     add_scope_owner_as(root, config, OWNER, &scopes);
+}
+
+/// The folder of the rig's project. A head's chat starts no turn without one.
+pub(super) fn project_folder(root: &Path) -> PathBuf {
+    root.join("project").canonicalize().unwrap()
 }
 
 /// Adds the supervised module `owner`, which owns `scopes`.

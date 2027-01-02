@@ -64,6 +64,7 @@ fn paused_for(reason: PauseReason) -> Record {
                 question: broca_session_store::record::SpendLimitQuestion::BudgetOwner,
             })
         }),
+        unsettled: None,
         routing_admission: None,
     })
 }

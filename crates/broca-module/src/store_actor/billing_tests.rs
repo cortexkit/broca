@@ -38,7 +38,7 @@ enum Insert {
 
 /// Today's SQLite usage export, whose inserts a test scripts: each insert takes the next
 /// scripted step, and commits once the script is used up.
-struct Export {
+pub(super) struct Export {
     store: SqliteStore,
     script: Mutex<VecDeque<Insert>>,
     /// The backend holding the session, which a scripted crash stops.
@@ -46,6 +46,11 @@ struct Export {
 }
 
 impl Export {
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn clean(backend: &'static MemoryBackend) -> Arc<Self> {
+        Self::new(backend, &[])
+    }
+
     fn new(backend: &'static MemoryBackend, script: &[Insert]) -> Arc<Self> {
         Arc::new(Self {
             store: SqliteStore::open_in_memory().unwrap(),
@@ -55,7 +60,7 @@ impl Export {
     }
 
     /// Every stored fact, as its run id and its whole stored form.
-    fn facts(&self) -> Vec<(String, String)> {
+    pub(super) fn facts(&self) -> Vec<(String, String)> {
         self.store
             .read_export_page(None, 1_000)
             .unwrap()
@@ -72,7 +77,7 @@ impl Export {
     }
 
     /// Every stored attempt fact.
-    fn attempts(&self) -> Vec<broca_core::billing::attempt::AttemptFact> {
+    pub(super) fn attempts(&self) -> Vec<broca_core::billing::attempt::AttemptFact> {
         self.store
             .read_export_page(None, 1_000)
             .unwrap()
@@ -154,7 +159,7 @@ impl ExportIndex for Export {
     }
 }
 
-fn billing(export: &Arc<Export>) -> StoreBilling {
+pub(super) fn billing(export: &Arc<Export>) -> StoreBilling {
     StoreBilling {
         index: Arc::clone(export) as Arc<dyn ExportIndex>,
     }

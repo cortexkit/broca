@@ -85,6 +85,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .registry
             .as_ref()
             .and_then(|registry| registry.store_runtime());
+        let class = self.class_placement.as_ref().map(|(class, _)| *class);
         let context = crate::store_reads::ReadContext {
             labels: crate::store_awaits::Labels(Some(self.executor.clone()), None),
             token_counts: Some(&self.compaction_session.runtime.tokens),
@@ -101,8 +102,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             live_step: live_step.as_ref(),
             stream_head: self.fanout.as_ref().and_then(|fanout| fanout.head()),
             entry_speaks_for,
-            class: self.class_placement.as_ref().map(|(class, _)| *class),
+            class,
             store: None,
+            cache: self
+                .registry
+                .as_ref()
+                .map(crate::registry::RegistryHandle::cache_table),
         };
         if matches!(request, crate::store_reads::StoreReadRequest::Head) {
             // The actor has the folded head facts already. Missing pieces come from the newest
@@ -132,8 +137,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some(&self.compaction_session),
         ))
         .await;
-        if let crate::store_reads::StoreReadOutcome::Stored { compaction, .. } = &mut outcome {
+        if let crate::store_reads::StoreReadOutcome::Stored {
+            compaction, copy, ..
+        } = &mut outcome
+        {
             *compaction = Some(Arc::clone(&self.compaction_session));
+            if let (Some(store), Some(class), true) = (&store, class, request.takes_copy()) {
+                *copy = self
+                    .session
+                    .copy_for_reading(store.backend(class))
+                    .map(Box::new);
+            }
         }
         if matches!(
             request,
@@ -251,6 +265,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
             class: Some(class),
             store: None,
+            cache: Some(registry.cache_table()),
         };
         // Idle close can beat background seeding. Use the cursor the close head resolves,
         // without rereading the log or changing which head error takes precedence. The

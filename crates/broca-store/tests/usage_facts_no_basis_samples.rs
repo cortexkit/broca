@@ -253,6 +253,7 @@ fn capture(dir: &Path) -> BTreeMap<&'static str, Vec<u8>> {
                 BillingRecord {
                     seq: 220,
                     event: BillingEvent::AuthRefrozen {
+                        replacement_admission_id: None,
                         ts_ms: Some(1_790_000_000_220),
                         auth_selection: selection(),
                     },

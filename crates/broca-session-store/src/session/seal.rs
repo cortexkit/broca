@@ -311,6 +311,14 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::KEY_SEARCH_FEATURE)
                 .await?;
         }
+        if carry
+            .records
+            .iter()
+            .any(super::store_features::record_is_spending_unsettled)
+        {
+            self.require_record_feature(broca_records::floor::SPENDING_UNSETTLED_FEATURE)
+                .await?;
+        }
         if model_choice {
             self.require_record_feature(broca_records::floor::MODEL_CHOICE_FEATURE)
                 .await?;
@@ -554,8 +562,7 @@ impl<B: SessionBackend> Session<B> {
                     Record::Input(input) if *seq == cut => Some(input.run_id.as_str()),
                     _ => None,
                 });
-                at.seal_window(first_kept, starts_run)
-                    .map_err(|error| SessionError::Fold(format!("conversation: {error:?}")))?;
+                at.seal_window(first_kept, starts_run);
                 at.window_repetition = carry.window_repetition.clone();
                 at
             }

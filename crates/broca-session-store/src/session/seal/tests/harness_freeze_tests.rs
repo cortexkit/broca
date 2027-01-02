@@ -179,6 +179,7 @@ fn harness_freeze_reopens_from_hot_and_sealed_history() {
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    unsettled: None,
                     routing_admission: None,
                 })],
                 true,

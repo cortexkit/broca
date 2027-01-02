@@ -295,8 +295,20 @@ the account frozen by the session's immediately preceding `routed` or `unreachab
 provider must match, the credential must still be listed and usable without sign-in, and that
 run must not have ended on a credential refusal or an account limit whose reset is still ahead.
 The new run records `unreachable` with no routing admission or reports. Without a usable previous
-account the send is refused with transient `routing_unavailable`. Routing's own refusal is never
+account the send is refused with transient `account_selection_refused`, to be sent again after
+five seconds. Routing's own refusal is never
 overridden.
+
+Broca declares `decision_accounts_only` in `role.describe`. A run with a caller's
+`route_decision_id` sends model requests only on accounts Routing granted for that run and
+decision, including an account that Routing granted through a continuation. Without a usable
+grant the send follows the existing Routing-unavailable policy; it never uses the previous run's
+account or a local pick. An unstarted grant must still be valid when the run starts. A recorded
+grant remains usable for its started run, including across pauses and restarts, unless Routing
+refuses it, replaces it, or the account fails. Routing's shared-pin lease tracks whether the
+admission is live for affinity; it is not a request deadline for a run that already started.
+Cache refreshes repeat the source run's request and are skipped if its granted account cannot be verified.
+Side questions are independent operations with their own account and spending admission.
 
 #### What broca advertises to routing
 
@@ -450,7 +462,7 @@ run.tool_calls { run_id, after?, limit? }
 session.baseline {} → { state: "not_yet" | "ready", baseline? } (owner only)
 role.describe { serves? } → the llm-runner/v1 major, ops, capabilities, max_bytes, and the live serves lists only on `serves: true`
 
-session.subscribe { from?: "start" | "live" | cursor } (dedicated route; §9)
+session.subscribe { from?: "start" | "live" | cursor, lanes?: ["control"] | ["control", "display"] } (dedicated route; §9)
     → stream of events (control reliable+replayable, display live+lossy); see §7,§8,§16
 
     session.send { session, prompt, system?, send_id?, session_class?, retention?, cache?, model?, tool_providers?, stop_when?, seed_from?, context_management?, delivery?, conversation_key?, title? }
@@ -1097,6 +1109,15 @@ have different ids, `<run id>:step-<n>:unpriced` and `<run id>:step-<n>`, so an 
 for one form. If the longer id would exceed the contract's 128 bytes, the initial estimate is 0.
 The question that opens the run's hold buys nothing and always has an estimate of 0.
 
+When bought-credit checks are enabled, a routing choice marked `paid_credits: true` is checked
+before every model step, even without an existing hold. A change to paid credits on the same
+sign-in starts a new charge; a covered step does not extend its hold. The estimate uses the
+catalog's dated credit price for that request's model, service level, and prompt size, not the
+plan's included rate or the API-key rate. If the credit price is unknown, the request omits the
+estimate when the Tracker accepts unpriced steps; otherwise the same policy for an unpriced
+API-key step applies. A cache refresh or side question is checked against its own recorded
+choice and uses its own reservation. These checks are off by default.
+
 While a step is waiting for approval, broca checks again at least once a minute while running
 and when the chat reopens. It repeats the question with the same id. If a price needed for a
 previously estimated step disappears, broca waits for the price instead of asking about a free
@@ -1427,8 +1448,16 @@ reported before any refresh applies.
 Refresh admission uses the ordinary plan admitter and durably records the fetched manifest and
 original reply before answering. Identical retries fetch and write nothing, even after restart
 or application. A run-start apply freezes its manifest in `RunStart`. A mid-run apply preserves
-the plan used for earlier steps and freezes the change before the first step that uses it. On
-resume, the step uses the plan that was frozen for it. While a change is pending,
+the plan used for earlier steps and freezes the change before the first step that uses it.
+
+An optional item whose provider gives no answer to a refresh keeps its last one (`kept_items`):
+its tools, definitions and text stay as the newest accepted plan that asked the same has them,
+and neither the model nor the person is told anything. Gone is something else: the service knows
+no such module, the provider refuses the item itself, or its answer no longer has the tool. A
+provider named in `refetch` has to answer; otherwise the refresh is refused
+`fetch_unavailable {provider}` with `retryable: true`, and the plan in force stays whole.
+
+On resume, the step uses the plan that was frozen for it. While a change is pending,
 sends may carry either the effective or latest accepted plan; any other identity is `plan_drift`
 against the latest accepted identity. Sessions never refreshed retain the first-plan drift rule.
 A refresh carries no model. Before an episode can apply it, broca checks its model-bearing
@@ -1972,8 +2001,22 @@ tokens are not reproduced, but step boundaries, finish reasons, tool names and e
 ## 9. Subscribe routing
 
 `session.subscribe` is a **dedicated long-lived stream route**, never multiplexed with
-`cancel`/`status`/`read`. `from:"live"` is future-only and remains quietly attached on an
-idle or terminal lineage until a later run publishes units (§16).
+`cancel`/`status`/`read`. `from:"live"` replays the running step's durable events, if any,
+and remains attached on an idle or terminal lineage until a later run publishes units (§16).
+
+When `role.describe` declares `subscribe_lanes` beside `live_events`, use `lanes: ["control"]`
+for just the durable events with their usual cursors. Omit `lanes` or send both `"control"`
+and `"display"` in either order for the unchanged stream. Other values, including `null`,
+are refused as `invalid_params` with `detail.field: "lanes"`.
+
+Control-only subscriptions keep the same durable replay for `"start"`, `"live"` and cursor
+attaches. They have no display snapshot or live deltas. They omit `run_status` (a display
+event) but keep `run_paused`. `live_ids` and `block_order` have no effect on a control-only
+stream; `limits` still applies. `seq` counts the frames the stream actually sends. No control
+event waits for a subscriber's words. Losing words never causes a gap on this stream; if it
+cannot continue (for example after history is replaced), it may send a final `display_gap`.
+To switch lanes, open a new subscription from the last applied control cursor and close the
+old one after the new attach; apply any overlapping control events only once.
 
 Stamped `route.bind` authorization runs outside frame ingress. Until that check succeeds
 and broca acknowledges the bind, its channel/epoch is not published: a request arriving
@@ -2027,8 +2070,8 @@ model request left the runner. This policy does not change provider account limi
 
 ### 10.1 A vanished project root refuses WRITES and still serves READS
 
-If a session's `project_root` no longer exists on disk, the split is by operation class,
-not by session:
+If an unscoped session's `project_root` no longer exists on disk, the split is by
+operation class, not by session:
 
 | refused at admission | still served |
 | --- | --- |
@@ -2038,11 +2081,16 @@ The refusal is a typed `invalid_project_root` naming the exact path. Recreating 
 directory revives the session; nothing about it was destroyed.
 The exact `broca-unscoped-v1` storage namespace is exempt: it is never a filesystem
 directory, even if a directory with that name exists in the process's working directory.
-Legacy directory-root sessions retain the guard.
-A scoped session is also accepted when the folder its scope names (`workdir`) exists: a session
-keeps its `project_root` when it moves to another computer, where that path means nothing. An
-app's route names no scope, so for a message that arrives there, broca asks the daemon for the
-scope the session has recorded. The refusal then names that `workdir`.
+
+A scoped chat follows its project's current `workdir` from its next turn start, including
+when a queued send starts. The chat keeps its original `project_root`. Broca checks the
+session owner's scope, even for an app send, and refuses a folder it cannot open as a
+directory with `invalid_params` and `problem: workdir_missing`, naming only that `workdir`.
+If the current folder cannot be confirmed, a direct start returns `transient` and a queued
+send stays pending. If the owner cannot answer, an existing chat may use its last locally
+confirmed folder. A head waits through a live epoch without a folder; other scopes also wait
+if the chat had a folder or its history is unknown. A scope known never to have had a folder
+can still start without one after waiting at most one second for the owner's answer.
 
 **This is deliberate.** Writes create durable state under a key derived from the bind
 triple, and appending new state beneath a root that is gone (or running tools there) is
@@ -2482,7 +2530,7 @@ keep their existing behavior and omit this diagnostic.
 - **A queued send whose run is refused for the moment:** a send in the queue whose run is refused
   before its start because one of the runner's helpers isn't there stays queued. These refusals
   are the retryable `transient` of a vault listing, a sign-in or a model catalog that can't be
-  read yet, `routing_unavailable`, and routing's own `routing_not_ready` and
+  read yet, a routing module that gives no answer, and routing's own `routing_not_ready` and
   `account_selection_unavailable`. Its run is asked for again under the same run id after 2
   seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
   "Waiting without a network"; a queued send has no provider host yet, so only

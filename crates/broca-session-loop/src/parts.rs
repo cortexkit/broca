@@ -154,6 +154,7 @@ impl PartReadError {
             | SessionError::InvalidToolRemovalFacts(_)
             | SessionError::InvalidModelChoice(_)
             | SessionError::InvalidRoutingAdmission(_)
+            | SessionError::InvalidUnsettledWait(_)
             | SessionError::InvalidPrepaidRefusal(_)
             | SessionError::InvalidAnswerCheckAppend(_)
             | SessionError::UnsupportedImportedDisplay

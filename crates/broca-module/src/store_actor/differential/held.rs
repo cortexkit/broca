@@ -554,6 +554,7 @@ impl RunExecutor for HeldExecutor {
                                 account_limit: None,
                                 spend_limit: (reason == broca_protocol::PauseReason::SpendLimit)
                                     .then(spend_limit),
+                                unsettled: None,
                                 routing_admission: None,
                             },
                         )],

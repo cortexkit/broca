@@ -19,7 +19,7 @@ pub(super) enum StepFailure {
     Cancelled,
     /// The runner is stopping, and the step can be paused for restart.
     Restarted,
-    /// A fallback retry the provider never sent (only a refused step's retry can be one).
+    /// A fallback retry the provider never sent, or a model trial overtaken before invocation.
     NotSent,
     /// The step failed, after this many retries. `limited` is its last attempt the provider
     /// refused because the account's limit was reached, with its record's seq: the evidence a
@@ -55,9 +55,24 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     routing: crate::refusal::StepRouting<'_>,
     admission: &Admission,
     optional: &mut bool,
+    transition: Option<&model_transition::Active<P>>,
+    staged_plan: &mut Option<crate::writer::RidingRefresh>,
+    dispatch_start: Option<broca_session_store::record::StepStart>,
 ) -> Result<Result<Step, StepFailure>, LoopError> {
     let mut limited: Option<Box<FailedAccountLimitAttempt>> = None;
     let mut request_body = None;
+    let mut trial_evidence = model_transition::RefusalEvidence::default();
+    let mut switching = writer.records_model_request_facts()
+        && writer
+            .operations()
+            .run
+            .as_ref()
+            .and_then(|run| run.model_change())
+            .is_some_and(|change| {
+                change.phase == broca_session_store::record::ModelChangePhase::Sending
+                    && change.run_id == run_id
+                    && change.step_id == step_id
+            });
     let mut in_flight = live_step::Model::new(seams.step_progress.as_ref());
     let floor = match through {
         Some(through) => through.clone(),
@@ -97,16 +112,24 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     // The call's options are shared with the provider. The published progress names them
     // weakly, so the session's owner can size the request in flight without keeping it.
     in_flight.start(StepId(step_id), (seams.now_ms)(), &opts);
-    if let Some(ready) = &seams.model_call_ready {
+    let ready = if let Some(ready) = &seams.model_call_ready {
         tokio::select! {
-            ready = ready.ready() => {
-                if let Err(error) = ready {
-                    return Ok(Err(StepFailure::Error(Box::new(error), 0, None)));
-                }
-            }
+            ready = ready.ready() => ready,
             _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
             _ = optional::stopping(seams), if *optional => return Ok(Err(StepFailure::Restarted)),
         }
+    } else {
+        Ok(())
+    };
+    let overtaken = match transition {
+        Some(transition) => transition.overtaken(writer, seams).await?,
+        None => false,
+    };
+    if overtaken {
+        return Ok(Err(StepFailure::NotSent));
+    }
+    if let Err(error) = ready {
+        return Ok(Err(StepFailure::Error(Box::new(error), 0, None)));
     }
     // A plan change can arrive while the call is in flight. Its next step needs the shape
     // of this request even when there is no pending change at send time.
@@ -159,6 +182,14 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     let history_parts = parts.filter(|_| !retrying);
     #[cfg(all(debug_assertions, feature = "test-hooks"))]
     crate::billing_evidence::model_step(run_id, step_id);
+    if let Some(start) = dispatch_start {
+        if seams.cancel.is_cancelled() {
+            return Ok(Err(StepFailure::Cancelled));
+        }
+        writer.append(&[Record::StepStart(start)], true).await?;
+        #[cfg(all(debug_assertions, feature = "test-hooks"))]
+        super::spend_limit::key_search::trial_cut::after_dispatch_start().await;
+    }
     let mark_sent = || {
         if let Some(budget) = seams
             .account_continue
@@ -173,6 +204,13 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
             _ = optional::stopping(seams), if *optional => return Ok(Err(StepFailure::Restarted)),
             events = async {
+                if let Some(transition) = transition {
+                    // This invocation starts the step for model selection. A
+                    // newer choice belongs to the next step, even while the
+                    // provider is still getting its request ready. Stop uses
+                    // the same cancellation path as any other provider call.
+                    transition.invoking(seams.account_reports.as_deref());
+                }
                 mark_sent();
                 seams.provider.step_with_runtime(StepId(step_id), opts, runtime).await
             } => events,
@@ -255,6 +293,19 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         if !matches!(event, Some(NormalizedEvent::Display(_))) {
             join.flush(lanes, step_mid.as_deref(), live_display).await;
         }
+        if switching && model_transition::is_answer_frame(event.as_ref()) {
+            model_transition::finish_trial(
+                writer,
+                seams,
+                admission,
+                transition,
+                step_id,
+                staged_plan.take(),
+                None,
+            )
+            .await?;
+            switching = false;
+        }
         match event {
             Some(NormalizedEvent::Display(display)) => {
                 prior_work |= optional::displayed_output(&display);
@@ -313,6 +364,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 usage_iterations,
                 ..
             })) => {
+                trial_evidence.usage(usage);
                 prior_work = true;
                 step_usage = usage;
                 served = Served {
@@ -377,6 +429,9 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 break Err(StepFailure::Error(Box::new(error), retries_used, limited));
             }
             Some(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })) => {
+                if switching {
+                    trial_evidence.attempted(&attempt);
+                }
                 let can_mark = !prior_work;
                 prior_work |= attempt.sent_at_ms.is_some() && attempt.prepaid_rejection().is_none();
                 saw_output(
@@ -405,6 +460,19 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                     prepaid_fallback.filter(|_| can_mark),
                 )
                 .await?;
+                if switching && trial_evidence.ruled_out() {
+                    model_transition::finish_trial(
+                        writer,
+                        seams,
+                        admission,
+                        transition,
+                        step_id,
+                        staged_plan.take(),
+                        None,
+                    )
+                    .await?;
+                    switching = false;
+                }
             }
             None => {
                 break Err(StepFailure::Error(
@@ -483,6 +551,20 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         .is_ok_and(|step| step.message.tool_calls().next().is_some())
     {
         in_flight.keep_for_tools();
+    }
+    if switching && transition.is_none_or(|active| active.invoked()) {
+        // Without proof that nothing ran, even a missing stream leaves this
+        // step on the new model. A replay must not send it to the old one.
+        model_transition::finish_trial(
+            writer,
+            seams,
+            admission,
+            transition,
+            step_id,
+            staged_plan.take(),
+            Some((&trial_evidence, &outcome)),
+        )
+        .await?;
     }
     Ok(outcome)
 }

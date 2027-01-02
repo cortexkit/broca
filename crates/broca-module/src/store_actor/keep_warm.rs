@@ -171,6 +171,9 @@ impl StoreWarmer {
         } else {
             current.clone()
         };
+        if !super::warm::keeps_granted_warm_account(&config, current) {
+            return Err("the cached request's grant was replaced".into());
+        }
         let source_payer = super::warm::source_payer(&config, current);
         Ok(RefreshConfig {
             config,

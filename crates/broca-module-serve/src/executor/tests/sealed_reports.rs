@@ -71,6 +71,7 @@ async fn terminal_after_cut(seal: bool, pause: bool) {
                 error,
                 account_limit: None,
                 spend_limit: None,
+                unsettled: None,
                 routing_admission: None,
             })
         } else {

@@ -315,7 +315,7 @@ fn encode_row<'a>(
 pub(crate) fn decode_page(rows: &[Row]) -> Result<Vec<NeutralMessage>, ConvertError> {
     let closed: Vec<_> = rows.iter().map(Row::closed).collect();
     let messages = (0..rows.len()).map(|at| {
-        let read = decode_row(&closed, at)?;
+        let read = decode_row(&closed, at, Digests::Computed)?;
         let ordinal = read.message.entry.ordinal;
         let media = read
             .files
@@ -343,22 +343,43 @@ pub(crate) fn decode_page(rows: &[Row]) -> Result<Vec<NeutralMessage>, ConvertEr
 ///
 /// The entry and the facts are those that [`crate::restore`] gives, which adds what a move needs.
 pub fn read_closed(rows: &[ClosedRow<'_>]) -> Result<Vec<ClosedMessage>, ConvertError> {
-    let messages = (0..rows.len()).map(|at| Ok(decode_row(rows, at)?.message));
+    let messages = (0..rows.len()).map(|at| Ok(decode_row(rows, at, Digests::Computed)?.message));
     messages.collect()
+}
+
+/// As [`read_closed`] for a reader that only shows the messages. Every digest of an entry and of
+/// its parts is empty: computing them takes longer than all the rest.
+pub fn show_closed(rows: &[ClosedRow<'_>]) -> Result<Vec<ClosedMessage>, ConvertError> {
+    let messages = (0..rows.len()).map(|at| Ok(decode_row(rows, at, Digests::Empty)?.message));
+    messages.collect()
+}
+
+/// Whether a decoded row's entry and its parts get their digests.
+#[derive(Clone, Copy, PartialEq)]
+enum Digests {
+    Computed,
+    Empty,
 }
 
 /// `entry` as `session.entries` serves it: without the parts `left_out`, which were never in the
 /// message. The digest is that of the message as it was served before it was closed. The other
 /// parts keep their ids, because an id is a block's position in the row.
-pub fn served_entry(mut entry: Entry, left_out: &BTreeSet<String>) -> Entry {
-    if left_out.is_empty() {
-        return entry;
+pub fn served_entry(entry: Entry, left_out: &BTreeSet<String>) -> Entry {
+    let mut entry = shown_entry(entry, left_out);
+    if !left_out.is_empty() {
+        entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
     }
-    entry.parts.retain(|part| !left_out.contains(&part.id));
     entry
-        .host_parts
-        .retain(|mark| !left_out.contains(&mark.part));
-    entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
+}
+
+/// As [`served_entry`], with the digest that `entry` had.
+pub fn shown_entry(mut entry: Entry, left_out: &BTreeSet<String>) -> Entry {
+    if !left_out.is_empty() {
+        entry.parts.retain(|part| !left_out.contains(&part.id));
+        entry
+            .host_parts
+            .retain(|mark| !left_out.contains(&mark.part));
+    }
     entry
 }
 
@@ -373,7 +394,11 @@ struct Decoded {
     files: Vec<content::NamedFile>,
 }
 
-fn decode_row(rows: &[ClosedRow<'_>], at: usize) -> Result<Decoded, ConvertError> {
+fn decode_row(
+    rows: &[ClosedRow<'_>],
+    at: usize,
+    digests: Digests,
+) -> Result<Decoded, ConvertError> {
     let row = rows[at];
     let facts = row.facts;
     let ordinal = facts.ordinal;
@@ -463,9 +488,17 @@ fn decode_row(rows: &[ClosedRow<'_>], at: usize) -> Result<Decoded, ConvertError
                 signature,
             });
         }
-        let mut part = Part::new(id, body);
+        // `Part::new` and `Entry::new` digest what they are given, so they get the content after.
+        let nothing = PartBody::Text {
+            text: Default::default(),
+        };
+        let mut part = Part::new(id, nothing);
+        part.body = body;
         part.seal = seal_of(block);
-        part.digest = body_digest(part.seal.clone(), &part.body);
+        part.digest = match digests {
+            Digests::Computed => body_digest(part.seal.clone(), &part.body),
+            Digests::Empty => "".into(),
+        };
         part.tag = numbers[index];
         part.omitted = marks.omits(index);
         parts.push(part);
@@ -473,11 +506,15 @@ fn decode_row(rows: &[ClosedRow<'_>], at: usize) -> Result<Decoded, ConvertError
     let written_at = facts
         .written_at_ms
         .ok_or_else(|| unsupported(ordinal, "no written time stored"))?;
-    let mut entry = Entry::new(ordinal, &facts.mid, role, written_at, parts);
+    let mut entry = Entry::new(ordinal, &facts.mid, role, written_at, Vec::new());
+    entry.parts = parts;
     entry.numbers_unknown = marks.numbers_unknown();
     let mut served = Map::new();
     facts::decode(&mut entry, &mut served, rows, at, &marks)?;
-    entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
+    entry.digest = match digests {
+        Digests::Computed => entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts),
+        Digests::Empty => "".into(),
+    };
     Ok(Decoded {
         message: ClosedMessage {
             entry,

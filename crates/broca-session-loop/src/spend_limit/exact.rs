@@ -1,7 +1,7 @@
 use broca_protocol::spend_budget::{CardPolicy, Verdict};
 use broca_protocol::SessionScope;
 use broca_session_store::record::{StepSpendPhase, StepSpendQuestion};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{RecheckGuard, RunBudget};
@@ -10,6 +10,32 @@ use broca_core::payer_observation::PayerFailure;
 
 #[cfg(test)]
 mod tests;
+
+/// A debit is encoded identically for the first ask and any replay of its saved terms.
+pub(crate) fn step_question_params(question: &StepSpendQuestion) -> Value {
+    let terms = question.terms();
+    let mut wire = json!({
+        "request_id": question.wire_request_id(),
+        "credential_id": question.credential_id(),
+        "kind": terms.kind(),
+    });
+    let map = wire
+        .as_object_mut()
+        .expect("verdict parameters are an object");
+    for (field, value) in [
+        ("agent_id", terms.agent_id().map(Value::from)),
+        ("card", terms.card().map(|card| json!(card))),
+        ("est_cost_nanos", terms.est_cost_nanos().map(Value::from)),
+        ("hold_id", terms.hold_id().map(Value::from)),
+        ("project_id", terms.project_id().map(Value::from)),
+        ("run_id", terms.run_id().map(Value::from)),
+    ] {
+        if let Some(value) = value {
+            map.insert(field.to_owned(), value);
+        }
+    }
+    wire
+}
 
 /// A row in the same catalog response used to learn whether limits are installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,9 +96,24 @@ pub struct TrackerDamage {
 
 pub enum SpendCheckReply {
     Answer(Box<Verdict>),
+    /// A search keeps the validated refusal's open JSON in its record for later replay.
+    RefusedLimit {
+        limit: Box<broca_protocol::spend_budget::SpendLimit>,
+        raw: broca_protocol::json::Json,
+    },
     Unanswered,
     Damaged(TrackerDamage),
     PayerRefused(PayerFailure),
+}
+
+impl SpendCheckReply {
+    pub fn into_verdict(self) -> Option<Verdict> {
+        match self {
+            Self::Answer(answer) => Some(*answer),
+            Self::RefusedLimit { limit, .. } => Some(Verdict::Refuse { limit: *limit }),
+            _ => None,
+        }
+    }
 }
 
 /// A checked handoff owns one candidate. The transport confirms it after opening the
@@ -186,7 +227,10 @@ impl RunBudget {
         self.is_marked() || self.owner.must_wait_for_verdict()
     }
 
-    pub(crate) fn exact_placement<'a>(&'a self, run_id: &'a str) -> Option<&'a str> {
+    pub(crate) fn exact_placement<'a>(
+        &'a self,
+        run_id: &'a str,
+    ) -> Option<std::borrow::Cow<'a, str>> {
         self.hold_request_id(run_id)
     }
 
@@ -194,9 +238,12 @@ impl RunBudget {
         self.state.lock().unwrap().exact_step = true;
     }
 
+    pub(crate) fn has_exact_step(&self) -> bool {
+        self.state.lock().unwrap().exact_step
+    }
+
     pub(crate) fn exact_lookup_needed(&self, completed_steps: u64) -> bool {
-        let state = self.state.lock().unwrap();
-        completed_steps != 0 || state.hold_id.is_some() || self.is_marked()
+        completed_steps != 0 || self.has_hold() || self.is_marked()
     }
 
     pub(crate) fn exact_hold(&self) -> Option<(String, String)> {

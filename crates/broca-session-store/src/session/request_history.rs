@@ -25,7 +25,7 @@ pub struct RequestHistory {
     pub view: Option<RequestView>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct RequestHistoryIndex {
     latest: Option<RequestView>,
     pub(super) applied: Option<RequestView>,

@@ -56,10 +56,14 @@ impl Dispatch {
             }
             Record::StepEnd(step) if step.run_id == run_id => self.sent_or_unknown = true,
             Record::Pause(pause) if pause.run_id == run_id => {
-                if pause.reason == broca_protocol::PauseReason::SpendCheck
-                    || pause.spend_limit.as_ref().is_some_and(|limit| {
-                        matches!(limit.question, SpendLimitQuestion::BudgetOwner)
-                    })
+                if matches!(
+                    pause.reason,
+                    broca_protocol::PauseReason::SpendCheck
+                        | broca_protocol::PauseReason::SpendingUnsettled
+                ) || pause
+                    .spend_limit
+                    .as_ref()
+                    .is_some_and(|limit| matches!(limit.question, SpendLimitQuestion::BudgetOwner))
                 {
                     self.at_dispatch_boundary = false;
                 }

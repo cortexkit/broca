@@ -12,9 +12,71 @@
 //! rule; anything else leaves the run waiting on its pause.
 
 use super::*;
+use broca_module::executor::{same_waiting_limit, AdmissionRepeat, WaitingAdmission};
+use broca_protocol::SpendLimitReachedExt;
 use broca_session_store::record::ValidatedRoutingAdmission;
 
 impl RoutingClient {
+    /// Repeat the admission check; only the ordinary wake chooses a sign-in or calls the model.
+    pub async fn repeat_waiting_admission(
+        &self,
+        question: &WaitingAdmission,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> AdmissionRepeat {
+        if !same_scope(&Ok(question.started_scope.clone()), question.scope.as_ref()) {
+            return AdmissionRepeat::Unanswered;
+        }
+        let params = question.saved.params_json();
+        let Ok(body) = account_for_body(&params) else {
+            return AdmissionRepeat::Changed;
+        };
+        if stop.is_cancelled() {
+            return AdmissionRepeat::Unanswered;
+        }
+        // Once sent, receive the bounded reply even after Stop. The actor can then release
+        // a grant that arrived too late, rather than releasing an admission never granted.
+        let reply = tokio::time::timeout(
+            ADMISSION_BUDGET,
+            self.request_with_card_policy(body, params.get("card").is_some()),
+        )
+        .await;
+        match reply {
+            Ok(Ok(reply)) => waiting_admission_answer(reply, question),
+            Ok(Err(_)) | Err(_) => AdmissionRepeat::Unanswered,
+        }
+    }
+
+    /// Recover a reservation from a saved Ask that will not be used. The
+    /// original offer still binds the answer; current eligibility and tier
+    /// checks only govern sending a provider request, not giving back a hold.
+    pub async fn account_for_abandoned(
+        &self,
+        saved: &ValidatedRoutingAdmission,
+    ) -> AccountForOutcome {
+        let check = |result: &Value| {
+            let end = approves(result, saved)?;
+            let account = &result["account"];
+            let offered = saved_candidates(saved);
+            if offered.offers_for_method(
+                account["account_id"].as_str().unwrap_or_default(),
+                account["credential_id"].as_str().unwrap_or_default(),
+                saved.auth_method,
+            ) {
+                Ok(end)
+            } else {
+                Err("the approval names an account the saved admission did not offer")
+            }
+        };
+        self.send_account_for(
+            &saved.params_json(),
+            tokio::time::Instant::now() + ADMISSION_BUDGET,
+            true,
+            Some(&check),
+        )
+        .await
+        .0
+    }
+
     /// Sends exactly the recorded params under the supplied deadline. Returns the checked
     /// outcome and, only for a grant, the exclusive end of the right to start in epoch
     /// milliseconds. Callers must check for a deadline that has already passed before calling,
@@ -58,6 +120,81 @@ impl RoutingClient {
             }
         }
         (outcome, admission_end)
+    }
+}
+
+/// Whether the run's current route still names the scope it started under. An unscoped run
+/// stays unscoped; a scoped one keeps its owner and identity, and may use a later epoch the
+/// owner has since been authorized for.
+pub fn same_scope(
+    started: &Result<Option<SessionScope>, ()>,
+    current: Option<&SessionScope>,
+) -> bool {
+    match (started, current) {
+        (Ok(None), None) => true,
+        (Ok(Some(started)), Some(current)) => {
+            current.scope_epoch >= started.scope_epoch
+                && SessionScope {
+                    scope_epoch: current.scope_epoch,
+                    ..started.clone()
+                } == *current
+        }
+        _ => false,
+    }
+}
+
+fn waiting_admission_answer(
+    reply: Result<Vec<u8>, Vec<u8>>,
+    question: &WaitingAdmission,
+) -> AdmissionRepeat {
+    match reply {
+        Ok(body) => {
+            let result = serde_json::from_slice::<Value>(&body).ok();
+            if result.as_ref().is_some_and(|body| {
+                body["result"]["admission"]["id"].as_str()
+                    == Some(&question.saved.params.admission_id)
+                    && body["result"]["account"].is_object()
+            }) {
+                AdmissionRepeat::Granted
+            } else {
+                AdmissionRepeat::Changed
+            }
+        }
+        Err(body) => {
+            let Ok(error) = serde_json::from_slice::<ErrorBodyView>(&body) else {
+                return AdmissionRepeat::Changed;
+            };
+            if is_message_plane_code(&error.code) {
+                return AdmissionRepeat::Unanswered;
+            }
+            if error.code == SPEND_LIMIT_REACHED {
+                if let Some(limit) = error.detail.and_then(|detail| {
+                    serde_json::from_value::<broca_protocol::SpendLimitReached>(detail).ok()
+                }) {
+                    if limit.declined() {
+                        if limit.card_id.is_some() && limit.card_id == question.baseline.card_id {
+                            return AdmissionRepeat::Declined(body);
+                        }
+                    } else if same_waiting_limit(&question.baseline, &limit) {
+                        return AdmissionRepeat::SameLimit;
+                    }
+                }
+            }
+            AdmissionRepeat::Changed
+        }
+    }
+}
+
+/// Consume the terminal refusal from this wake, through the ordinary Routing reply decoder.
+pub fn take_saved_admission_decline(
+    saved: &ValidatedRoutingAdmission,
+    pause_seq: u64,
+    budget: &broca_session_loop::spend_limit::RunBudget,
+) -> Option<ChoiceRefusal> {
+    let reply = budget.take_routing_decline(pause_seq, &saved.params_json())?;
+    match classify_account_for_reply(Err(reply)) {
+        AccountForOutcome::Refused(refusal) => Some(ChoiceRefusal::Refused(refusal)),
+        _ => None,
     }
 }
 
@@ -153,6 +290,21 @@ fn has_answer_shape(result: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn saved_candidates(saved: &ValidatedRoutingAdmission) -> Candidates {
+    let candidates = &saved.params.candidates;
+    Candidates {
+        view_digest: candidates.view_digest.clone(),
+        accounts: candidates
+            .accounts
+            .iter()
+            .map(|account| Candidate {
+                account_id: account.account_id.clone(),
+                credential_id: account.credential_id.clone(),
+            })
+            .collect(),
+    }
+}
+
 fn has_null(value: &Value) -> bool {
     match value {
         Value::Null => true,
@@ -174,24 +326,26 @@ pub async fn replay_saved_admission(
     catalog_serves: &(dyn Fn(&str) -> bool + Send + Sync),
     budget: Option<&broca_session_loop::spend_limit::RunBudget>,
 ) -> Result<AccountChoice, ChoiceRefusal> {
+    replay_saved_admission_with_end(client, saved, listing, catalog_serves, budget)
+        .await
+        .map(|(choice, _)| choice)
+}
+
+/// Replay a question for a first send that still needs a writer barrier.
+pub async fn replay_saved_admission_with_end(
+    client: &RoutingClient,
+    saved: &ValidatedRoutingAdmission,
+    listing: &ListingCache,
+    catalog_serves: &(dyn Fn(&str) -> bool + Send + Sync),
+    budget: Option<&broca_session_loop::spend_limit::RunBudget>,
+) -> Result<(AccountChoice, Option<u64>), ChoiceRefusal> {
     let method = saved.auth_method;
     let params = &saved.params;
     let provider = params.provider.as_str();
-    let offered = Candidates {
-        view_digest: params.candidates.view_digest.clone(),
-        accounts: params
-            .candidates
-            .accounts
-            .iter()
-            .map(|account| Candidate {
-                account_id: account.account_id.clone(),
-                credential_id: account.credential_id.clone(),
-            })
-            .collect(),
-    };
+    let offered = saved_candidates(saved);
     let run_id = params.admission_id.as_str();
     let deadline = tokio::time::Instant::now() + ADMISSION_BUDGET;
-    let (outcome, _) = client.account_for_saved(saved, deadline).await;
+    let (outcome, admission_end) = client.account_for_saved(saved, deadline).await;
     match outcome {
         AccountForOutcome::Chosen {
             account_id,
@@ -248,16 +402,19 @@ pub async fn replay_saved_admission(
             decision.conversation_key = Some(params.conversation_key.clone());
             decision.conversation_key_source = Some(saved.conversation_key_source.clone());
             decision.paid_credits = paid_credits.then_some(PaidCredits);
-            Ok(AccountChoice::Routed {
+            let choice = AccountChoice::Routed {
                 account_id,
                 credential_id,
                 method,
                 decision,
+                admission_valid_until_ms: admission_end.filter(|_| params.decision_id.is_some()),
                 view_digest: offered.view_digest,
                 service_tier_chosen,
-                budget_hold: budget_hold.map(|hold| RoutedBudgetHold::from_saved(hold, params)),
+                budget_hold: budget_hold
+                    .map(|hold| Box::new(RoutedBudgetHold::from_saved(hold, params))),
                 limits,
-            })
+            };
+            Ok((choice, admission_end))
         }
         AccountForOutcome::Refused(refusal) => {
             client.counters.bump("refused");

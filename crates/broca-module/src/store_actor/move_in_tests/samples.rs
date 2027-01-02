@@ -142,6 +142,7 @@ pub(super) async fn shown(backend: &'static MemoryBackend) -> [Value; 2] {
         entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
         class: None,
         store: None,
+        cache: None,
     };
     let page = StoreReadRequest::Page(PageRequest {
         from_ordinal: Some(1),

@@ -45,6 +45,7 @@ pub(super) fn recovered(run_id: &str, records: &[(u64, Record)]) -> ModelDispatc
                             && pause.account_limit.is_none()
                             && pause.error.is_none()
                     }
+                    PauseReason::SpendingUnsettled => true,
                     // Sign-in can also fail after a provider call. Only a wait before the
                     // first step rules that out without needing the provider's attempt.
                     PauseReason::AuthRequired => !have_step,
